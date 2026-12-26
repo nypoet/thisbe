@@ -965,10 +965,9 @@ fn every_version_of_a_note_is_kept() {
     let history = alex.temp.path().join("home/notes/history.git");
     let branch = format!("alex-b/{}", alex.id());
     let names = git(&history, &["ls-tree", "--name-only", &format!("{branch}~1")]);
-    assert_eq!(
-        names,
-        format!("README.md\n{id}.json\nwatering-the-plan-{}.md", &id[..8])
-    );
+    let names: std::collections::BTreeSet<_> = names.lines().collect();
+    let (json, readable) = (format!("{id}.json"), format!("watering-the-plan-{}.md", &id[..8]));
+    assert_eq!(names, ["README.md", &json, &readable].into());
     assert!(git(&history, &["show", &format!("{branch}:second-{}.md", &id[..8])]).starts_with("# Second"));
     notes::remove(&alex.store, &alex.owner, &alex.approver, &id).unwrap();
     repo::record(&alex.store, &settings).unwrap();
