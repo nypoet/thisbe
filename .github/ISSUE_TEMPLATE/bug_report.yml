@@ -1,0 +1,52 @@
+name: Bug report
+description: Something is not working as documented.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Include what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `thisbe ...`
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: From `thisbe --version` or `git rev-parse --short HEAD`.
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options: [Linux, macOS, Windows]
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Pairing
+        - Sending or receiving status
+        - Secret scan or private words
+        - Claude Code
+        - Antigravity
+        - MCP
+        - Other
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output
+      description: Remove names, paths, invites and secrets before posting.
+      render: text

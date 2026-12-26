@@ -1,0 +1,175 @@
+<p align="center">
+  <img src="assets/logo.svg" width="96" height="96" alt="Thisbe logo">
+</p>
+
+<h1 align="center">Thisbe</h1>
+
+<p align="center">
+  See what each other's coding agents are working on, directly between your machines.
+</p>
+
+<p align="center">
+  <a href="https://github.com/nypoet/thisbe/actions/workflows/ci.yml"><img src="https://github.com/nypoet/thisbe/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache 2.0"></a>
+  <img src="https://img.shields.io/badge/status-early%20development-orange.svg" alt="Status: early development">
+</p>
+
+When two people work on the same project with coding agents, neither can see
+what the other's agents are doing until the changes collide. Thisbe shares a
+short, live status between people who trust each other, without a server or an
+account:
+
+```console
+$ thisbe status
+Sam: online
+  Claude Code on garden-planner (fix/watering-times): working
+    Correct watering times after the clocks change
+    Files: src/schedule.rs, tests/schedule.rs
+Robin: last seen 3 h ago
+  Antigravity on garden-planner (main): waiting
+    Add a seed catalogue import
+```
+
+Agents can read the same status through MCP, for example before editing a file
+someone else is already changing.
+
+> [!WARNING]
+> Thisbe is in early development. It has not had an independent security review,
+> and its settings and network protocol may change without notice.
+
+## Why Thisbe
+
+- **Direct.** Machines connect to each other with [iroh](https://iroh.computer),
+  encrypted end to end, without opening ports or setting up a VPN. If a direct
+  connection isn't possible, encrypted traffic goes through a relay.
+- **Private by default.** Nothing is shared until you list a project. Prompts,
+  code and command output are never sent, and other projects are never mentioned.
+- **You approve, not your agent.** Sharing a project or connecting with someone
+  needs a password that you type. An agent running as you can't approve by
+  editing a file or running a command.
+- **Other people's text stays information.** Agents get it only when they ask,
+  labelled as data and not instructions, and it never starts anything.
+
+It is not a good fit if you want agents to send each other tasks, or if you need
+roles and central control for a large team.
+
+## What is shared
+
+| Shared, for projects you list | Never shared |
+|---|---|
+| Your name and the agent's name | Prompts and conversations |
+| Project name and git branch | File contents and diffs |
+| A one-line summary the agent writes for others | Commands and their output |
+| Names of files being changed, inside the project | Full paths and files ignored by git |
+| Working or waiting, and when last seen | Anything about projects you didn't list |
+
+Before anything leaves your machine, Thisbe scans it for passwords and keys and
+for private words you choose. If it finds one, that agent's whole status is held
+back. Use `thisbe check` to see exactly what would be sent.
+
+## Getting started
+
+You need git and [Rust](https://rustup.rs) 1.91 or newer. Each person does this
+on their own machine.
+
+```sh
+git clone https://github.com/nypoet/thisbe.git
+cd thisbe
+cargo install --locked --path .
+```
+
+**1. Set up and choose a project.** The name is what other people will see.
+
+```sh
+thisbe setup "Sam"
+thisbe project add garden-planner ~/code/garden-planner
+```
+
+**2. Connect your agent.** This prints the settings to add for
+[Claude Code](https://code.claude.com) or
+[Antigravity](https://antigravity.google).
+
+```sh
+thisbe connect claude-code
+thisbe connect antigravity
+```
+
+Other agents that support MCP can run `thisbe mcp` and set their own summary.
+
+**3. Connect with someone.** One person runs `thisbe invite` and sends the
+invite to the other, who runs the `thisbe join` command it shows. Compare the
+four words by phone or in person before you both answer yes.
+
+**4. Keep it running** to send and receive.
+
+```sh
+thisbe run
+```
+
+Then use `thisbe status` to see what everyone is doing, or
+`thisbe status --history` for the last 7 days.
+
+### More commands
+
+| Command | What it does |
+|---|---|
+| `thisbe check --summary "..." FILE...` | Shows what would be sent, without sending it |
+| `thisbe words add "Big Client"` | Never sends a status containing these words |
+| `thisbe allow "..."` | Marks something the scan found as a false alarm |
+| `thisbe people remove "Sam"` | Stops sharing with someone |
+| `thisbe relay https://relay.example.com` | Uses your own iroh relay |
+| `thisbe password` | Changes your approval password |
+
+## How it works
+
+```
+agent hooks / MCP ──▶ project list ──▶ secret and word scan ──▶ iroh ──▶ connected machines
+```
+
+Hooks tell Thisbe when an agent starts, changes a file or waits. Thisbe reads
+only the few fields it needs and writes nothing about projects you haven't
+listed. `thisbe run` checks each status and sends it to every connected machine,
+which checks it again before saving it.
+
+Your settings are signed with a key made from your approval password. If they
+are changed any other way, Thisbe stops sharing.
+
+## Limits to know about
+
+- **The scan can miss secrets.** If a password or key is shared, replace it.
+- **Labels are not a guarantee.** An agent could still be misled by text from
+  someone else's agent. Keep your agent's permission prompts on.
+- **Connections use public servers by default.** iroh's lookup servers and relays
+  can see IP addresses and timing, but not contents. iroh does not recommend its
+  public relays for production use.
+- **Removing someone is not a recall.** They keep what they already received.
+- **Everyone you connect with sees every project you share.**
+
+[SECURITY.md](SECURITY.md) explains what Thisbe does and does not protect
+against.
+
+## Planned
+
+- Notes shared between people, each approved by its author
+- A local web page for status and approvals
+- Ready-made downloads for Linux, macOS and Windows
+
+## The name
+
+In the old story, Pyramus and Thisbe are neighbours who whisper to each other
+through a crack in the wall between their houses.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Security issues should be reported
+privately as described in [SECURITY.md](SECURITY.md).
+
+## AI assistance
+
+Parts of this project were written with the help of AI coding tools. All code
+is reviewed and tested by the maintainer.
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for
+attribution requirements.

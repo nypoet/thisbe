@@ -1,0 +1,200 @@
+//! What other people's machines have sent.
+//!
+//! The sender is verified, but the text is still written by someone else's agent. It is checked as
+//! strictly as our own, kept as data, and never acted on.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use iroh::EndpointId;
+use serde::{Deserialize, Serialize};
+
+use crate::settings::{Person, Settings};
+use crate::status::{Activity, MAX_FILE_NAME, MAX_FILES, MAX_SUMMARY, clean_line, is_hidden, session_label};
+use crate::store::{Store, now};
+
+const FOLDER: &str = "inbox";
+pub const KEEP_SECONDS: u64 = 7 * 24 * 60 * 60;
+/// Someone is offline if nothing was heard for this long. Machines report every minute.
+pub const OFFLINE_SECONDS: u64 = 150;
+pub const MAX_SESSIONS: usize = 20;
+const MAX_HISTORY_BYTES: u64 = 4 * 1024 * 1024;
+
+/// A status from another machine. The name in it is ignored: the paired name is used instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceivedStatus {
+    pub session: String,
+    pub agent: String,
+    pub project: String,
+    pub branch: Option<String>,
+    pub activity: Activity,
+    pub summary: Option<String>,
+    pub files: Vec<String>,
+    pub more_files: usize,
+    pub updated_at: u64,
+}
+
+/// The latest from one machine.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Latest {
+    pub last_seen: u64,
+    /// Sessions in the last message.
+    pub sessions: Vec<ReceivedStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub at: u64,
+    pub status: ReceivedStatus,
+}
+
+impl ReceivedStatus {
+    /// Applies the sender's rules again, because the sender's program may be different or modified.
+    fn check(&self) -> Result<()> {
+        let line = |what, text: &str, max| -> Result<()> {
+            ensure!(clean_line(what, text, max)? == text, "{what} has extra spaces");
+            Ok(())
+        };
+        session_label(&self.session)?;
+        line("agent", &self.agent, 40)?;
+        line("project", &self.project, 40)?;
+        self.branch.iter().try_for_each(|b| line("branch", b, 200))?;
+        self.summary
+            .iter()
+            .try_for_each(|s| line("summary", s, MAX_SUMMARY))?;
+        ensure!(self.files.len() <= MAX_FILES, "too many files");
+        for file in &self.files {
+            let ok =
+                !file.is_empty() && file.chars().count() <= MAX_FILE_NAME && !file.chars().any(is_hidden);
+            ensure!(ok, "unsuitable file name");
+        }
+        Ok(())
+    }
+
+    fn differs_from(&self, other: &Self) -> bool {
+        ReceivedStatus {
+            updated_at: other.updated_at,
+            ..self.clone()
+        } != *other
+    }
+}
+
+/// Checks and saves one message. A message with anything wrong in it is refused as a whole.
+pub fn save(store: &Store, machine: &EndpointId, sessions: Vec<ReceivedStatus>) -> Result<()> {
+    ensure!(sessions.len() <= MAX_SESSIONS, "too many sessions in one message");
+    sessions.iter().try_for_each(ReceivedStatus::check)?;
+
+    let before = latest(store, machine)?;
+    let news: Vec<_> = sessions
+        .iter()
+        .filter(|s| {
+            before
+                .sessions
+                .iter()
+                .find(|b| b.session == s.session)
+                .is_none_or(|b| s.differs_from(b))
+        })
+        .collect();
+    if !news.is_empty() {
+        let path = store.path(history_file(machine));
+        let mut lines = Vec::new();
+        for status in news {
+            serde_json::to_writer(
+                &mut lines,
+                &HistoryEntry {
+                    at: now(),
+                    status: status.clone(),
+                },
+            )?;
+            lines.push(b'\n');
+        }
+        let size = fs::metadata(&path).map_or(0, |m| m.len());
+        if size == 0 {
+            store.write_bytes(&history_file(machine), &lines)?;
+        } else if size < MAX_HISTORY_BYTES {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&path)?
+                .write_all(&lines)?;
+        }
+    }
+    store.write(
+        &latest_file(machine),
+        &Latest {
+            last_seen: now(),
+            sessions,
+        },
+    )
+}
+
+pub fn latest(store: &Store, machine: &EndpointId) -> Result<Latest> {
+    let latest: Latest = store.read(&latest_file(machine))?.unwrap_or_default();
+    let expired = latest.last_seen < now().saturating_sub(KEEP_SECONDS);
+    Ok(if expired {
+        Latest {
+            sessions: Vec::new(),
+            ..latest
+        }
+    } else {
+        latest
+    })
+}
+
+/// Changes from the last 7 days, oldest first.
+pub fn history(store: &Store, machine: &EndpointId) -> Result<Vec<HistoryEntry>> {
+    let text = match fs::read_to_string(store.path(history_file(machine))) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("could not read the history"),
+    };
+    let oldest = now().saturating_sub(KEEP_SECONDS);
+    // A line cut short by a crash is skipped.
+    let entries = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<HistoryEntry>(line).ok());
+    Ok(entries.filter(|e| e.at >= oldest).collect())
+}
+
+/// Deletes what is older than 7 days, and everything from machines that are no longer connected.
+pub fn tidy(store: &Store, settings: &Settings) -> Result<()> {
+    let Ok(entries) = fs::read_dir(store.path(FOLDER)) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = entry?;
+        let known = settings.people.iter().any(|p| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&p.machine.to_string())
+        });
+        if !known {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    for Person { machine, .. } in settings.people.iter() {
+        if store.path(history_file(machine)).exists() {
+            let mut lines = Vec::new();
+            for entry in history(store, machine)? {
+                serde_json::to_writer(&mut lines, &entry)?;
+                lines.push(b'\n');
+            }
+            store.write_bytes(&history_file(machine), &lines)?;
+        }
+        let current: Option<Latest> = store.read(&latest_file(machine))?;
+        if current.is_some_and(|l| l.last_seen < now().saturating_sub(KEEP_SECONDS)) {
+            fs::remove_file(store.path(latest_file(machine)))?;
+        }
+    }
+    Ok(())
+}
+
+fn latest_file(machine: &EndpointId) -> PathBuf {
+    Path::new(FOLDER).join(format!("{machine}.json"))
+}
+
+fn history_file(machine: &EndpointId) -> PathBuf {
+    Path::new(FOLDER).join(format!("{machine}.history.jsonl"))
+}

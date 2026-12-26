@@ -1,0 +1,574 @@
+use std::io::{BufRead, IsTerminal, Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use iroh::{RelayUrl, SecretKey};
+use thisbe::approval::{Approver, MIN_PASSWORD_CHARS, Owner};
+use thisbe::network::Network;
+use thisbe::pairing::{self, Confirm, Invite, Me};
+use thisbe::scan::scan;
+use thisbe::sessions::{self, Agent};
+use thisbe::settings::Settings;
+use thisbe::status::{Activity, Outcome, Report, prepare};
+use thisbe::store::{Store, now};
+use thisbe::{daemon, inbox, mcp};
+use zeroize::Zeroizing;
+
+/// Share what your coding agents are working on with people you trust.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Choose your name and approval password
+    Setup {
+        /// The name other people will see
+        name: String,
+    },
+    /// Send and receive status until stopped
+    Run,
+    /// Show what everyone is working on, and what you are sharing
+    Status {
+        /// Show changes from the last 7 days
+        #[arg(long)]
+        history: bool,
+    },
+    /// Connect with someone: make an invite and wait for them
+    Invite,
+    /// Connect with someone who sent you an invite
+    Join {
+        /// The invite, starting with "thisbe1"
+        invite: String,
+    },
+    /// See or remove connected people
+    #[command(subcommand)]
+    People(PeopleCommand),
+    /// Choose which projects are shared
+    #[command(subcommand)]
+    Project(ProjectCommand),
+    /// Choose words that are never sent, such as names of private projects
+    #[command(subcommand)]
+    Words(WordsCommand),
+    /// Show exactly what a status would send, without sending it
+    Check {
+        /// Folder the agent is working in
+        #[arg(long, default_value = ".")]
+        folder: PathBuf,
+        #[arg(long, default_value = "Claude Code")]
+        agent: String,
+        #[arg(long, value_enum, default_value = "working")]
+        activity: Activity,
+        /// One line, written to be shared
+        #[arg(long)]
+        summary: Option<String>,
+        /// Files being changed
+        files: Vec<PathBuf>,
+    },
+    /// Look for passwords and keys in text from standard input
+    Scan,
+    /// Mark something the scan found as a false alarm
+    Allow {
+        /// The text that was blocked
+        text: String,
+    },
+    /// Change your approval password
+    Password,
+    /// Use your own iroh relay, or "public" for iroh's public ones
+    Relay { address: String },
+    /// Show how to connect an agent to Thisbe
+    Connect {
+        #[arg(value_enum)]
+        agent: Agent,
+    },
+    /// Used by agents' hooks
+    #[command(hide = true)]
+    Hook {
+        #[arg(value_enum)]
+        agent: Agent,
+    },
+    /// Used by agents: serve tools over MCP
+    #[command(hide = true)]
+    Mcp,
+}
+
+#[derive(Subcommand)]
+enum PeopleCommand {
+    List,
+    /// Stop sharing with someone, and delete what they sent
+    Remove {
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectCommand {
+    /// Share a project with everyone you are connected to
+    Add {
+        /// The name other people will see
+        name: String,
+        /// The top folder of its git repository
+        folder: PathBuf,
+    },
+    /// Stop sharing a project
+    Remove {
+        name: String,
+    },
+    List,
+}
+
+#[derive(Subcommand)]
+enum WordsCommand {
+    Add { word: String },
+    Remove { word: String },
+    List,
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("Error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    let store = Store::new(Store::default_dir()?);
+    match cli.command {
+        Commands::Setup { name } => {
+            ensure!(!store.is_set_up(), "Thisbe is already set up");
+            println!("Choose an approval password of at least {MIN_PASSWORD_CHARS} characters.");
+            println!("It proves that you, not an agent, approved something. It can't be recovered.");
+            store.set_up(&name, &ask_new_password()?)?;
+            println!("Ready. Nothing is shared until you add a project and connect with someone.");
+        }
+        Commands::Run => {
+            let settings = store.settings()?;
+            let network = Network::Public {
+                relay: settings.relay,
+            };
+            println!("Thisbe is running. Press Ctrl+C to stop.");
+            async_runtime()?.block_on(daemon::run(store, network, stop_signal()))?;
+        }
+        Commands::Status { history } => show_status(&store, history)?,
+        Commands::Invite => pair(&store, None)?,
+        Commands::Join { invite } => pair(&store, Some(Invite::parse(&invite)?))?,
+        Commands::People(PeopleCommand::List) => {
+            let settings = store.settings()?;
+            for person in settings.people.iter() {
+                println!("{}  {}", person.name, person.machine.fmt_short());
+            }
+            say_if_empty(settings.people.iter(), "You are not connected to anyone.");
+        }
+        Commands::People(PeopleCommand::Remove { name }) => {
+            change(&store, &format!("Stop sharing with {name:?}?"), |s| {
+                s.people.remove(&name).map(drop)
+            })?;
+            inbox::tidy(&store, &store.settings()?)?;
+            println!("Removed. They keep what they already received.");
+        }
+        Commands::Project(ProjectCommand::List) => {
+            let settings = store.settings()?;
+            for project in settings.projects.iter() {
+                println!("{}  {}", project.name, project.root.display());
+            }
+            say_if_empty(settings.projects.iter(), "No projects are shared.");
+        }
+        Commands::Project(ProjectCommand::Add { name, folder }) => {
+            let root = dunce::canonicalize(&folder).unwrap_or(folder);
+            let question = format!(
+                "Share {} as {name:?} with everyone you connect to?",
+                root.display()
+            );
+            change(&store, &question, |s| s.projects.add(&name, &root).map(drop))?;
+            println!("Shared.");
+        }
+        Commands::Project(ProjectCommand::Remove { name }) => {
+            change(&store, &format!("Stop sharing {name:?}?"), |s| {
+                s.projects.remove(&name)
+            })?;
+            println!("No longer shared.");
+        }
+        Commands::Words(WordsCommand::List) => {
+            let settings = store.settings()?;
+            settings.private_words.iter().for_each(|word| println!("{word}"));
+            say_if_empty(settings.private_words.iter(), "There are no private words.");
+        }
+        Commands::Words(WordsCommand::Add { word }) => {
+            change(&store, &format!("Never send {word:?}?"), |s| {
+                s.private_words.add(&word)
+            })?;
+            println!("Added.");
+        }
+        Commands::Words(WordsCommand::Remove { word }) => {
+            change(&store, &format!("Allow {word:?} to be sent again?"), |s| {
+                s.private_words.remove(&word)
+            })?;
+            println!("Removed.");
+        }
+        Commands::Check {
+            folder,
+            agent,
+            activity,
+            summary,
+            files,
+        } => {
+            let session = sessions::label("check");
+            let report = Report {
+                session,
+                folder,
+                agent,
+                activity,
+                summary,
+                files,
+                updated_at: now(),
+            };
+            return show_check(&store.settings()?, &report);
+        }
+        Commands::Scan => {
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .context("could not read the text")?;
+            let findings = scan(&text, &store.settings()?.allowed);
+            findings.iter().for_each(|finding| println!("{finding}"));
+            if !findings.is_empty() {
+                return Ok(ExitCode::from(2));
+            }
+            println!("Nothing found. The scan can miss secrets.");
+        }
+        Commands::Allow { text } => {
+            let findings = scan(&text, &store.settings()?.allowed);
+            ensure!(!findings.is_empty(), "the scan finds nothing in that text");
+            println!("Allow this to be shared from now on?");
+            for finding in &findings {
+                println!("  {}: {:?}", finding.kind, finding.reveal());
+            }
+            change(&store, "", |s| {
+                findings.iter().for_each(|finding| s.allowed.add(finding));
+                Ok(())
+            })?;
+            println!("Allowed.");
+        }
+        Commands::Password => {
+            let old = store.owner()?;
+            let old_password = ask("Current approval password: ")?;
+            old.unlock(&old_password)?;
+            let new_password = ask_new_password()?;
+            let _lock = store.lock("settings")?;
+            let mut settings = store.settings()?;
+            let (new, approver) = Owner::create(&new_password)?;
+            settings.change_key(&old, &old_password, &new)?;
+            store.save(&new, &approver, &settings)?;
+            println!("Changed.");
+        }
+        Commands::Relay { address } => {
+            let relay = match address.as_str() {
+                "public" => None,
+                url => Some(url.parse::<RelayUrl>().context("that is not a relay address")?),
+            };
+            change(&store, &format!("Use this relay: {address}?"), |s| {
+                s.relay = relay;
+                Ok(())
+            })?;
+            println!("Changed. Restart `thisbe run` to use it.");
+        }
+        Commands::Connect { agent } => connect_help(agent)?,
+        Commands::Hook { agent } => {
+            // A problem here must never get in the agent's way.
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input)?;
+            let output = if store.is_set_up() {
+                sessions::hook(&store, agent, &input)
+            } else {
+                Ok(None)
+            };
+            match (output, agent) {
+                (Ok(Some(text)), _) => println!("{text}"),
+                (_, Agent::Antigravity) => println!("{{}}"),
+                (Err(error), _) => eprintln!("Thisbe: {error:#}"),
+                (Ok(None), _) => {}
+            }
+        }
+        Commands::Mcp => {
+            let folder = std::env::var_os("CLAUDE_PROJECT_DIR")
+                .map_or_else(std::env::current_dir, |d| Ok(d.into()))?;
+            mcp::serve(&store, &folder, std::io::stdin().lock(), std::io::stdout().lock())?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Shows what is about to change, asks for the password, and saves.
+fn change(store: &Store, question: &str, edit: impl FnOnce(&mut Settings) -> Result<()>) -> Result<()> {
+    // Try it first, so mistakes are reported before asking for the password.
+    let mut settings = store.settings()?;
+    edit(&mut settings)?;
+    let before = format!("{:?}", store.settings()?);
+    if !question.is_empty() {
+        println!("{question}");
+    }
+    let (owner, approver) = unlock(store)?;
+    let _lock = store.lock("settings")?;
+    ensure!(
+        format!("{:?}", store.settings()?) == before,
+        "the settings changed meanwhile; try again"
+    );
+    store.save(&owner, &approver, &settings)
+}
+
+fn unlock(store: &Store) -> Result<(Owner, Approver)> {
+    let owner = store.owner()?;
+    let approver = owner.unlock(&ask("Approval password: ")?)?;
+    Ok((owner, approver))
+}
+
+fn ask_new_password() -> Result<Zeroizing<String>> {
+    let password = ask("New approval password: ")?;
+    ensure!(password == ask("Type it again: ")?, "the passwords don't match");
+    Ok(password)
+}
+
+/// Reads from the terminal itself, not standard input, so a password can't be piped in.
+fn ask(prompt: &str) -> Result<Zeroizing<String>> {
+    rpassword::prompt_password(prompt)
+        .map(Zeroizing::new)
+        .context("the approval password must be typed in a terminal")
+}
+
+struct AskPerson;
+
+impl Confirm for AskPerson {
+    async fn confirm(&self, name: &str, words: &str) -> Result<bool> {
+        println!("\nConnected to {name:?}. Call them, or ask in person, and compare these words:\n");
+        println!("    {words}\n");
+        println!("If the words differ, someone may be in the middle. Answer no.");
+        tokio::task::spawn_blocking(|| {
+            print!("Do they see the same words? (yes/no) ");
+            std::io::stdout().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().lock().read_line(&mut answer)?;
+            Ok(answer.trim().eq_ignore_ascii_case("yes"))
+        })
+        .await?
+    }
+}
+
+fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
+    ensure!(
+        std::io::stdin().is_terminal(),
+        "connecting with someone needs a person at a terminal"
+    );
+    let settings = store.settings()?;
+    println!("The person you connect with will see the status of every project you share:");
+    settings
+        .projects
+        .iter()
+        .for_each(|project| println!("  {}", project.name));
+    say_if_empty(settings.projects.iter(), "  (none yet)");
+    let (owner, approver) = unlock(store)?;
+    let me = Me::new(&settings.person, &owner, &approver, store.machine_key()?)?;
+
+    let person = async_runtime()?.block_on(async {
+        let network = Network::Public {
+            relay: settings.relay,
+        };
+        // A key used only for this meeting, so the invite does not reveal the machine's own.
+        let endpoint = network.endpoint(SecretKey::generate(), pairing::PROTOCOL).await?;
+        let person = match invite {
+            Some(invite) => {
+                println!("Connecting…");
+                pairing::join(&endpoint, &invite, &me, &AskPerson).await
+            }
+            None => {
+                // Without this the invite could be used before anyone can find us.
+                let online = tokio::time::timeout(std::time::Duration::from_secs(20), endpoint.online());
+                online.await.context("could not reach the internet")?;
+                let invite = Invite::new(endpoint.id())?;
+                println!(
+                    "\nSend this invite to one person. It works once, for 10 minutes, while this waits:\n"
+                );
+                println!("    thisbe join {}\n", invite.code());
+                pairing::invite(&endpoint, &invite, &me, &AskPerson).await
+            }
+        };
+        endpoint.close().await;
+        person
+    })?;
+
+    let _lock = store.lock("settings")?;
+    let mut settings = store.settings()?;
+    let name = settings.people.add(person)?;
+    store.save(&owner, &approver, &settings)?;
+    println!("Connected with {name:?}. Keep `thisbe run` running to share status.");
+    Ok(())
+}
+
+fn show_check(settings: &Settings, report: &Report) -> Result<ExitCode> {
+    match prepare(settings, report)? {
+        Outcome::Ready { status, left_out } => {
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            for item in left_out {
+                eprintln!("Left out {:?}: {}", item.file, item.reason);
+            }
+        }
+        Outcome::NotShared => eprintln!("Nothing would be sent: this folder is not in a shared project."),
+        Outcome::Blocked(fields) => {
+            eprintln!("Blocked: nothing would be sent.");
+            fields.iter().for_each(|field| eprintln!("  {field}"));
+            return Ok(ExitCode::from(2));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn show_status(store: &Store, history: bool) -> Result<()> {
+    let settings = store.settings()?;
+    for person in settings.people.iter() {
+        let latest = inbox::latest(store, &person.machine)?;
+        let age = now().saturating_sub(latest.last_seen);
+        match latest.last_seen {
+            0 => println!("{}: nothing received yet", person.name),
+            _ if age < inbox::OFFLINE_SECONDS => println!("{}: online", person.name),
+            _ => println!("{}: last seen {}", person.name, ago(age)),
+        }
+        if history {
+            for entry in inbox::history(store, &person.machine)? {
+                println!("  {}", ago(now().saturating_sub(entry.at)));
+                show_received(&entry.status);
+            }
+        } else {
+            latest.sessions.iter().for_each(show_received);
+        }
+    }
+    say_if_empty(settings.people.iter(), "You are not connected to anyone.");
+
+    println!("\nYou:");
+    let reports = sessions::reports(store)?;
+    say_if_empty(reports.iter(), "  No agent has reported anything.");
+    for report in reports {
+        match prepare(&settings, &report) {
+            Ok(Outcome::Ready { status, .. }) => {
+                show_received(&serde_json::from_value(serde_json::to_value(status)?)?);
+            }
+            Ok(Outcome::NotShared) => {}
+            Ok(Outcome::Blocked(fields)) => {
+                println!("  {} is blocked, so nothing about it is sent:", report.agent);
+                fields.iter().for_each(|field| println!("    {field}"));
+            }
+            Err(error) => println!("  {} can't be shared: {error:#}", report.agent),
+        }
+    }
+    Ok(())
+}
+
+fn show_received(status: &inbox::ReceivedStatus) {
+    let branch = status
+        .branch
+        .as_ref()
+        .map(|b| format!(" ({b})"))
+        .unwrap_or_default();
+    let activity = match status.activity {
+        Activity::Working => "working",
+        Activity::Waiting => "waiting",
+    };
+    println!("  {} on {}{branch}: {activity}", status.agent, status.project);
+    if let Some(summary) = &status.summary {
+        println!("    {summary}");
+    }
+    if !status.files.is_empty() {
+        let more = if status.more_files > 0 {
+            format!(" and {} more", status.more_files)
+        } else {
+            String::new()
+        };
+        println!("    Files: {}{more}", status.files.join(", "));
+    }
+}
+
+fn ago(seconds: u64) -> String {
+    match seconds {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", seconds / 60),
+        3600..86400 => format!("{} h ago", seconds / 3600),
+        _ => format!("{} days ago", seconds / 86400),
+    }
+}
+
+fn say_if_empty<T>(mut items: impl Iterator<Item = T>, text: &str) {
+    if items.next().is_none() {
+        println!("{text}");
+    }
+}
+
+fn connect_help(agent: Agent) -> Result<()> {
+    let program = std::env::current_exe()?;
+    let program = program.to_str().context("the path to thisbe is not valid text")?;
+    let quoted = format!("\"{program}\"");
+    match agent {
+        Agent::ClaudeCode => {
+            let hook = serde_json::json!([{"hooks": [
+                {"type": "command", "command": program, "args": ["hook", "claude-code"], "timeout": 10}
+            ]}]);
+            let events = [
+                "SessionStart",
+                "UserPromptSubmit",
+                "PostToolUse",
+                "PermissionRequest",
+                "Stop",
+                "SessionEnd",
+            ];
+            let hooks: serde_json::Map<_, _> =
+                events.map(|e| (e.to_owned(), hook.clone())).into_iter().collect();
+            println!("1. Add the tools:\n\n    claude mcp add --scope user thisbe -- {quoted} mcp\n");
+            println!("2. Merge this into ~/.claude/settings.json, keeping any hooks you already have:\n");
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({"hooks": hooks}))?
+            );
+        }
+        Agent::Antigravity => {
+            let hook = serde_json::json!({"type": "command", "command": format!("{quoted} hook antigravity"), "timeout": 10});
+            let hooks = serde_json::json!({"thisbe": {
+                "SessionStart": [hook], "PreInvocation": [hook], "Stop": [hook],
+                "PostToolUse": [{"matcher": "*", "hooks": [hook]}],
+            }});
+            println!("1. Merge this into ~/.gemini/config/mcp_config.json:\n");
+            let server = serde_json::json!({"mcpServers": {"thisbe": {"command": program, "args": ["mcp"]}}});
+            println!("{}\n", serde_json::to_string_pretty(&server)?);
+            println!("2. Merge this into ~/.gemini/config/hooks.json:\n");
+            println!("{}", serde_json::to_string_pretty(&hooks)?);
+        }
+    }
+    println!("\nThen start a new session.");
+    Ok(())
+}
+
+fn async_runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?)
+}
+
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}

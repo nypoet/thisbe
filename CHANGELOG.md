@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- Live status between connected machines over iroh: agent, project, branch,
+  one-line summary, files being changed, and working, waiting or last seen.
+- Pairing with a one-time invite and four words that both people compare.
+- A project list, private words and a scan for passwords and keys, all checked
+  before anything is sent.
+- An approval password that is needed to share a project or connect with someone.
+- Hooks for Claude Code and Antigravity, and an MCP server with `team_status` and
+  `set_summary`.

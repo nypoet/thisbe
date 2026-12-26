@@ -1,0 +1,69 @@
+# Contributing
+
+Thanks for taking an interest in Thisbe. Bug reports, ideas and pull requests are
+all welcome.
+
+## Development setup
+
+You need git and [Rust](https://rustup.rs) 1.91 or newer.
+
+```sh
+cargo build
+```
+
+Set `THISBE_HOME` to try things without touching your real settings. With two
+different folders you can run two copies on one machine and pair them:
+
+```sh
+THISBE_HOME=/tmp/thisbe-a cargo run -- setup "Alex"
+THISBE_HOME=/tmp/thisbe-b cargo run -- setup "Sam"
+```
+
+## Checks
+
+Run these before opening a pull request. CI runs the same commands on Linux,
+macOS and Windows.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+The network tests connect copies on your own computer and contact no outside
+server.
+
+## Where things are
+
+| File | Purpose |
+|---|---|
+| `src/status.rs` | Decides what may be sent. Everything sent goes through `prepare` |
+| `src/scan.rs` | Finds secrets and private words |
+| `src/approval.rs` | Turns the approval password into signatures |
+| `src/projects.rs`, `src/settings.rs`, `src/store.rs` | The project list, settings and files on disk |
+| `src/sessions.rs` | Reads hook events from agents |
+| `src/pairing.rs` | Connects two people for the first time |
+| `src/daemon.rs`, `src/network.rs` | Sends and receives status |
+| `src/inbox.rs` | Checks and keeps what others sent |
+| `src/mcp.rs` | The tools agents can use |
+
+## Rules for changes
+
+- Anything new that leaves the machine must go through `status::prepare`, with a
+  test that tries to misuse it.
+- If something can't be checked, don't send it.
+- Never add an MCP tool that approves, connects people or changes settings.
+- Never put another person's text in hook output or MCP instructions.
+- Build fake keys at run time in tests, so secret scanners don't flag them.
+
+## Commits and pull requests
+
+- Keep commits focused and write messages in the imperative mood
+  ("Add Codex hooks").
+- Reference the issue a change addresses (`Fixes #12`).
+- Update `CHANGELOG.md` under "Unreleased" for user-visible changes.
+
+## License
+
+By contributing, you agree that your contributions are licensed under the
+Apache License 2.0.

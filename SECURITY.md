@@ -1,0 +1,55 @@
+# Security Policy
+
+## Supported versions
+
+Thisbe has no releases yet. Fixes are made on the `main` branch.
+
+## Reporting a vulnerability
+
+Please do not open a public issue for security problems.
+
+Report vulnerabilities privately through GitHub:
+**Security → Report a vulnerability** on this repository
+([direct link](https://github.com/nypoet/thisbe/security/advisories/new)).
+
+Include the version or commit, steps to reproduce, and the impact you observed.
+You should get an initial response within a week. Once a fix is released, the
+advisory will be published with credit to the reporter unless you prefer
+otherwise.
+
+## What Thisbe protects against
+
+| Situation | Protection |
+|---|---|
+| An agent shares something private by mistake | Only listed projects and fixed fields are sent, after a scan for secrets and private words |
+| An agent, or text that misleads it, tries to approve something | Approval needs a password typed in a terminal, and settings are signed with a key made from it |
+| A stranger connects | Only paired machines are accepted. iroh verifies the machine's key |
+| Someone reads or replaces an invite on its way | Both people compare four words. Each side is committed to its part before the words are known |
+| A connected person's machine sends harmful data | Messages are limited in size and rate, and every field is checked again on arrival |
+| A connected person's agent sends text that tries to give instructions | Agents see it only on request, labelled as data, and Thisbe never acts on it |
+| Someone watches the network or runs a relay | Contents are encrypted end to end |
+
+## What it does not protect against
+
+- **Malicious software running as you.** It could replace Thisbe's files or
+  record your password as you type it.
+- **Secrets the scan doesn't recognise.** The scan catches common mistakes only.
+- **People you connected with.** They can keep, copy or pass on what they
+  receive, and their agent may send it to their AI provider.
+- **An agent that follows text it was told is only information.** Keep your
+  agent's permission prompts on.
+- **Connection details.** iroh's lookup servers and relays can see IP addresses,
+  timing and the amount of traffic they carry.
+
+## Scope
+
+Things that are in scope:
+
+- Sending anything outside the listed projects and fields
+- Approving something without the approval password
+- Receiving status, or having it accepted, without being connected
+- Getting past the four-word comparison while pairing
+- Text from another person reaching an agent without its label or without a request
+
+A single secret format that the scan misses is a normal bug. Please open an issue
+for it, without including a real secret.

@@ -1,0 +1,31 @@
+//! Easy words to read aloud, one for each value of a byte.
+
+#[rustfmt::skip]
+pub const WORDS: [&str; 256] = [
+    "acorn", "alarm", "album", "amber", "anchor", "ankle", "apple", "apron", "arrow", "atlas", "attic",
+    "autumn", "bacon", "badge", "bagel", "balloon", "bamboo", "banjo", "barrel", "basket", "beach",
+    "beetle", "bench", "berry", "bicycle", "biscuit", "bison", "blanket", "blossom", "bottle", "boulder",
+    "bracket", "branch", "bread", "bridge", "broom", "bucket", "buffalo", "bugle", "butter", "button",
+    "cabbage", "cabin", "cactus", "camel", "camera", "candle", "canoe", "canyon", "carpet", "carrot",
+    "castle", "cello", "cement", "cereal", "chalk", "cherry", "chimney", "circus", "citrus", "clock",
+    "cloud", "clover", "cobweb", "coconut", "coffee", "comet", "compass", "cookie", "copper", "coral",
+    "cotton", "cradle", "crayon", "cricket", "crystal", "cupcake", "curtain", "cushion", "daisy", "desert",
+    "diamond", "dinner", "dolphin", "donkey", "dragon", "drawer", "drum", "eagle", "easel", "echo", "elbow",
+    "elephant", "engine", "envelope", "falcon", "feather", "fiddle", "flamingo", "flute", "forest",
+    "fossil", "fountain", "fox", "garage", "garden", "garlic", "giraffe", "glacier", "glove", "goblet",
+    "gopher", "grape", "guitar", "hammer", "hammock", "harbor", "harp", "hazel", "helmet", "hippo", "honey",
+    "hornet", "hotel", "igloo", "indigo", "island", "ivory", "jacket", "jaguar", "jelly", "jigsaw",
+    "jungle", "kayak", "kettle", "kitchen", "kitten", "koala", "ladder", "lantern", "lemon", "leopard",
+    "lettuce", "library", "lizard", "lobster", "locket", "lunar", "magnet", "magpie", "mango", "maple",
+    "marble", "market", "meadow", "melon", "mirror", "mitten", "monkey", "mosaic", "muffin", "museum",
+    "napkin", "needle", "nickel", "noodle", "nutmeg", "oatmeal", "ocean", "olive", "onion", "orange",
+    "orchid", "otter", "oyster", "paddle", "palace", "pancake", "panda", "papaya", "parrot", "peanut",
+    "pebble", "pelican", "pencil", "pepper", "piano", "pickle", "pigeon", "pillow", "pirate", "planet",
+    "pocket", "potato", "pudding", "pumpkin", "puzzle", "pyramid", "quartz", "quilt", "rabbit", "raccoon",
+    "radish", "rainbow", "raven", "rhubarb", "ribbon", "river", "robot", "rocket", "saddle", "salmon",
+    "sandal", "scooter", "shovel", "silver", "sofa", "spider", "spinach", "sponge", "squirrel", "statue",
+    "sunset", "sweater", "teapot", "teaspoon", "temple", "thunder", "ticket", "tiger", "timber", "tomato",
+    "tornado", "tractor", "trumpet", "tulip", "tunnel", "turtle", "umbrella", "valley", "vanilla", "velvet",
+    "violin", "volcano", "waffle", "wagon", "walnut", "walrus", "whistle", "willow", "window", "winter",
+    "wizard", "yogurt", "zebra", "zipper",
+];

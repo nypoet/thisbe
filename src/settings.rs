@@ -1,0 +1,107 @@
+//! Everything the person has approved on this machine.
+
+use anyhow::{Context, Result, ensure};
+use iroh::{EndpointId, RelayUrl};
+use serde::{Deserialize, Serialize};
+
+use crate::approval::{Owner, Purpose, Signed};
+use crate::projects::Projects;
+use crate::scan::{Allowed, PrivateWords};
+use crate::status::clean_line;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    /// The name other people see.
+    pub person: String,
+    pub projects: Projects,
+    pub allowed: Allowed,
+    pub private_words: PrivateWords,
+    pub people: People,
+    /// A relay to use instead of iroh's public ones.
+    pub relay: Option<RelayUrl>,
+    /// Proof, for people who know an older approval key, of which key replaced it.
+    pub key_changes: Vec<KeyChange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyChange {
+    pub old_key: String,
+    /// The new public key, signed with the old one.
+    pub new_key: Signed,
+}
+
+impl Settings {
+    pub fn new(person: &str) -> Result<Self> {
+        Ok(Settings {
+            person: clean_line("your name", person, 40)?,
+            projects: Projects::default(),
+            allowed: Allowed::new()?,
+            private_words: PrivateWords::default(),
+            people: People::default(),
+            relay: None,
+            key_changes: Vec::new(),
+        })
+    }
+
+    /// Records the change from one approval key to the next.
+    pub fn change_key(&mut self, old: &Owner, old_password: &str, new: &Owner) -> Result<()> {
+        let new_key = old
+            .unlock(old_password)?
+            .sign(Purpose::KeyChange, &new.public_key())?;
+        self.key_changes.push(KeyChange {
+            old_key: old.public_key().to_owned(),
+            new_key,
+        });
+        Ok(())
+    }
+}
+
+/// Someone else's machine that was paired with this one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Person {
+    pub name: String,
+    pub machine: EndpointId,
+    /// Their public approval key when we paired.
+    pub approval_key: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct People(Vec<Person>);
+
+impl People {
+    pub fn iter(&self) -> impl Iterator<Item = &Person> {
+        self.0.iter()
+    }
+
+    pub fn with_machine(&self, machine: &EndpointId) -> Option<&Person> {
+        self.0.iter().find(|p| p.machine == *machine)
+    }
+
+    /// Adds a person, with a number after their name if someone already has it. Returns the name.
+    pub fn add(&mut self, mut person: Person) -> Result<String> {
+        ensure!(
+            self.with_machine(&person.machine).is_none(),
+            "that machine is already connected"
+        );
+        let name = person.name;
+        person.name = (1..)
+            .map(|n| {
+                if n == 1 {
+                    name.clone()
+                } else {
+                    format!("{name} ({n})")
+                }
+            })
+            .find(|name| self.0.iter().all(|p| p.name != *name))
+            .expect("numbers don't run out");
+        self.0.push(person);
+        Ok(self.0.last().expect("just added").name.clone())
+    }
+
+    pub fn remove(&mut self, name: &str) -> Result<Person> {
+        let index = self.0.iter().position(|p| p.name == name);
+        Ok(self
+            .0
+            .remove(index.with_context(|| format!("nobody connected is called {name:?}"))?))
+    }
+}

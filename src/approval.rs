@@ -1,0 +1,165 @@
+//! Proof that a person, and not one of their agents, approved something.
+//!
+//! An agent runs as the same user and can write any file the person can, so a saved "approved" flag
+//! would prove nothing. Instead the approval password is turned into a signing key. Approved
+//! content is signed, and only the public half of the key is stored.
+//!
+//! Software running as the user could still replace every file, including the public key, or record
+//! the password while it is typed. This protects against agents, not against malware.
+
+use anyhow::{Context, Result, bail, ensure};
+use argon2::{Algorithm, Argon2, Params, Version};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use zeroize::Zeroizing;
+
+pub const MIN_PASSWORD_CHARS: usize = 12;
+const FORMAT: u32 = 1;
+
+/// What this machine stores to check approvals. The password itself is never stored.
+///
+/// Only [`Owner::public_key`] may be shared: together with the salt it would let someone guess at the
+/// password on their own computer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Owner {
+    format: u32,
+    salt: String,
+    public_key: String,
+}
+
+/// Content together with the signature that approves it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Signed {
+    payload: String,
+    signature: String,
+}
+
+/// What a signature is for, so that approving one kind of thing never approves another.
+#[derive(Debug, Clone, Copy)]
+pub enum Purpose {
+    /// This machine's settings.
+    Settings,
+    /// Saying that a machine belongs to this person.
+    Machine,
+    /// Replacing this approval key with a new one.
+    KeyChange,
+}
+
+impl Purpose {
+    fn label(self) -> &'static str {
+        match self {
+            Purpose::Settings => "thisbe/v1/settings",
+            Purpose::Machine => "thisbe/v1/machine",
+            Purpose::KeyChange => "thisbe/v1/key-change",
+        }
+    }
+}
+
+/// Exists only while the person's password has been entered correctly.
+pub struct Approver(SigningKey);
+
+impl Owner {
+    pub fn create(password: &str) -> Result<(Self, Approver)> {
+        ensure!(
+            password.chars().count() >= MIN_PASSWORD_CHARS,
+            "the approval password needs at least {MIN_PASSWORD_CHARS} characters"
+        );
+        let mut salt = [0u8; 16];
+        getrandom::fill(&mut salt).context("could not get random data from the system")?;
+        let key = derive_key(password, &salt)?;
+        let owner = Owner {
+            format: FORMAT,
+            salt: to_hex(&salt),
+            public_key: to_hex(key.verifying_key().as_bytes()),
+        };
+        Ok((owner, Approver(key)))
+    }
+
+    pub fn unlock(&self, password: &str) -> Result<Approver> {
+        self.check_format()?;
+        let key = derive_key(password, &from_hex(&self.salt)?)?;
+        ensure!(
+            key.verifying_key() == self.verifying_key()?,
+            "wrong approval password"
+        );
+        Ok(Approver(key))
+    }
+
+    /// Returns the content only if this owner approved exactly these bytes for this purpose.
+    pub fn open<T: DeserializeOwned>(&self, purpose: Purpose, signed: &Signed) -> Result<T> {
+        self.check_format()?;
+        open_signed(&self.public_key, purpose, signed)
+    }
+
+    pub fn public_key(&self) -> &str {
+        &self.public_key
+    }
+
+    fn check_format(&self) -> Result<()> {
+        ensure!(
+            self.format == FORMAT,
+            "unsupported owner file version {}",
+            self.format
+        );
+        Ok(())
+    }
+
+    fn verifying_key(&self) -> Result<VerifyingKey> {
+        parse_public_key(&self.public_key)
+    }
+}
+
+/// Like [`Owner::open`], for something approved by the person with this public key.
+pub fn open_signed<T: DeserializeOwned>(public_key: &str, purpose: Purpose, signed: &Signed) -> Result<T> {
+    let bytes: [u8; 64] = from_hex(&signed.signature)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("the approval signature has the wrong length"))?;
+    parse_public_key(public_key)?
+        .verify_strict(&message(purpose, &signed.payload), &Signature::from_bytes(&bytes))
+        .map_err(|_| anyhow::anyhow!("this was changed without the approval password"))?;
+    serde_json::from_str(&signed.payload).context("approved content could not be read")
+}
+
+fn parse_public_key(text: &str) -> Result<VerifyingKey> {
+    let bytes: [u8; 32] = from_hex(text)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("the approval key has the wrong length"))?;
+    VerifyingKey::from_bytes(&bytes).context("the approval key is not valid")
+}
+
+impl Approver {
+    pub fn sign<T: Serialize>(&self, purpose: Purpose, content: &T) -> Result<Signed> {
+        let payload = serde_json::to_string(content)?;
+        let signature = to_hex(&self.0.sign(&message(purpose, &payload)).to_bytes());
+        Ok(Signed { payload, signature })
+    }
+}
+
+fn message(purpose: Purpose, payload: &str) -> Vec<u8> {
+    [purpose.label().as_bytes(), b"\0", payload.as_bytes()].concat()
+}
+
+/// The cost is fixed here, not read from disk, so an edited file cannot weaken it.
+fn derive_key(password: &str, salt: &[u8]) -> Result<SigningKey> {
+    let params = Params::new(64 * 1024, 3, 1, Some(32))
+        .map_err(|e| anyhow::anyhow!("password hashing settings: {e}"))?;
+    let mut seed = Zeroizing::new([0u8; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(password.as_bytes(), salt, seed.as_mut())
+        .map_err(|e| anyhow::anyhow!("password hashing failed: {e}"))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn from_hex(text: &str) -> Result<Vec<u8>> {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("expected hexadecimal text");
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| Ok(u8::from_str_radix(&text[i..i + 2], 16)?))
+        .collect()
+}

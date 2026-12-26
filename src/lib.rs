@@ -1,0 +1,17 @@
+//! Thisbe shares what coding agents are working on between people who trust each other.
+//!
+//! [`status::prepare`] decides what may leave the machine; everything sent goes through it.
+
+pub mod approval;
+pub mod daemon;
+pub mod inbox;
+pub mod mcp;
+pub mod network;
+pub mod pairing;
+pub mod projects;
+pub mod scan;
+pub mod sessions;
+pub mod settings;
+pub mod status;
+pub mod store;
+mod words;
