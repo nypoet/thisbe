@@ -182,6 +182,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Stop => {
             if service::stop()? {
+                // The system may answer before the program has finished closing its connections.
+                let mut tries = 0;
+                while daemon::is_running(&store)? {
+                    tries += 1;
+                    ensure!(
+                        tries < 100,
+                        "Thisbe is still running; is `thisbe run` open in a terminal?"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
                 say!("Stopped. Thisbe will not start when you log in.");
             } else {
                 say!("Thisbe was not set up to run in the background.");
