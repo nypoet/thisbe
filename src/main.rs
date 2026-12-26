@@ -13,7 +13,7 @@ use thisbe::sessions::{self, Agent};
 use thisbe::settings::Settings;
 use thisbe::status::{Activity, Outcome, Report, prepare};
 use thisbe::store::{Store, now};
-use thisbe::{daemon, inbox, mcp, service};
+use thisbe::{connect, daemon, inbox, mcp, service};
 use zeroize::Zeroizing;
 
 /// Share what your coding agents are working on with people you trust.
@@ -87,10 +87,13 @@ enum Commands {
     Password,
     /// Use your own iroh relay, or "public" for iroh's public ones
     Relay { address: String },
-    /// Show how to connect an agent to Thisbe
+    /// Connect an agent on this machine to Thisbe
     Connect {
         #[arg(value_enum)]
         agent: Agent,
+        /// Change the agent's settings for you, after making a backup
+        #[arg(long)]
+        install: bool,
     },
     /// Used by agents' hooks
     #[command(hide = true)]
@@ -328,7 +331,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             })?;
             say!("Changed. Run `thisbe start` again to use it.");
         }
-        Commands::Connect { agent } => connect_help(agent)?,
+        Commands::Connect { agent, install } => connect(agent, install)?,
         Commands::Hook { agent } => {
             // A problem here must never get in the agent's way.
             let mut input = String::new();
@@ -499,6 +502,14 @@ fn show_status(store: &Store, history: bool) -> Result<()> {
     if !daemon::is_running(store)? {
         say!("\nThisbe is not running, so nothing is sent or received. Run `thisbe start`.");
     }
+    for project in settings.projects.iter().filter(|p| !p.root.is_dir()) {
+        say!(
+            "\nThe folder of {:?} is gone: {}",
+            project.name,
+            project.root.display()
+        );
+        say!("If it moved, run `thisbe project remove`, then `thisbe project add` with the new folder.");
+    }
     say!("\nYou:");
     let reports = sessions::reports(store)?;
     say_if_empty(reports.iter(), "  No agent has reported anything.");
@@ -571,46 +582,69 @@ fn say_if_empty<T>(mut items: impl Iterator<Item = T>, text: &str) {
     }
 }
 
-fn connect_help(agent: Agent) -> Result<()> {
+fn connect(agent: Agent, install: bool) -> Result<()> {
     let program = std::env::current_exe()?;
     let program = program.to_str().context("the path to thisbe is not valid text")?;
-    let quoted = format!("\"{program}\"");
-    match agent {
-        Agent::ClaudeCode => {
-            let hook = serde_json::json!([{"hooks": [
-                {"type": "command", "command": program, "args": ["hook", "claude-code"], "timeout": 10}
-            ]}]);
-            let events = [
-                "SessionStart",
-                "UserPromptSubmit",
-                "PostToolUse",
-                "PermissionRequest",
-                "Stop",
-                "SessionEnd",
-            ];
-            let hooks: serde_json::Map<_, _> =
-                events.map(|e| (e.to_owned(), hook.clone())).into_iter().collect();
-            say!("1. Add the tools:\n\n    claude mcp add --scope user thisbe -- {quoted} mcp\n");
-            say!("2. Merge this into ~/.claude/settings.json, keeping any hooks you already have:\n");
-            say!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({"hooks": hooks}))?
-            );
-        }
-        Agent::Antigravity => {
-            let hook = serde_json::json!({"type": "command", "command": format!("{quoted} hook antigravity"), "timeout": 10});
-            let hooks = serde_json::json!({"thisbe": {
-                "SessionStart": [hook], "PreInvocation": [hook], "Stop": [hook],
-                "PostToolUse": [{"matcher": "*", "hooks": [hook]}],
-            }});
-            say!("1. Merge this into ~/.gemini/config/mcp_config.json:\n");
-            let server = serde_json::json!({"mcpServers": {"thisbe": {"command": program, "args": ["mcp"]}}});
-            say!("{}\n", serde_json::to_string_pretty(&server)?);
-            say!("2. Merge this into ~/.gemini/config/hooks.json:\n");
-            say!("{}", serde_json::to_string_pretty(&hooks)?);
-        }
+    if install {
+        install_for(agent, program)?;
+    } else {
+        show_settings(agent, program)?;
+        say!("\nOr let Thisbe do this: thisbe connect {} --install", agent.id());
     }
     say!("\nThen start a new session.");
+    Ok(())
+}
+
+fn install_for(agent: Agent, program: &str) -> Result<()> {
+    let dirs = directories::BaseDirs::new().context("could not find your home folder")?;
+    match agent {
+        Agent::ClaudeCode => {
+            let folder = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
+            let folder = folder.map_or_else(|| dirs.home_dir().join(".claude"), PathBuf::from);
+            let changes = connect::install_claude_hooks(&folder, program)?;
+            changes.iter().for_each(|change| say!("{change}"));
+            // Claude Code changes the file with its tools often, so it has to do this itself.
+            let claude = |arguments: &[&str]| {
+                let output = std::process::Command::new("claude").args(arguments).output();
+                output.is_ok_and(|o| o.status.success())
+            };
+            claude(&["mcp", "remove", "--scope", "user", "thisbe"]);
+            if claude(&["mcp", "add", "--scope", "user", "thisbe", "--", program, "mcp"]) {
+                say!("Added the tools to Claude Code");
+            } else {
+                say!(
+                    "Could not add the tools. Run this yourself:\n\n    {}",
+                    claude_tools(program)
+                );
+            }
+        }
+        Agent::Antigravity => {
+            let changes = connect::install_antigravity(&dirs.home_dir().join(".gemini/config"), program)?;
+            changes.iter().for_each(|change| say!("{change}"));
+        }
+    }
+    Ok(())
+}
+
+fn claude_tools(program: &str) -> String {
+    format!("claude mcp add --scope user thisbe -- \"{program}\" mcp")
+}
+
+fn show_settings(agent: Agent, program: &str) -> Result<()> {
+    let show = |value| serde_json::to_string_pretty(&value);
+    match agent {
+        Agent::ClaudeCode => {
+            say!("1. Add the tools:\n\n    {}\n", claude_tools(program));
+            say!("2. Merge this into ~/.claude/settings.json, keeping any hooks you already have:\n");
+            say!("{}", show(connect::claude_hooks(program))?);
+        }
+        Agent::Antigravity => {
+            say!("1. Merge this into ~/.gemini/config/mcp_config.json:\n");
+            say!("{}\n", show(connect::antigravity_server(program))?);
+            say!("2. Merge this into ~/.gemini/config/hooks.json, exactly as it is:\n");
+            say!("{}", show(connect::antigravity_hooks(program))?);
+        }
+    }
     Ok(())
 }
 

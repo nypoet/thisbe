@@ -48,6 +48,14 @@ pub enum Agent {
 }
 
 impl Agent {
+    /// The name used in commands.
+    pub fn id(self) -> &'static str {
+        match self {
+            Agent::ClaudeCode => "claude-code",
+            Agent::Antigravity => "antigravity",
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Agent::ClaudeCode => "Claude Code",

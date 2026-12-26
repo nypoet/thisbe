@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use thisbe::approval::{Owner, Purpose, open_signed};
+use thisbe::connect;
 use thisbe::scan::{Allowed, PrivateWords, scan};
 use thisbe::sessions::{self, Agent, hook};
 use thisbe::settings::Settings;
@@ -93,7 +94,8 @@ impl Setup {
 fn an_ordinary_status_has_only_the_agreed_fields() {
     let s = setup();
     let (status, left_out) = s.ready(&s.report("Fix the timeout in the test runner", &["src/main.rs"]));
-    let fields: Vec<_> = status.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut fields: Vec<_> = status.as_object().unwrap().keys().map(String::as_str).collect();
+    fields.sort();
     assert_eq!(
         fields,
         [
@@ -775,4 +777,121 @@ fn the_background_service_starts_restarts_and_stops() {
     );
     assert!(!running());
     assert!(thisbe("stop").1.contains("not set up"));
+}
+
+fn backups(dir: &Path) -> usize {
+    let names = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap());
+    names.filter(|name| name.contains(".backup-")).count()
+}
+
+#[test]
+fn connecting_claude_code_keeps_its_other_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("settings.json");
+    let other = serde_json::json!({"matcher": "*", "hooks": [{"type": "command", "command": "other"}]});
+    let old = serde_json::json!({"zebra": 1, "apple": {"b": 1, "a": 2}, "hooks": {"Stop": [other], "PreToolUse": [other]}});
+    fs::write(&file, old.to_string()).unwrap();
+    let read = || serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&file).unwrap()).unwrap();
+
+    connect::install_claude_hooks(temp.path(), "/old/thisbe").unwrap();
+    connect::install_claude_hooks(temp.path(), "/new/thisbe").unwrap();
+    let new = read();
+    assert_eq!(
+        new.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["zebra", "apple", "hooks"]
+    );
+    assert_eq!(
+        (&new["apple"], &new["hooks"]["PreToolUse"]),
+        (&old["apple"], &old["hooks"]["PreToolUse"])
+    );
+    assert_eq!(new["hooks"]["Stop"].as_array().unwrap().len(), 2);
+    assert_eq!(new["hooks"]["Stop"][0], other);
+    assert_eq!(new["hooks"]["Stop"][1]["hooks"][0]["command"], "/new/thisbe");
+    assert!(!new.to_string().contains("/old/thisbe"));
+
+    assert_eq!(backups(temp.path()), 2);
+    connect::install_claude_hooks(temp.path(), "/new/thisbe").unwrap();
+    assert_eq!((read(), backups(temp.path())), (new, 2));
+}
+
+#[test]
+fn connecting_antigravity_repairs_entries_it_would_reject() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("hooks.json");
+    let old = serde_json::json!({
+        "other": {"Stop": [{"command": "other"}]},
+        "thisbe": {"enabled": true, "Stop": [{"matcher": "*", "hooks": [{"command": "thisbe"}]}]},
+    });
+    fs::write(&file, old.to_string()).unwrap();
+    connect::install_antigravity(temp.path(), "/bin/thisbe").unwrap();
+    let new: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(new["other"], old["other"]);
+    for event in ["SessionStart", "PreInvocation", "Stop"] {
+        assert_eq!(
+            new["thisbe"][event][0]["command"],
+            "\"/bin/thisbe\" hook antigravity"
+        );
+    }
+    assert_eq!(new["thisbe"]["PostToolUse"][0]["matcher"], "*");
+    assert!(
+        fs::read_to_string(temp.path().join("mcp_config.json"))
+            .unwrap()
+            .contains("/bin/thisbe")
+    );
+}
+
+#[test]
+fn settings_that_cannot_be_understood_are_left_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("settings.json");
+    for text in [
+        "{ // a comment\n}",
+        "[]",
+        r#"{"hooks": 1}"#,
+        r#"{"hooks": {"Stop": 1}}"#,
+    ] {
+        fs::write(&file, text).unwrap();
+        assert!(
+            connect::install_claude_hooks(temp.path(), "/bin/thisbe").is_err(),
+            "{text}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_settings_file_stays_a_link_with_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let (real, folder) = (temp.path().join("dotfiles.json"), temp.path().join("claude"));
+    fs::write(&real, "{}").unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&real, folder.join("settings.json")).unwrap();
+    connect::install_claude_hooks(&folder, "/bin/thisbe").unwrap();
+    assert!(folder.join("settings.json").is_symlink());
+    assert!(fs::read_to_string(&real).unwrap().contains("/bin/thisbe"));
+    assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+}
+
+#[test]
+fn status_says_when_a_shared_folder_is_gone() {
+    let s = setup();
+    let status = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thisbe"));
+        let output = command
+            .arg("status")
+            .env("THISBE_HOME", s.temp.path().join("home"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(!status().contains("is gone"));
+    fs::rename(&s.project, s.temp.path().join("moved")).unwrap();
+    assert!(status().contains("is gone"));
 }

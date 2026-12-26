@@ -18,3 +18,5 @@ All notable changes to this project are documented here. The format follows
   `set_summary`.
 - `thisbe start` and `thisbe stop` to run in the background on Linux and macOS.
 - `thisbe status` shows whether agents' hooks are working.
+- `thisbe connect --install` to add Thisbe to an agent's settings, with a backup.
+- `thisbe status` says when the folder of a shared project is gone.

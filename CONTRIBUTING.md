@@ -42,6 +42,7 @@ server.
 | `src/approval.rs` | Turns the approval password into signatures |
 | `src/projects.rs`, `src/settings.rs`, `src/store.rs` | The project list, settings and files on disk |
 | `src/sessions.rs` | Reads hook events from agents |
+| `src/connect.rs` | Adds Thisbe to agents' settings |
 | `src/pairing.rs` | Connects two people for the first time |
 | `src/daemon.rs`, `src/network.rs` | Sends and receives status |
 | `src/inbox.rs` | Checks and keeps what others sent |

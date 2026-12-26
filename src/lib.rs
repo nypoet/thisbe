@@ -3,6 +3,7 @@
 //! [`status::prepare`] decides what may leave the machine; everything sent goes through it.
 
 pub mod approval;
+pub mod connect;
 pub mod daemon;
 pub mod inbox;
 pub mod mcp;

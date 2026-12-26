@@ -85,14 +85,17 @@ thisbe setup "Sam"
 thisbe project add garden-planner ~/code/garden-planner
 ```
 
-**2. Connect your agent.** This prints the settings to add for
+**2. Connect your agent.** This adds Thisbe to the settings of
 [Claude Code](https://code.claude.com) or
-[Antigravity](https://antigravity.google).
+[Antigravity](https://antigravity.google), and keeps a backup of each file it
+changes. Leave out `--install` to see the settings and add them yourself.
 
 ```sh
-thisbe connect claude-code
-thisbe connect antigravity
+thisbe connect claude-code --install
+thisbe connect antigravity --install
 ```
+
+Then start a new session.
 
 Other agents that support MCP can run `thisbe mcp` and set their own summary.
 
