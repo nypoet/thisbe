@@ -28,6 +28,7 @@ otherwise.
 | A connected person's machine sends harmful data | Messages are limited in size and rate, and every field is checked again on arrival |
 | A connected person's agent sends text that tries to give instructions | Agents see it only on request, labelled as data, and Thisbe never acts on it |
 | Someone changes a note or invents one in another person's name | Notes are signed by their author and checked on arrival and whenever they are read |
+| Another website open in your browser tries to use Thisbe's page | The page is off by default, listens on this computer only, checks the address and origin of each request, and needs a key that only the sign-in link has |
 | Someone watches the network or runs a relay | Contents are encrypted end to end |
 
 ## What it does not protect against
@@ -45,6 +46,10 @@ otherwise.
 - **Connection details.** iroh's lookup servers and relays can see IP addresses,
   timing and the amount of traffic they carry.
 
+The key for the web page can be read by programs running as you, including your
+agents. It shows status and notes and can save, delete and hide drafts and notes
+locally, but sharing or changing settings still needs the password.
+
 ## Scope
 
 Things that are in scope:
@@ -54,6 +59,7 @@ Things that are in scope:
 - Getting a changed or invented note accepted as someone else's
 - Receiving status, or having it accepted, without being connected
 - Getting past the four-word comparison while pairing
+- Another website reading from or changing anything through the web page
 - Text from another person reaching an agent without its label or without a request
 
 A single secret format that the scan misses is a normal bug. Please open an issue

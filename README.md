@@ -19,6 +19,12 @@ what the other's agents are doing until the changes collide. Thisbe shares a
 short, live status between people who trust each other, without a server or an
 account:
 
+<p align="center">
+  <img src="assets/page.png" width="820" alt="The Thisbe page: your agent on one side of a brick wall, Sam's and Robin's agents on the other, each with their project, summary and files">
+</p>
+
+Or in a terminal:
+
 ```console
 $ thisbe status
 Sam: online
@@ -118,6 +124,20 @@ Then use `thisbe status` to see what everyone is doing, or
 `thisbe status --history` for the last 7 days. It also shows whether your agents'
 hooks are working.
 
+### The web page
+
+```sh
+thisbe web
+```
+
+This turns on a page with live status, notes and approvals, and opens it. Only
+this computer can reach it, and the link signs you in, so keep it to yourself.
+Anything that needs approval still asks for your password. `thisbe web --off`
+turns it off.
+
+If Thisbe runs on a computer you reach over SSH, forward the port first:
+`ssh -N -L 8479:127.0.0.1:8479 that-computer`.
+
 ### Notes
 
 Ask your agent to write a note with Thisbe, or write one yourself. It stays on
@@ -208,7 +228,7 @@ against.
 
 ## Planned
 
-- A local web page for status and approvals
+- Connecting with people from the web page
 - Ready-made downloads for Linux, macOS and Windows
 
 ## The name

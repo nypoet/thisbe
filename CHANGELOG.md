@@ -24,3 +24,4 @@ All notable changes to this project are documented here. The format follows
   receive them signed by their author. Others can reply to a note or hide it.
 - A git history of your notes, and syncing them through a private git repository
   if you choose one.
+- A local web page with live status, notes, approvals, projects and private words.

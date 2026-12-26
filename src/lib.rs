@@ -18,4 +18,5 @@ pub mod sessions;
 pub mod settings;
 pub mod status;
 pub mod store;
+pub mod web;
 mod words;

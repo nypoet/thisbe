@@ -30,6 +30,9 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
+To see the web page with made-up people, follow the steps at the top of
+`examples/demo.rs`.
+
 The network tests connect copies on your own computer and contact no outside
 server.
 
@@ -49,6 +52,7 @@ server.
 | `src/repo.rs` | The git history of notes, and syncing through a repository |
 | `src/inbox.rs` | Checks and keeps what others sent |
 | `src/service.rs` | Runs Thisbe in the background |
+| `src/web.rs`, `web/` | The web page |
 | `src/mcp.rs` | The tools agents can use |
 
 ## Rules for changes
@@ -57,6 +61,7 @@ server.
   `notes::outgoing`, with a test that tries to misuse it.
 - If something can't be checked, don't send it.
 - Never add an MCP tool that approves, connects people or changes settings.
+- In the web page, add text only with the `h` helper, never as HTML.
 - Never put another person's text in hook output or MCP instructions.
 - Build fake keys at run time in tests, so secret scanners don't flag them.
 

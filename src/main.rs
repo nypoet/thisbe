@@ -14,7 +14,7 @@ use thisbe::sessions::{self, Agent};
 use thisbe::settings::Settings;
 use thisbe::status::{Activity, Outcome, Report, prepare};
 use thisbe::store::{Store, now};
-use thisbe::{connect, daemon, inbox, mcp, repo, service};
+use thisbe::{connect, daemon, inbox, mcp, repo, service, web};
 use zeroize::Zeroizing;
 
 /// Share what your coding agents are working on with people you trust.
@@ -45,6 +45,15 @@ enum Commands {
         /// Show changes from the last 7 days
         #[arg(long)]
         history: bool,
+    },
+    /// Open a web page on this computer with status, notes and approvals
+    Web {
+        /// Use another port
+        #[arg(long)]
+        port: Option<u16>,
+        /// Turn the page off again
+        #[arg(long, conflicts_with = "port")]
+        off: bool,
     },
     /// Read, write and approve shared notes
     Notes {
@@ -253,6 +262,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             async_runtime()?.block_on(daemon::run(store, network, stop_signal()))?;
         }
         Commands::Status { history } => show_status(&store, history)?,
+        Commands::Web { off: true, .. } => {
+            web::turn_off(&store)?;
+            say!("Turned off. `thisbe web` turns it on again, with a new link.");
+        }
+        Commands::Web { port, off: false } => open_web_page(&store, port)?,
         Commands::Notes { command } => manage_notes(&store, command.unwrap_or(NotesCommand::List))?,
         Commands::Invite => pair(&store, None)?,
         Commands::Join { invite } => pair(&store, Some(Invite::parse(&invite)?))?,
@@ -507,6 +521,52 @@ fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
     let name = settings.people.add(person)?;
     store.save(&owner, &approver, &settings)?;
     say!("Connected with {name:?}. Run `thisbe start` if you have not yet.");
+    Ok(())
+}
+
+fn open_web_page(store: &Store, port: Option<u16>) -> Result<()> {
+    store.settings()?;
+    ensure!(
+        daemon::is_running(store)?,
+        "Thisbe is not running; run `thisbe start` first"
+    );
+    let access = web::turn_on(store, port)?;
+    let reachable = || std::net::TcpStream::connect(("127.0.0.1", access.port)).is_ok();
+    // The background program looks every second whether the page was turned on.
+    let on = (0..30).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        reachable()
+    });
+    ensure!(
+        on,
+        "the page did not start; is another program using port {}? Try --port",
+        access.port
+    );
+    let link = access.link();
+    say!("{link}\n");
+    say!("This link signs you in, so don't share it.");
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        let port = access.port;
+        say!(
+            "\nYou are connected over SSH. To open it on the computer in front of you, run this there first:"
+        );
+        say!("\n    ssh -N -L {port}:127.0.0.1:{port} THIS-COMPUTER");
+        return Ok(());
+    }
+    let opened = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(&link).status()
+    } else if cfg!(windows) {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &link])
+            .status()
+    } else if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        std::process::Command::new("xdg-open").arg(&link).status()
+    } else {
+        return Ok(());
+    };
+    if !opened.is_ok_and(|status| status.success()) {
+        say!("Open it in your browser.");
+    }
     Ok(())
 }
 

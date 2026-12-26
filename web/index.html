@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Thisbe</title>
+  <link rel="icon" href="/logo.svg">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <img src="/logo.svg" alt="" width="34" height="34">
+    <span class="name">Thisbe</span>
+    <nav aria-label="Main">
+      <a href="#now">Now</a>
+      <a href="#notes">Notes <span id="waiting" class="count" hidden></span></a>
+      <a href="#sharing">Sharing</a>
+    </nav>
+  </header>
+  <p id="problem" role="alert" hidden></p>
+  <main id="main" tabindex="-1"><p class="quiet">Loading…</p></main>
+  <noscript><p>This page needs JavaScript. Everything here also works with the <code>thisbe</code> command.</p></noscript>
+  <dialog id="dialog"></dialog>
+  <script src="/app.js"></script>
+</body>
+</html>

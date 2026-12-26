@@ -25,6 +25,7 @@ use crate::sessions;
 use crate::settings::{KeyChange, People, Settings};
 use crate::status::{Outcome, OutgoingStatus, prepare};
 use crate::store::Store;
+use crate::web;
 
 pub const PROTOCOL: &[u8] = b"thisbe/status/1";
 /// Separate, so that long notes never hold up a status and older versions can still share theirs.
@@ -85,6 +86,7 @@ pub async fn run(store: Store, network: Network, stop: impl Future<Output = ()>)
         result = keep_current(store.clone(), publish) => result,
         () = send_to_everyone(endpoint.clone(), current.clone()) => Ok(()),
         () = sync_with_repo(store.clone(), current.clone()) => Ok(()),
+        () = web::serve(store.clone()) => Ok(()),
         () = accept_everyone(store, endpoint.clone(), current) => Ok(()),
     };
     endpoint.close().await;
