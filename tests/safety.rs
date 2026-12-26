@@ -676,3 +676,22 @@ fn the_password_cannot_be_piped_or_passed_in() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("typed in a terminal"));
     assert_eq!(fs::read_to_string(home.join("settings.json")).unwrap(), before);
 }
+
+#[test]
+fn output_that_nobody_reads_is_not_an_error() {
+    let s = setup();
+    s.approve(|settings| {
+        (0..2000).for_each(|i| settings.private_words.add(&format!("word {i:0>50}")).unwrap())
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thisbe"))
+        .args(["words", "list"])
+        .env("THISBE_HOME", s.temp.path().join("home"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}

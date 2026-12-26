@@ -129,6 +129,20 @@ enum WordsCommand {
     List,
 }
 
+/// Prints a line. Unlike `println!`, stops quietly if nobody is reading any more, as in
+/// `thisbe status | head -1`.
+macro_rules! say {
+    () => { print_line(format_args!("")) };
+    ($($text:tt)*) => { print_line(format_args!($($text)*)) };
+}
+
+fn print_line(text: std::fmt::Arguments) {
+    if let Err(error) = writeln!(std::io::stdout(), "{text}") {
+        let nobody_reading = error.kind() == std::io::ErrorKind::BrokenPipe;
+        std::process::exit(if nobody_reading { 0 } else { 1 });
+    }
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(code) => code,
@@ -144,17 +158,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Commands::Setup { name } => {
             ensure!(!store.is_set_up(), "Thisbe is already set up");
-            println!("Choose an approval password of at least {MIN_PASSWORD_CHARS} characters.");
-            println!("It proves that you, not an agent, approved something. It can't be recovered.");
+            say!("Choose an approval password of at least {MIN_PASSWORD_CHARS} characters.");
+            say!("It proves that you, not an agent, approved something. It can't be recovered.");
             store.set_up(&name, &ask_new_password()?)?;
-            println!("Ready. Nothing is shared until you add a project and connect with someone.");
+            say!("Ready. Nothing is shared until you add a project and connect with someone.");
         }
         Commands::Run => {
             let settings = store.settings()?;
             let network = Network::Public {
                 relay: settings.relay,
             };
-            println!("Thisbe is running. Press Ctrl+C to stop.");
+            say!("Thisbe is running. Press Ctrl+C to stop.");
             async_runtime()?.block_on(daemon::run(store, network, stop_signal()))?;
         }
         Commands::Status { history } => show_status(&store, history)?,
@@ -163,7 +177,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::People(PeopleCommand::List) => {
             let settings = store.settings()?;
             for person in settings.people.iter() {
-                println!("{}  {}", person.name, person.machine.fmt_short());
+                say!("{}  {}", person.name, person.machine.fmt_short());
             }
             say_if_empty(settings.people.iter(), "You are not connected to anyone.");
         }
@@ -172,12 +186,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 s.people.remove(&name).map(drop)
             })?;
             inbox::tidy(&store, &store.settings()?)?;
-            println!("Removed. They keep what they already received.");
+            say!("Removed. They keep what they already received.");
         }
         Commands::Project(ProjectCommand::List) => {
             let settings = store.settings()?;
             for project in settings.projects.iter() {
-                println!("{}  {}", project.name, project.root.display());
+                say!("{}  {}", project.name, project.root.display());
             }
             say_if_empty(settings.projects.iter(), "No projects are shared.");
         }
@@ -188,30 +202,30 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 root.display()
             );
             change(&store, &question, |s| s.projects.add(&name, &root).map(drop))?;
-            println!("Shared.");
+            say!("Shared.");
         }
         Commands::Project(ProjectCommand::Remove { name }) => {
             change(&store, &format!("Stop sharing {name:?}?"), |s| {
                 s.projects.remove(&name)
             })?;
-            println!("No longer shared.");
+            say!("No longer shared.");
         }
         Commands::Words(WordsCommand::List) => {
             let settings = store.settings()?;
-            settings.private_words.iter().for_each(|word| println!("{word}"));
+            settings.private_words.iter().for_each(|word| say!("{word}"));
             say_if_empty(settings.private_words.iter(), "There are no private words.");
         }
         Commands::Words(WordsCommand::Add { word }) => {
             change(&store, &format!("Never send {word:?}?"), |s| {
                 s.private_words.add(&word)
             })?;
-            println!("Added.");
+            say!("Added.");
         }
         Commands::Words(WordsCommand::Remove { word }) => {
             change(&store, &format!("Allow {word:?} to be sent again?"), |s| {
                 s.private_words.remove(&word)
             })?;
-            println!("Removed.");
+            say!("Removed.");
         }
         Commands::Check {
             folder,
@@ -238,24 +252,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .read_to_string(&mut text)
                 .context("could not read the text")?;
             let findings = scan(&text, &store.settings()?.allowed);
-            findings.iter().for_each(|finding| println!("{finding}"));
+            findings.iter().for_each(|finding| say!("{finding}"));
             if !findings.is_empty() {
                 return Ok(ExitCode::from(2));
             }
-            println!("Nothing found. The scan can miss secrets.");
+            say!("Nothing found. The scan can miss secrets.");
         }
         Commands::Allow { text } => {
             let findings = scan(&text, &store.settings()?.allowed);
             ensure!(!findings.is_empty(), "the scan finds nothing in that text");
-            println!("Allow this to be shared from now on?");
+            say!("Allow this to be shared from now on?");
             for finding in &findings {
-                println!("  {}: {:?}", finding.kind, finding.reveal());
+                say!("  {}: {:?}", finding.kind, finding.reveal());
             }
             change(&store, "", |s| {
                 findings.iter().for_each(|finding| s.allowed.add(finding));
                 Ok(())
             })?;
-            println!("Allowed.");
+            say!("Allowed.");
         }
         Commands::Password => {
             let old = store.owner()?;
@@ -267,7 +281,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let (new, approver) = Owner::create(&new_password)?;
             settings.change_key(&old, &old_password, &new)?;
             store.save(&new, &approver, &settings)?;
-            println!("Changed.");
+            say!("Changed.");
         }
         Commands::Relay { address } => {
             let relay = match address.as_str() {
@@ -278,7 +292,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 s.relay = relay;
                 Ok(())
             })?;
-            println!("Changed. Restart `thisbe run` to use it.");
+            say!("Changed. Restart `thisbe run` to use it.");
         }
         Commands::Connect { agent } => connect_help(agent)?,
         Commands::Hook { agent } => {
@@ -291,8 +305,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 Ok(None)
             };
             match (output, agent) {
-                (Ok(Some(text)), _) => println!("{text}"),
-                (_, Agent::Antigravity) => println!("{{}}"),
+                (Ok(Some(text)), _) => say!("{text}"),
+                (_, Agent::Antigravity) => say!("{{}}"),
                 (Err(error), _) => eprintln!("Thisbe: {error:#}"),
                 (Ok(None), _) => {}
             }
@@ -313,7 +327,7 @@ fn change(store: &Store, question: &str, edit: impl FnOnce(&mut Settings) -> Res
     edit(&mut settings)?;
     let before = format!("{:?}", store.settings()?);
     if !question.is_empty() {
-        println!("{question}");
+        say!("{question}");
     }
     let (owner, approver) = unlock(store)?;
     let _lock = store.lock("settings")?;
@@ -347,9 +361,9 @@ struct AskPerson;
 
 impl Confirm for AskPerson {
     async fn confirm(&self, name: &str, words: &str) -> Result<bool> {
-        println!("\nConnected to {name:?}. Call them, or ask in person, and compare these words:\n");
-        println!("    {words}\n");
-        println!("If the words differ, someone may be in the middle. Answer no.");
+        say!("\nConnected to {name:?}. Call them, or ask in person, and compare these words:\n");
+        say!("    {words}\n");
+        say!("If the words differ, someone may be in the middle. Answer no.");
         tokio::task::spawn_blocking(|| {
             print!("Do they see the same words? (yes/no) ");
             std::io::stdout().flush()?;
@@ -367,11 +381,11 @@ fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
         "connecting with someone needs a person at a terminal"
     );
     let settings = store.settings()?;
-    println!("The person you connect with will see the status of every project you share:");
+    say!("The person you connect with will see the status of every project you share:");
     settings
         .projects
         .iter()
-        .for_each(|project| println!("  {}", project.name));
+        .for_each(|project| say!("  {}", project.name));
     say_if_empty(settings.projects.iter(), "  (none yet)");
     let (owner, approver) = unlock(store)?;
     let me = Me::new(&settings.person, &owner, &approver, store.machine_key()?)?;
@@ -384,7 +398,7 @@ fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
         let endpoint = network.endpoint(SecretKey::generate(), pairing::PROTOCOL).await?;
         let person = match invite {
             Some(invite) => {
-                println!("Connecting…");
+                say!("Connecting…");
                 pairing::join(&endpoint, &invite, &me, &AskPerson).await
             }
             None => {
@@ -392,10 +406,8 @@ fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
                 let online = tokio::time::timeout(std::time::Duration::from_secs(20), endpoint.online());
                 online.await.context("could not reach the internet")?;
                 let invite = Invite::new(endpoint.id())?;
-                println!(
-                    "\nSend this invite to one person. It works once, for 10 minutes, while this waits:\n"
-                );
-                println!("    thisbe join {}\n", invite.code());
+                say!("\nSend this invite to one person. It works once, for 10 minutes, while this waits:\n");
+                say!("    thisbe join {}\n", invite.code());
                 pairing::invite(&endpoint, &invite, &me, &AskPerson).await
             }
         };
@@ -407,14 +419,14 @@ fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
     let mut settings = store.settings()?;
     let name = settings.people.add(person)?;
     store.save(&owner, &approver, &settings)?;
-    println!("Connected with {name:?}. Keep `thisbe run` running to share status.");
+    say!("Connected with {name:?}. Keep `thisbe run` running to share status.");
     Ok(())
 }
 
 fn show_check(settings: &Settings, report: &Report) -> Result<ExitCode> {
     match prepare(settings, report)? {
         Outcome::Ready { status, left_out } => {
-            println!("{}", serde_json::to_string_pretty(&status)?);
+            say!("{}", serde_json::to_string_pretty(&status)?);
             for item in left_out {
                 eprintln!("Left out {:?}: {}", item.file, item.reason);
             }
@@ -435,13 +447,13 @@ fn show_status(store: &Store, history: bool) -> Result<()> {
         let latest = inbox::latest(store, &person.machine)?;
         let age = now().saturating_sub(latest.last_seen);
         match latest.last_seen {
-            0 => println!("{}: nothing received yet", person.name),
-            _ if age < inbox::OFFLINE_SECONDS => println!("{}: online", person.name),
-            _ => println!("{}: last seen {}", person.name, ago(age)),
+            0 => say!("{}: nothing received yet", person.name),
+            _ if age < inbox::OFFLINE_SECONDS => say!("{}: online", person.name),
+            _ => say!("{}: last seen {}", person.name, ago(age)),
         }
         if history {
             for entry in inbox::history(store, &person.machine)? {
-                println!("  {}", ago(now().saturating_sub(entry.at)));
+                say!("  {}", ago(now().saturating_sub(entry.at)));
                 show_received(&entry.status);
             }
         } else {
@@ -450,7 +462,7 @@ fn show_status(store: &Store, history: bool) -> Result<()> {
     }
     say_if_empty(settings.people.iter(), "You are not connected to anyone.");
 
-    println!("\nYou:");
+    say!("\nYou:");
     let reports = sessions::reports(store)?;
     say_if_empty(reports.iter(), "  No agent has reported anything.");
     for report in reports {
@@ -460,10 +472,10 @@ fn show_status(store: &Store, history: bool) -> Result<()> {
             }
             Ok(Outcome::NotShared) => {}
             Ok(Outcome::Blocked(fields)) => {
-                println!("  {} is blocked, so nothing about it is sent:", report.agent);
-                fields.iter().for_each(|field| println!("    {field}"));
+                say!("  {} is blocked, so nothing about it is sent:", report.agent);
+                fields.iter().for_each(|field| say!("    {field}"));
             }
-            Err(error) => println!("  {} can't be shared: {error:#}", report.agent),
+            Err(error) => say!("  {} can't be shared: {error:#}", report.agent),
         }
     }
     Ok(())
@@ -479,9 +491,9 @@ fn show_received(status: &inbox::ReceivedStatus) {
         Activity::Working => "working",
         Activity::Waiting => "waiting",
     };
-    println!("  {} on {}{branch}: {activity}", status.agent, status.project);
+    say!("  {} on {}{branch}: {activity}", status.agent, status.project);
     if let Some(summary) = &status.summary {
-        println!("    {summary}");
+        say!("    {summary}");
     }
     if !status.files.is_empty() {
         let more = if status.more_files > 0 {
@@ -489,7 +501,7 @@ fn show_received(status: &inbox::ReceivedStatus) {
         } else {
             String::new()
         };
-        println!("    Files: {}{more}", status.files.join(", "));
+        say!("    Files: {}{more}", status.files.join(", "));
     }
 }
 
@@ -504,7 +516,7 @@ fn ago(seconds: u64) -> String {
 
 fn say_if_empty<T>(mut items: impl Iterator<Item = T>, text: &str) {
     if items.next().is_none() {
-        println!("{text}");
+        say!("{text}");
     }
 }
 
@@ -527,9 +539,9 @@ fn connect_help(agent: Agent) -> Result<()> {
             ];
             let hooks: serde_json::Map<_, _> =
                 events.map(|e| (e.to_owned(), hook.clone())).into_iter().collect();
-            println!("1. Add the tools:\n\n    claude mcp add --scope user thisbe -- {quoted} mcp\n");
-            println!("2. Merge this into ~/.claude/settings.json, keeping any hooks you already have:\n");
-            println!(
+            say!("1. Add the tools:\n\n    claude mcp add --scope user thisbe -- {quoted} mcp\n");
+            say!("2. Merge this into ~/.claude/settings.json, keeping any hooks you already have:\n");
+            say!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({"hooks": hooks}))?
             );
@@ -540,14 +552,14 @@ fn connect_help(agent: Agent) -> Result<()> {
                 "SessionStart": [hook], "PreInvocation": [hook], "Stop": [hook],
                 "PostToolUse": [{"matcher": "*", "hooks": [hook]}],
             }});
-            println!("1. Merge this into ~/.gemini/config/mcp_config.json:\n");
+            say!("1. Merge this into ~/.gemini/config/mcp_config.json:\n");
             let server = serde_json::json!({"mcpServers": {"thisbe": {"command": program, "args": ["mcp"]}}});
-            println!("{}\n", serde_json::to_string_pretty(&server)?);
-            println!("2. Merge this into ~/.gemini/config/hooks.json:\n");
-            println!("{}", serde_json::to_string_pretty(&hooks)?);
+            say!("{}\n", serde_json::to_string_pretty(&server)?);
+            say!("2. Merge this into ~/.gemini/config/hooks.json:\n");
+            say!("{}", serde_json::to_string_pretty(&hooks)?);
         }
     }
-    println!("\nThen start a new session.");
+    say!("\nThen start a new session.");
     Ok(())
 }
 

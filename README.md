@@ -109,6 +109,18 @@ thisbe run
 Then use `thisbe status` to see what everyone is doing, or
 `thisbe status --history` for the last 7 days.
 
+### Updating
+
+In the folder you cloned:
+
+```sh
+git pull
+cargo install --locked --path .
+```
+
+Then stop `thisbe run` and start it again. Your settings and connections are
+kept.
+
 ### More commands
 
 | Command | What it does |
