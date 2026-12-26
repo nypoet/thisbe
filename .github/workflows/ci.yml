@@ -37,6 +37,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Background service
+        if: runner.os == 'macOS'
+        run: cargo test --locked --test safety -- --ignored
 
   oldest-rust:
     name: Oldest supported Rust

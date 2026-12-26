@@ -13,7 +13,7 @@ use thisbe::sessions::{self, Agent};
 use thisbe::settings::Settings;
 use thisbe::status::{Activity, Outcome, Report, prepare};
 use thisbe::store::{Store, now};
-use thisbe::{daemon, inbox, mcp};
+use thisbe::{daemon, inbox, mcp, service};
 use zeroize::Zeroizing;
 
 /// Share what your coding agents are working on with people you trust.
@@ -31,7 +31,13 @@ enum Commands {
         /// The name other people will see
         name: String,
     },
-    /// Send and receive status until stopped
+    /// Send and receive status in the background, now and whenever you log in
+    ///
+    /// Run this again after updating Thisbe.
+    Start,
+    /// Stop sending and receiving in the background
+    Stop,
+    /// Send and receive status in this terminal until stopped
     Run,
     /// Show what everyone is working on, and what you are sharing
     Status {
@@ -163,6 +169,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
             store.set_up(&name, &ask_new_password()?)?;
             say!("Ready. Nothing is shared until you add a project and connect with someone.");
         }
+        Commands::Start => {
+            store.settings()?;
+            service::start(&std::env::current_exe()?)?;
+            // Wait to see whether it keeps running, for example if `thisbe run` is open elsewhere.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            ensure!(
+                daemon::is_running(&store)?,
+                "it did not start; try `thisbe run` to see why"
+            );
+            say!("Thisbe is running in the background, and will start when you log in.");
+        }
+        Commands::Stop => {
+            if service::stop()? {
+                say!("Stopped. Thisbe will not start when you log in.");
+            } else {
+                say!("Thisbe was not set up to run in the background.");
+            }
+        }
         Commands::Run => {
             let settings = store.settings()?;
             let network = Network::Public {
@@ -292,7 +316,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 s.relay = relay;
                 Ok(())
             })?;
-            say!("Changed. Restart `thisbe run` to use it.");
+            say!("Changed. Run `thisbe start` again to use it.");
         }
         Commands::Connect { agent } => connect_help(agent)?,
         Commands::Hook { agent } => {
@@ -419,7 +443,7 @@ fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
     let mut settings = store.settings()?;
     let name = settings.people.add(person)?;
     store.save(&owner, &approver, &settings)?;
-    say!("Connected with {name:?}. Keep `thisbe run` running to share status.");
+    say!("Connected with {name:?}. Run `thisbe start` if you have not yet.");
     Ok(())
 }
 
@@ -462,6 +486,9 @@ fn show_status(store: &Store, history: bool) -> Result<()> {
     }
     say_if_empty(settings.people.iter(), "You are not connected to anyone.");
 
+    if !daemon::is_running(store)? {
+        say!("\nThisbe is not running, so nothing is sent or received. Run `thisbe start`.");
+    }
     say!("\nYou:");
     let reports = sessions::reports(store)?;
     say_if_empty(reports.iter(), "  No agent has reported anything.");
@@ -476,6 +503,20 @@ fn show_status(store: &Store, history: bool) -> Result<()> {
                 fields.iter().for_each(|field| say!("    {field}"));
             }
             Err(error) => say!("  {} can't be shared: {error:#}", report.agent),
+        }
+    }
+    say!("\nHooks:");
+    let health = sessions::hook_health(store)?;
+    say_if_empty(health.iter(), "  None have run yet. See `thisbe connect`.");
+    for hook in health {
+        let when = ago(now().saturating_sub(hook.last_ran));
+        match hook.problem {
+            Some(problem) => say!("  {}: failed {when}: {problem}", hook.agent),
+            None if hook.shared => say!("  {}: working, last ran {when}", hook.agent),
+            None => say!(
+                "  {}: working, last ran {when} in a folder that is not shared",
+                hook.agent
+            ),
         }
     }
     Ok(())

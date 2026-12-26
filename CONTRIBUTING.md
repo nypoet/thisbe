@@ -45,6 +45,7 @@ server.
 | `src/pairing.rs` | Connects two people for the first time |
 | `src/daemon.rs`, `src/network.rs` | Sends and receives status |
 | `src/inbox.rs` | Checks and keeps what others sent |
+| `src/service.rs` | Runs Thisbe in the background |
 | `src/mcp.rs` | The tools agents can use |
 
 ## Rules for changes

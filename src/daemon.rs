@@ -54,6 +54,10 @@ struct Current {
     sessions: Vec<OutgoingStatus>,
 }
 
+pub fn is_running(store: &Store) -> Result<bool> {
+    Ok(store.try_lock("daemon")?.is_none())
+}
+
 /// Runs until `stop` finishes. Only one can run per folder.
 pub async fn run(store: Store, network: Network, stop: impl Future<Output = ()>) -> Result<()> {
     let Some(_lock) = store.try_lock("daemon")? else {

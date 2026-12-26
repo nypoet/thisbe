@@ -10,6 +10,7 @@ pub mod network;
 pub mod pairing;
 pub mod projects;
 pub mod scan;
+pub mod service;
 pub mod sessions;
 pub mod settings;
 pub mod status;

@@ -100,14 +100,17 @@ Other agents that support MCP can run `thisbe mcp` and set their own summary.
 invite to the other, who runs the `thisbe join` command it shows. Compare the
 four words by phone or in person before you both answer yes.
 
-**4. Keep it running** to send and receive.
+**4. Start it.** Thisbe then runs in the background, now and whenever you log in.
 
 ```sh
-thisbe run
+thisbe start
 ```
 
+On Windows, or on Linux without systemd, keep `thisbe run` open instead.
+
 Then use `thisbe status` to see what everyone is doing, or
-`thisbe status --history` for the last 7 days.
+`thisbe status --history` for the last 7 days. It also shows whether your agents'
+hooks are working.
 
 ### Updating
 
@@ -116,10 +119,10 @@ In the folder you cloned:
 ```sh
 git pull
 cargo install --locked --path .
+thisbe start
 ```
 
-Then stop `thisbe run` and start it again. Your settings and connections are
-kept.
+Your settings and connections are kept.
 
 ### More commands
 
@@ -128,6 +131,7 @@ kept.
 | `thisbe check --summary "..." FILE...` | Shows what would be sent, without sending it |
 | `thisbe words add "Big Client"` | Never sends a status containing these words |
 | `thisbe allow "..."` | Marks something the scan found as a false alarm |
+| `thisbe stop` | Stops sharing until you run `thisbe start` |
 | `thisbe people remove "Sam"` | Stops sharing with someone |
 | `thisbe relay https://relay.example.com` | Uses your own iroh relay |
 | `thisbe password` | Changes your approval password |
@@ -140,7 +144,7 @@ agent hooks / MCP ──▶ project list ──▶ secret and word scan ──�
 
 Hooks tell Thisbe when an agent starts, changes a file or waits. Thisbe reads
 only the few fields it needs and writes nothing about projects you haven't
-listed. `thisbe run` checks each status and sends it to every connected machine,
+listed. The background program checks each status and sends it to every connected machine,
 which checks it again before saving it.
 
 Your settings are signed with a key made from your approval password. If they

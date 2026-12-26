@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -18,6 +18,7 @@ use crate::status::{Activity, MAX_SUMMARY, Report, clean_line, session_label};
 use crate::store::{Store, now};
 
 const FOLDER: &str = "sessions";
+const HEALTH: &str = "hooks.json";
 /// A file counts as "being changed" for this long after its last change.
 const FILE_SECONDS: u64 = 2 * 60 * 60;
 /// A session that ended without saying so is dropped after this long.
@@ -78,21 +79,25 @@ struct AntigravityEvent {
     conversation_id: String,
     root_conversation_id: Option<String>,
     cwd: Option<PathBuf>,
-    #[serde(default)]
-    workspace_paths: Vec<PathBuf>,
+    workspace_paths: Option<Vec<PathBuf>>,
     tool_call: Option<AntigravityTool>,
 }
 
 #[derive(Deserialize)]
 struct AntigravityTool {
-    name: String,
-    args: Option<AntigravityToolArgs>,
+    name: Option<String>,
+    /// Only the path is read from this.
+    args: Option<serde_json::Value>,
 }
 
-#[derive(Deserialize)]
-struct AntigravityToolArgs {
-    #[serde(rename = "Path")]
-    path: Option<PathBuf>,
+/// When an agent's hooks last ran, so that people can tell whether they work.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookHealth {
+    pub agent: String,
+    pub last_ran: u64,
+    /// Whether it was in a shared project. Which folder it was is not kept.
+    pub shared: bool,
+    pub problem: Option<String>,
 }
 
 enum Event {
@@ -106,9 +111,52 @@ enum Event {
 
 /// Handles one hook event and returns what to print, which is never text from another person.
 pub fn hook(store: &Store, agent: Agent, input: &str) -> Result<Option<String>> {
-    let (id, folder, event) = match agent {
+    let result = handle(store, agent, input);
+    if let Err(error) = &result {
+        note_health(store, agent, false, Some(format!("{error:#}")))?;
+    }
+    result
+}
+
+/// Says what was wrong without quoting the input, which may contain a prompt.
+fn unexpected_input(error: &serde_json::Error) -> anyhow::Error {
+    let text = error.to_string();
+    if text.starts_with("missing field") {
+        anyhow::anyhow!("unexpected hook input: {text}")
+    } else {
+        anyhow::anyhow!("unexpected hook input at column {}", error.column())
+    }
+}
+
+fn note_health(store: &Store, agent: Agent, shared: bool, problem: Option<String>) -> Result<()> {
+    let _lock = store.lock(FOLDER)?;
+    let mut all = hook_health(store)?;
+    let new = HookHealth {
+        agent: agent.name().to_owned(),
+        last_ran: now(),
+        shared,
+        problem,
+    };
+    if let Some(old) = all.iter().find(|h| h.agent == new.agent) {
+        // Tools can run many times a second, and this only needs to be roughly right.
+        let same = old.shared == new.shared && old.problem == new.problem;
+        if same && new.last_ran.saturating_sub(old.last_ran) < 30 {
+            return Ok(());
+        }
+    }
+    all.retain(|h| h.agent != new.agent);
+    all.push(new);
+    store.write(Path::new(HEALTH), &all)
+}
+
+pub fn hook_health(store: &Store) -> Result<Vec<HookHealth>> {
+    Ok(store.read(Path::new(HEALTH))?.unwrap_or_default())
+}
+
+fn handle(store: &Store, agent: Agent, input: &str) -> Result<Option<String>> {
+    let (id, folders, event): (_, Vec<PathBuf>, _) = match agent {
         Agent::ClaudeCode => {
-            let e: ClaudeEvent = serde_json::from_str(input).context("unexpected hook input")?;
+            let e: ClaudeEvent = serde_json::from_str(input).map_err(|e| unexpected_input(&e))?;
             let changed = e.tool_input.and_then(|i| i.file_path.or(i.notebook_path));
             let edits = matches!(
                 e.tool_name.as_deref(),
@@ -122,23 +170,28 @@ pub fn hook(store: &Store, agent: Agent, input: &str) -> Result<Option<String>> 
                 "SessionEnd" => Event::Ended,
                 _ => Event::Other,
             };
-            (e.session_id, Some(e.cwd), event)
+            (e.session_id, vec![e.cwd], event)
         }
         Agent::Antigravity => {
-            let e: AntigravityEvent = serde_json::from_str(input).context("unexpected hook input")?;
-            let subagent = e
-                .root_conversation_id
-                .as_ref()
-                .is_some_and(|root| *root != e.conversation_id);
-            let changed = e
-                .tool_call
-                .filter(|t| {
-                    matches!(
-                        t.name.as_str(),
-                        "edit_file" | "write_file" | "replace_file_content" | "write_to_file"
-                    )
-                })
-                .and_then(|t| t.args?.path);
+            let e: AntigravityEvent = serde_json::from_str(input).map_err(|e| unexpected_input(&e))?;
+            let root = e.root_conversation_id.filter(|root| !root.is_empty());
+            let subagent = root.as_ref().is_some_and(|root| *root != e.conversation_id);
+            let edits = [
+                "edit_file",
+                "write_file",
+                "write_to_file",
+                "replace_file_content",
+                "multi_replace_file_content",
+            ];
+            let changed = e.tool_call.and_then(|tool| {
+                let args = tool.args.as_ref()?;
+                let path = args
+                    .get("Path")
+                    .or_else(|| args.get("TargetFile"))?
+                    .as_str()
+                    .map(PathBuf::from);
+                path.filter(|_| tool.name.is_some_and(|name| edits.contains(&name.as_str())))
+            });
             let event = match e.hook_event_name.as_str() {
                 "SessionStart" => Event::Started,
                 "PreInvocation" => Event::Working,
@@ -147,18 +200,31 @@ pub fn hook(store: &Store, agent: Agent, input: &str) -> Result<Option<String>> 
                 "Stop" if !subagent => Event::Waiting,
                 _ => Event::Other,
             };
-            let folder = e.cwd.or_else(|| e.workspace_paths.into_iter().next());
-            (e.root_conversation_id.unwrap_or(e.conversation_id), folder, event)
+            // The agent's own folder may be somewhere else than the project it works on.
+            let folders = e
+                .cwd
+                .into_iter()
+                .chain(e.workspace_paths.into_iter().flatten())
+                .collect();
+            (root.unwrap_or(e.conversation_id), folders, event)
         }
     };
-    let folder = folder.context("the hook did not say which folder the agent is in")?;
+    ensure!(
+        !folders.is_empty(),
+        "the hook did not say which folder the agent is in"
+    );
+    let projects = store.settings()?.projects;
+    let shared = folders
+        .into_iter()
+        .find(|folder| projects.containing(folder).is_some());
+    note_health(store, agent, shared.is_some(), None)?;
     let label = label(&id);
 
-    if matches!(event, Event::Ended) || store.settings()?.projects.containing(&folder).is_none() {
+    let Some(folder) = shared.filter(|_| !matches!(event, Event::Ended)) else {
         // Nothing about unshared projects is written down, even here.
         remove(store, &label)?;
         return Ok(None);
-    }
+    };
     if matches!(event, Event::Other) {
         return Ok(None);
     }

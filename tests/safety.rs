@@ -695,3 +695,84 @@ fn output_that_nobody_reads_is_not_an_error() {
     assert!(output.status.success());
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 }
+
+#[test]
+fn antigravity_may_run_outside_the_project_it_works_on() {
+    let s = setup();
+    let input = |workspace: &Path| {
+        serde_json::json!({
+            "hookEventName": "PreInvocation", "conversationId": "c", "rootConversationId": "",
+            "workspacePaths": [workspace], "cwd": s.temp.path(),
+        })
+        .to_string()
+    };
+    hook(&s.store, Agent::Antigravity, &input(&s.project)).unwrap();
+    let reports = sessions::reports(&s.store).unwrap();
+    assert_eq!((reports.len(), &reports[0].folder), (1, &s.project));
+
+    hook(
+        &s.store,
+        Agent::Antigravity,
+        &input(&s.temp.path().join("private-client")),
+    )
+    .unwrap();
+    assert!(sessions::reports(&s.store).unwrap().is_empty());
+    let health = &sessions::hook_health(&s.store).unwrap()[0];
+    assert!(!health.shared && health.problem.is_none());
+    assert!(!everything_saved(&s.temp.path().join("home")).contains("private-client"));
+}
+
+#[test]
+fn hook_problems_are_noted_without_quoting_the_input() {
+    let s = setup();
+    for input in [
+        "PRIVATE",
+        r#"{"hookEventName": {"PRIVATE": 1}}"#,
+        r#"{"prompt": "PRIVATE"}"#,
+        r#""PRIVATE""#,
+    ] {
+        assert!(hook(&s.store, Agent::Antigravity, input).is_err());
+        let health = sessions::hook_health(&s.store).unwrap();
+        assert!(
+            health[0]
+                .problem
+                .as_ref()
+                .unwrap()
+                .contains("unexpected hook input")
+        );
+    }
+    assert!(!everything_saved(&s.temp.path().join("home")).contains("PRIVATE"));
+}
+
+/// Uses a separate service, because the copy has its own folder. CI runs this one.
+#[test]
+#[ignore = "adds a real background service to this computer for a moment"]
+fn the_background_service_starts_restarts_and_stops() {
+    let s = setup();
+    let home = s.temp.path().join("home");
+    let thisbe = |argument: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_thisbe"))
+            .arg(argument)
+            .env("THISBE_HOME", &home)
+            .output();
+        let output = output.unwrap();
+        (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    };
+    let running = || thisbe::daemon::is_running(&s.store).unwrap();
+    let (first, again) = (thisbe("start"), thisbe("start"));
+    let ran = running();
+    let stopped = thisbe("stop");
+    assert!(
+        first.0 && again.0 && ran && stopped.0,
+        "{first:?} {again:?} {stopped:?}"
+    );
+    assert!(!running());
+    assert!(thisbe("stop").1.contains("not set up"));
+}

@@ -16,3 +16,5 @@ All notable changes to this project are documented here. The format follows
 - An approval password that is needed to share a project or connect with someone.
 - Hooks for Claude Code and Antigravity, and an MCP server with `team_status` and
   `set_summary`.
+- `thisbe start` and `thisbe stop` to run in the background on Linux and macOS.
+- `thisbe status` shows whether agents' hooks are working.
