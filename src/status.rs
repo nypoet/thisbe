@@ -127,24 +127,27 @@ pub fn prepare(settings: &Settings, report: &Report) -> Result<Outcome> {
 
     let blocked: Vec<_> = status
         .texts()
-        .flat_map(|(field, text)| {
-            let secrets = scan(text, &settings.allowed)
-                .into_iter()
-                .map(|finding| finding.to_string());
-            let word = settings
-                .private_words
-                .find(text)
-                .map(|word| format!("private word {word:?}"));
-            secrets
-                .chain(word)
-                .map(move |reason| BlockedField { field, reason })
-        })
+        .flat_map(|(field, text)| block_reasons(settings, field, text))
         .collect();
     if blocked.is_empty() {
         Ok(Outcome::Ready { status, left_out })
     } else {
         Ok(Outcome::Blocked(blocked))
     }
+}
+
+/// Secrets and private words in one piece of text.
+pub(crate) fn block_reasons(settings: &Settings, field: &'static str, text: &str) -> Vec<BlockedField> {
+    let secrets = scan(text, &settings.allowed);
+    let secrets = secrets.into_iter().map(|finding| finding.to_string());
+    let word = settings
+        .private_words
+        .find(text)
+        .map(|word| format!("private word {word:?}"));
+    secrets
+        .chain(word)
+        .map(|reason| BlockedField { field, reason })
+        .collect()
 }
 
 impl OutgoingStatus {
@@ -215,6 +218,15 @@ static FULL_PATH: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("built-in pattern")
 });
+
+static HOME_FOLDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^\w./])(?:/(?:home|users)/\w|[a-z]:[\\/]users[\\/]\w)").expect("built-in pattern")
+});
+
+/// Less strict than for a summary: a note may mention `/etc/hosts`, but not someone's own folders.
+pub(crate) fn mentions_home_folder(text: &str, project: &Project) -> bool {
+    HOME_FOLDER.is_match(text) || project.root.to_str().is_some_and(|root| text.contains(root))
+}
 
 fn mentions_full_path(text: &str, project: &Project) -> bool {
     FULL_PATH.is_match(text) || project.root.to_str().is_some_and(|root| text.contains(root))

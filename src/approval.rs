@@ -28,7 +28,7 @@ pub struct Owner {
 }
 
 /// Content together with the signature that approves it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signed {
     payload: String,
     signature: String,
@@ -43,6 +43,8 @@ pub enum Purpose {
     Machine,
     /// Replacing this approval key with a new one.
     KeyChange,
+    /// A note to share, or its removal.
+    Note,
 }
 
 impl Purpose {
@@ -51,6 +53,7 @@ impl Purpose {
             Purpose::Settings => "thisbe/v1/settings",
             Purpose::Machine => "thisbe/v1/machine",
             Purpose::KeyChange => "thisbe/v1/key-change",
+            Purpose::Note => "thisbe/v1/note",
         }
     }
 }

@@ -20,3 +20,5 @@ All notable changes to this project are documented here. The format follows
 - `thisbe status` shows whether agents' hooks are working.
 - `thisbe connect --install` to add Thisbe to an agent's settings, with a backup.
 - `thisbe status` says when the folder of a shared project is gone.
+- Notes: agents draft them, people approve the exact text, and connected people
+  receive them signed by their author. Others can reply to a note or hide it.

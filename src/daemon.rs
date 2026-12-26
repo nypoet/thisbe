@@ -16,15 +16,20 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
+use crate::approval::Signed;
 use crate::inbox::{self, MAX_SESSIONS, ReceivedStatus};
 use crate::network::{Network, receive, send};
+use crate::notes::{self, Message, OutgoingNote};
 use crate::sessions;
-use crate::settings::{People, Settings};
+use crate::settings::{KeyChange, People, Settings};
 use crate::status::{Outcome, OutgoingStatus, prepare};
 use crate::store::Store;
 
 pub const PROTOCOL: &[u8] = b"thisbe/status/1";
+/// Separate, so that long notes never hold up a status and older versions can still share theirs.
+pub const NOTES_PROTOCOL: &[u8] = b"thisbe/notes/1";
 const MAX_MESSAGE: usize = 512 * 1024;
+const MAX_NOTE_MESSAGE: usize = 128 * 1024;
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// Git is asked for the branch and ignored files this often, even if nothing else changed.
 const FULL_CHECK: Duration = Duration::from_secs(15);
@@ -32,6 +37,7 @@ const HEARTBEAT: Duration = Duration::from_secs(60);
 /// The least time between two messages on one connection, for sending and for receiving.
 const SEND_GAP: Duration = Duration::from_secs(2);
 const RECEIVE_GAP: Duration = Duration::from_millis(500);
+const NOTE_RECEIVE_GAP: Duration = Duration::from_millis(20);
 const PATIENCE: Duration = Duration::from_secs(20);
 const MAX_HANDSHAKES: usize = 16;
 
@@ -52,6 +58,8 @@ struct Current {
     version: u64,
     people: People,
     sessions: Vec<OutgoingStatus>,
+    notes: Arc<Vec<OutgoingNote>>,
+    key_changes: Vec<KeyChange>,
 }
 
 pub fn is_running(store: &Store) -> Result<bool> {
@@ -63,8 +71,10 @@ pub async fn run(store: Store, network: Network, stop: impl Future<Output = ()>)
     let Some(_lock) = store.try_lock("daemon")? else {
         bail!("Thisbe is already running")
     };
-    inbox::tidy(&store, &store.settings()?)?;
-    let endpoint = network.endpoint(store.machine_key()?, PROTOCOL).await?;
+    tidy_all(&store, &store.settings()?)?;
+    let endpoint = network
+        .endpoint(store.machine_key()?, &[PROTOCOL, NOTES_PROTOCOL])
+        .await?;
     let (publish, current) = watch::channel(Arc::new(Current::default()));
     let result = tokio::select! {
         () = stop => Ok(()),
@@ -77,7 +87,7 @@ pub async fn run(store: Store, network: Network, stop: impl Future<Output = ()>)
 }
 
 async fn keep_current(store: Store, publish: watch::Sender<Arc<Current>>) -> Result<()> {
-    let mut last_check: Option<(Instant, String)> = None;
+    let mut last_check: Check = None;
     let mut last_content = String::new();
     let mut last_error = String::new();
     let mut last_tidy = Instant::now();
@@ -93,16 +103,12 @@ async fn keep_current(store: Store, publish: watch::Sender<Arc<Current>>) -> Res
         }
         match result {
             Ok(None) => {}
-            Ok(Some((people, sessions))) => {
+            Ok(Some(shareable)) => {
                 last_error.clear();
-                let content = without_times(&people, &sessions)?;
+                let content = without_times(&shareable)?;
                 let version = publish.borrow().version + u64::from(content != last_content);
                 last_content = content;
-                publish.send_replace(Arc::new(Current {
-                    version,
-                    people,
-                    sessions,
-                }));
+                publish.send_replace(Arc::new(Current { version, ..shareable }));
             }
             Err(error) => {
                 let error = format!("{error:#}");
@@ -122,31 +128,62 @@ async fn keep_current(store: Store, publish: watch::Sender<Arc<Current>>) -> Res
     }
 }
 
-type Check = Option<(Instant, String)>;
-type Shareable = Option<(People, Vec<OutgoingStatus>)>;
+/// What was seen at the last check, to avoid repeating work.
+struct Seen {
+    at: Instant,
+    everything: String,
+    /// The settings and the time of the last change to a note.
+    for_notes: String,
+    notes: Arc<Vec<OutgoingNote>>,
+}
+
+type Check = Option<Seen>;
+
+/// Deletes what is too old, or from people who are no longer connected.
+pub fn tidy_all(store: &Store, settings: &Settings) -> Result<()> {
+    inbox::tidy(store, settings)?;
+    notes::tidy(store, settings)
+}
 
 /// Works out what may be sent, or `None` if nothing can have changed since the last check.
-fn look(store: &Store, previous: Check, tidy: bool) -> (Check, Result<Shareable>) {
+fn look(store: &Store, previous: Check, tidy: bool) -> (Check, Result<Option<Current>>) {
     let read = || -> Result<_> { Ok((store.settings()?, sessions::reports(store)?)) };
     let (settings, reports) = match read() {
         Ok(read) => read,
         Err(error) => return (None, Err(error)),
     };
-    if tidy && let Err(error) = inbox::tidy(store, &settings) {
-        eprintln!("Could not delete old statuses: {error:#}");
+    if tidy && let Err(error) = tidy_all(store, &settings) {
+        eprintln!("Could not delete old data: {error:#}");
     }
-    let seen = format!("{settings:?}{reports:?}");
-    if let Some((at, before)) = previous
-        && before == seen
-        && at.elapsed() < FULL_CHECK
+    let for_notes = format!("{settings:?}{:?}", notes::last_change(store));
+    let everything = format!("{for_notes}{reports:?}");
+    if let Some(seen) = &previous
+        && seen.everything == everything
+        && seen.at.elapsed() < FULL_CHECK
     {
-        return (Some((at, seen)), Ok(None));
+        return (previous, Ok(None));
     }
-    let sessions = shareable(&settings, &reports);
-    (
-        Some((Instant::now(), seen)),
-        Ok(Some((settings.people, sessions))),
-    )
+    let notes = match previous {
+        Some(seen) if seen.for_notes == for_notes => seen.notes,
+        _ => match notes::outgoing(store, &settings) {
+            Ok(notes) => Arc::new(notes),
+            Err(error) => return (None, Err(error)),
+        },
+    };
+    let current = Current {
+        version: 0,
+        sessions: shareable(&settings, &reports),
+        people: settings.people,
+        notes: notes.clone(),
+        key_changes: settings.key_changes,
+    };
+    let seen = Seen {
+        at: Instant::now(),
+        everything,
+        for_notes,
+        notes,
+    };
+    (Some(seen), Ok(Some(current)))
 }
 
 fn shareable(settings: &Settings, reports: &[crate::status::Report]) -> Vec<OutgoingStatus> {
@@ -160,24 +197,31 @@ fn shareable(settings: &Settings, reports: &[crate::status::Report]) -> Vec<Outg
     ready.take(MAX_SESSIONS).collect()
 }
 
-fn without_times(people: &People, sessions: &[OutgoingStatus]) -> Result<String> {
-    let mut value = serde_json::to_value(sessions)?;
+fn without_times(current: &Current) -> Result<String> {
+    let mut value = serde_json::to_value(&current.sessions)?;
     for session in value.as_array_mut().into_iter().flatten() {
         session["updated_at"] = 0.into();
     }
-    Ok(format!("{people:?}{value}"))
+    Ok(format!("{:?}{value}", current.people))
 }
 
 async fn send_to_everyone(endpoint: Endpoint, mut current: watch::Receiver<Arc<Current>>) {
     let mut tasks = JoinSet::new();
-    let mut running: HashMap<EndpointId, tokio::task::AbortHandle> = HashMap::new();
+    let mut running: HashMap<(EndpointId, &[u8]), tokio::task::AbortHandle> = HashMap::new();
     loop {
         let people = current.borrow_and_update().people.clone();
         running.retain(|_, task| !task.is_finished());
         for person in people.iter() {
-            running
-                .entry(person.machine)
-                .or_insert_with(|| tasks.spawn(send_to(endpoint.clone(), person.machine, current.clone())));
+            for protocol in [PROTOCOL, NOTES_PROTOCOL] {
+                running.entry((person.machine, protocol)).or_insert_with(|| {
+                    tasks.spawn(send_to(
+                        endpoint.clone(),
+                        person.machine,
+                        protocol,
+                        current.clone(),
+                    ))
+                });
+            }
         }
         while tasks.try_join_next().is_some() {}
         if current.changed().await.is_err() {
@@ -187,12 +231,27 @@ async fn send_to_everyone(endpoint: Endpoint, mut current: watch::Receiver<Arc<C
 }
 
 /// Keeps one machine up to date for as long as it is connected to this one in the settings.
-async fn send_to(endpoint: Endpoint, machine: EndpointId, mut current: watch::Receiver<Arc<Current>>) {
+async fn send_to(
+    endpoint: Endpoint,
+    machine: EndpointId,
+    protocol: &'static [u8],
+    mut current: watch::Receiver<Arc<Current>>,
+) {
     let mut pause = Duration::from_secs(5);
     while is_connected(&current, &machine) {
-        if let Ok(Ok(connection)) = timeout(PATIENCE, endpoint.connect(machine, PROTOCOL)).await {
+        if protocol == NOTES_PROTOCOL {
+            // No need for a connection until there is something to send.
+            let ready = |c: &Arc<Current>| !c.notes.is_empty() || c.people.with_machine(&machine).is_none();
+            if current.wait_for(ready).await.is_err() {
+                return;
+            }
+        }
+        if let Ok(Ok(connection)) = timeout(PATIENCE, endpoint.connect(machine, protocol)).await {
             let started = Instant::now();
-            let _ = send_updates(&connection, &machine, &mut current).await;
+            let _ = match protocol {
+                NOTES_PROTOCOL => send_notes(&connection, &machine, &mut current).await,
+                _ => send_updates(&connection, &machine, &mut current).await,
+            };
             connection.close(0u32.into(), b"");
             if started.elapsed() > HEARTBEAT {
                 pause = Duration::from_secs(5);
@@ -232,6 +291,47 @@ async fn send_updates(
         }
         sleep(SEND_GAP.saturating_sub(sent.elapsed())).await;
     }
+}
+
+/// Sends every note once per connection, so nothing is missed while a machine was off.
+async fn send_notes(
+    connection: &Connection,
+    machine: &EndpointId,
+    current: &mut watch::Receiver<Arc<Current>>,
+) -> Result<()> {
+    let mut sent: HashMap<String, Signed> = HashMap::new();
+    let mut sent_keys = Vec::new();
+    loop {
+        let now = current.borrow_and_update().clone();
+        if now.people.with_machine(machine).is_none() {
+            return Ok(());
+        }
+        if now.key_changes != sent_keys {
+            send_note(connection, &Message::KeyChanges(now.key_changes.clone())).await?;
+            sent_keys = now.key_changes.clone();
+        }
+        for note in now.notes.iter() {
+            // Something may just have been removed, so look again before every note.
+            if current.has_changed()? {
+                break;
+            }
+            if sent.get(note.id()) != Some(note.signed()) {
+                send_note(connection, &Message::Note(note.signed().clone())).await?;
+                sent.insert(note.id().to_owned(), note.signed().clone());
+            }
+        }
+        tokio::select! {
+            changed = current.changed() => changed?,
+            _ = connection.closed() => return Ok(()),
+        }
+    }
+}
+
+async fn send_note(connection: &Connection, message: &Message) -> Result<()> {
+    let mut stream = timeout(PATIENCE, connection.open_uni()).await??;
+    timeout(PATIENCE, send(&mut stream, message)).await??;
+    stream.finish()?;
+    Ok(())
 }
 
 async fn accept_everyone(store: Store, endpoint: Endpoint, current: watch::Receiver<Arc<Current>>) {
@@ -279,18 +379,29 @@ async fn receive_updates(
             stream = connection.accept_uni() => stream?,
             _ = current.wait_for(|c| c.people.with_machine(&machine).is_none()) => return Ok(()),
         };
-        let message: IncomingMessage = receive(&mut stream, MAX_MESSAGE, PATIENCE).await?;
-        if !is_connected(&current, &machine) {
-            return Ok(());
-        }
-        let store = store.clone();
-        tokio::task::spawn_blocking(move || {
-            // Two connections from one machine must not mix their writes.
-            let _lock = store.lock("inbox")?;
-            inbox::save(&store, &machine, message.sessions)
-        })
-        .await??;
-        sleep(RECEIVE_GAP).await;
+        let gap = if connection.alpn() == NOTES_PROTOCOL {
+            let message: Message = receive(&mut stream, MAX_NOTE_MESSAGE, PATIENCE).await?;
+            let Some(person) = current.borrow().people.with_machine(&machine).cloned() else {
+                return Ok(());
+            };
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || notes::receive(&store, &person, message)).await??;
+            NOTE_RECEIVE_GAP
+        } else {
+            let message: IncomingMessage = receive(&mut stream, MAX_MESSAGE, PATIENCE).await?;
+            if !is_connected(&current, &machine) {
+                return Ok(());
+            }
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || {
+                // Two connections from one machine must not mix their writes.
+                let _lock = store.lock("inbox")?;
+                inbox::save(&store, &machine, message.sessions)
+            })
+            .await??;
+            RECEIVE_GAP
+        };
+        sleep(gap).await;
     }
 }
 

@@ -27,6 +27,7 @@ otherwise.
 | Someone reads or replaces an invite on its way | Both people compare four words. Each side is committed to its part before the words are known |
 | A connected person's machine sends harmful data | Messages are limited in size and rate, and every field is checked again on arrival |
 | A connected person's agent sends text that tries to give instructions | Agents see it only on request, labelled as data, and Thisbe never acts on it |
+| Someone changes a note or invents one in another person's name | Notes are signed by their author and checked on arrival and whenever they are read |
 | Someone watches the network or runs a relay | Contents are encrypted end to end |
 
 ## What it does not protect against
@@ -46,7 +47,8 @@ otherwise.
 Things that are in scope:
 
 - Sending anything outside the listed projects and fields
-- Approving something without the approval password
+- Approving something, such as a note, without the approval password
+- Getting a changed or invented note accepted as someone else's
 - Receiving status, or having it accepted, without being connected
 - Getting past the four-word comparison while pairing
 - Text from another person reaching an agent without its label or without a request

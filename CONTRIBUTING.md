@@ -45,14 +45,15 @@ server.
 | `src/connect.rs` | Adds Thisbe to agents' settings |
 | `src/pairing.rs` | Connects two people for the first time |
 | `src/daemon.rs`, `src/network.rs` | Sends and receives status |
+| `src/notes.rs` | Drafts, approval, checking and storing notes |
 | `src/inbox.rs` | Checks and keeps what others sent |
 | `src/service.rs` | Runs Thisbe in the background |
 | `src/mcp.rs` | The tools agents can use |
 
 ## Rules for changes
 
-- Anything new that leaves the machine must go through `status::prepare`, with a
-  test that tries to misuse it.
+- Anything new that leaves the machine must go through `status::prepare` or
+  `notes::outgoing`, with a test that tries to misuse it.
 - If something can't be checked, don't send it.
 - Never add an MCP tool that approves, connects people or changes settings.
 - Never put another person's text in hook output or MCP instructions.

@@ -23,7 +23,7 @@ pub struct Settings {
     pub key_changes: Vec<KeyChange>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyChange {
     pub old_key: String,
     /// The new public key, signed with the old one.

@@ -18,7 +18,7 @@ pub enum Network {
 }
 
 impl Network {
-    pub async fn endpoint(&self, key: SecretKey, protocol: &[u8]) -> Result<Endpoint> {
+    pub async fn endpoint(&self, key: SecretKey, protocols: &[&[u8]]) -> Result<Endpoint> {
         let builder = match self {
             Network::Public { relay: None } => Endpoint::builder(presets::N0),
             Network::Public { relay: Some(url) } => {
@@ -30,7 +30,7 @@ impl Network {
         };
         let endpoint = builder
             .secret_key(key)
-            .alpns(vec![protocol.to_vec()])
+            .alpns(protocols.iter().map(|p| p.to_vec()).collect())
             .bind()
             .await;
         let endpoint = endpoint.context("could not open a network connection")?;

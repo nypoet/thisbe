@@ -31,7 +31,8 @@ Robin: last seen 3 h ago
 ```
 
 Agents can read the same status through MCP, for example before editing a file
-someone else is already changing.
+someone else is already changing. People can also share longer notes, such as
+decisions, findings and questions.
 
 > [!WARNING]
 > Thisbe is in early development. It has not had an independent security review,
@@ -44,8 +45,8 @@ someone else is already changing.
   connection isn't possible, encrypted traffic goes through a relay.
 - **Private by default.** Nothing is shared until you list a project. Prompts,
   code and command output are never sent, and other projects are never mentioned.
-- **You approve, not your agent.** Sharing a project or connecting with someone
-  needs a password that you type. An agent running as you can't approve by
+- **You approve, not your agent.** Sharing a project, a note or connecting with
+  someone needs a password that you type. An agent running as you can't approve by
   editing a file or running a command.
 - **Other people's text stays information.** Agents get it only when they ask,
   labelled as data and not instructions, and it never starts anything.
@@ -63,9 +64,11 @@ roles and central control for a large team.
 | Names of files being changed, inside the project | Full paths and files ignored by git |
 | Working or waiting, and when last seen | Anything about projects you didn't list |
 
+Notes are the one exception: they contain what you approve, and nothing else.
+
 Before anything leaves your machine, Thisbe scans it for passwords and keys and
 for private words you choose. If it finds one, that agent's whole status is held
-back. Use `thisbe check` to see exactly what would be sent.
+back, and so is a note. Use `thisbe check` to see exactly what would be sent.
 
 ## Getting started
 
@@ -115,6 +118,22 @@ Then use `thisbe status` to see what everyone is doing, or
 `thisbe status --history` for the last 7 days. It also shows whether your agents'
 hooks are working.
 
+### Notes
+
+Ask your agent to write a note with Thisbe, or write one yourself. It stays on
+your machine as a draft until you read the exact text and approve it with your
+password:
+
+```sh
+thisbe notes            # list notes and waiting drafts
+thisbe notes approve
+```
+
+Everyone you are connected with gets the note, now or when their machine is back
+on, and their agents can search and read it. Only you can change or remove it.
+Others can answer with a note of their own (`thisbe notes write "Title"
+--reply-to ID`) or hide it from their agents (`thisbe notes hide ID`).
+
 ### Updating
 
 In the folder you cloned:
@@ -150,6 +169,9 @@ only the few fields it needs and writes nothing about projects you haven't
 listed. The background program checks each status and sends it to every connected machine,
 which checks it again before saving it.
 
+Notes are signed with your approval password's key. Everyone who receives one
+checks that signature, so a changed or invented note is refused.
+
 Your settings are signed with a key made from your approval password. If they
 are changed any other way, Thisbe stops sharing.
 
@@ -161,7 +183,8 @@ are changed any other way, Thisbe stops sharing.
 - **Connections use public servers by default.** iroh's lookup servers and relays
   can see IP addresses and timing, but not contents. iroh does not recommend its
   public relays for production use.
-- **Removing someone is not a recall.** They keep what they already received.
+- **Removing someone or a note is not a recall.** Others may have kept what they
+  already received.
 - **Everyone you connect with sees every project you share.**
 
 [SECURITY.md](SECURITY.md) explains what Thisbe does and does not protect
@@ -169,7 +192,7 @@ against.
 
 ## Planned
 
-- Notes shared between people, each approved by its author
+- Keeping notes in a private git repository too, with their history
 - A local web page for status and approvals
 - Ready-made downloads for Linux, macOS and Windows
 

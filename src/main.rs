@@ -2,11 +2,12 @@ use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use iroh::{RelayUrl, SecretKey};
 use thisbe::approval::{Approver, MIN_PASSWORD_CHARS, Owner};
 use thisbe::network::Network;
+use thisbe::notes::{self, Content, Listed, NewDraft};
 use thisbe::pairing::{self, Confirm, Invite, Me};
 use thisbe::scan::scan;
 use thisbe::sessions::{self, Agent};
@@ -44,6 +45,11 @@ enum Commands {
         /// Show changes from the last 7 days
         #[arg(long)]
         history: bool,
+    },
+    /// Read, write and approve shared notes
+    Notes {
+        #[command(subcommand)]
+        command: Option<NotesCommand>,
     },
     /// Connect with someone: make an invite and wait for them
     Invite,
@@ -104,6 +110,40 @@ enum Commands {
     /// Used by agents: serve tools over MCP
     #[command(hide = true)]
     Mcp,
+}
+
+#[derive(Subcommand)]
+enum NotesCommand {
+    /// List notes, and drafts waiting for your approval
+    List,
+    /// Show a note or draft
+    Read { id: String },
+    /// Write a draft yourself. The text comes from standard input
+    Write {
+        title: String,
+        /// The note this answers
+        #[arg(long)]
+        reply_to: Option<String>,
+        /// Your own note that this changes
+        #[arg(long)]
+        replaces: Option<String>,
+        /// A folder in the project it is about
+        #[arg(long, default_value = ".")]
+        folder: PathBuf,
+    },
+    /// Share a draft with everyone you are connected to
+    Approve {
+        /// Can be left out if only one draft is waiting
+        id: Option<String>,
+    },
+    /// Delete a draft
+    Discard { id: String },
+    /// Remove one of your notes, here and for others
+    Remove { id: String },
+    /// Hide a note from your agents
+    Hide { id: String },
+    /// Let your agents see a hidden note again
+    Unhide { id: String },
 }
 
 #[derive(Subcommand)]
@@ -209,6 +249,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             async_runtime()?.block_on(daemon::run(store, network, stop_signal()))?;
         }
         Commands::Status { history } => show_status(&store, history)?,
+        Commands::Notes { command } => manage_notes(&store, command.unwrap_or(NotesCommand::List))?,
         Commands::Invite => pair(&store, None)?,
         Commands::Join { invite } => pair(&store, Some(Invite::parse(&invite)?))?,
         Commands::People(PeopleCommand::List) => {
@@ -222,7 +263,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             change(&store, &format!("Stop sharing with {name:?}?"), |s| {
                 s.people.remove(&name).map(drop)
             })?;
-            inbox::tidy(&store, &store.settings()?)?;
+            daemon::tidy_all(&store, &store.settings()?)?;
             say!("Removed. They keep what they already received.");
         }
         Commands::Project(ProjectCommand::List) => {
@@ -318,6 +359,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let (new, approver) = Owner::create(&new_password)?;
             settings.change_key(&old, &old_password, &new)?;
             store.save(&new, &approver, &settings)?;
+            notes::sign_again(&store, &settings, &approver).context(
+                "the password was changed, but your notes were not signed again; change it once more",
+            )?;
             say!("Changed.");
         }
         Commands::Relay { address } => {
@@ -432,7 +476,9 @@ fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
             relay: settings.relay,
         };
         // A key used only for this meeting, so the invite does not reveal the machine's own.
-        let endpoint = network.endpoint(SecretKey::generate(), pairing::PROTOCOL).await?;
+        let endpoint = network
+            .endpoint(SecretKey::generate(), &[pairing::PROTOCOL])
+            .await?;
         let person = match invite {
             Some(invite) => {
                 say!("Connecting…");
@@ -458,6 +504,203 @@ fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
     store.save(&owner, &approver, &settings)?;
     say!("Connected with {name:?}. Run `thisbe start` if you have not yet.");
     Ok(())
+}
+
+fn manage_notes(store: &Store, command: NotesCommand) -> Result<()> {
+    let settings = store.settings()?;
+    match command {
+        NotesCommand::List => return list_notes(store, &settings),
+        NotesCommand::Read { id } => {
+            let all = notes::all(store, &settings)?;
+            match (all.find(&id), notes::find_draft(store, &id)) {
+                (Ok(_), Ok(_)) => bail!("a note and a draft both start with that id; give more of it"),
+                (Err(_), Ok((_, draft))) => show_draft(&all.notes, &draft),
+                (note, _) => {
+                    let note = note?;
+                    say!(
+                        "{}, {}",
+                        note.author.as_deref().unwrap_or("You"),
+                        ago_from(note.written_at)
+                    );
+                    show_content(&all.notes, &note.content);
+                }
+            }
+        }
+        NotesCommand::Write {
+            title,
+            reply_to,
+            replaces,
+            folder,
+        } => {
+            if std::io::stdin().is_terminal() {
+                say!("Write the note. Finish with Enter, then Ctrl+D (on Windows: Ctrl+Z, Enter).");
+            }
+            let mut body = String::new();
+            std::io::stdin()
+                .read_to_string(&mut body)
+                .context("could not read the text")?;
+            let new = NewDraft {
+                agent: "you",
+                title: &title,
+                body: &body,
+                reply_to: reply_to.as_deref(),
+                replaces: replaces.as_deref(),
+            };
+            let id = notes::draft(store, &folder, new)?;
+            say!(
+                "Saved as a draft. To share it: thisbe notes approve {}",
+                notes::short(&id)
+            );
+        }
+        NotesCommand::Approve { id } => {
+            let (id, draft) = match id {
+                Some(id) => notes::find_draft(store, &id)?,
+                None => {
+                    let mut drafts = notes::drafts(store)?;
+                    ensure!(!drafts.is_empty(), "no draft is waiting");
+                    ensure!(
+                        drafts.len() == 1,
+                        "more than one draft is waiting; choose one from `thisbe notes`"
+                    );
+                    drafts.remove(0)
+                }
+            };
+            let reasons = draft.content.blocked(&settings);
+            ensure!(reasons.is_empty(), "this can't be sent: {}", reasons.join("; "));
+            show_draft(&notes::all(store, &settings)?.notes, &draft);
+            let names: Vec<_> = settings.people.iter().map(|p| p.name.as_str()).collect();
+            if names.is_empty() {
+                say!("\nShare exactly this with everyone you connect to?");
+            } else {
+                say!(
+                    "\nShare exactly this with {}, and anyone you connect to later?",
+                    names.join(", ")
+                );
+            }
+            say!("Their agents, and the companies that run those, may read it.");
+            let (owner, approver) = unlock(store)?;
+            let note = notes::approve(store, &owner, &approver, &id, &draft)?;
+            say!(
+                "Approved as {}. It is sent while Thisbe runs on both sides.",
+                notes::short(&note.id)
+            );
+        }
+        NotesCommand::Discard { id } => {
+            notes::discard(store, &id)?;
+            say!("Deleted the draft.");
+        }
+        NotesCommand::Remove { id } => {
+            let all = notes::all(store, &settings)?;
+            let note = all.find(&id)?;
+            ensure!(
+                note.author.is_none(),
+                "only the author can remove a note; you can hide it instead"
+            );
+            say!(
+                "Remove {:?}? People who already read it may have kept a copy.",
+                note.content.title
+            );
+            let (owner, approver) = unlock(store)?;
+            notes::remove(store, &owner, &approver, &note.id)?;
+            say!("Removed.");
+        }
+        NotesCommand::Hide { id } => {
+            notes::hide(store, &notes::all(store, &settings)?.find(&id)?.id, true)?;
+            say!("Your agents can no longer see it.");
+        }
+        NotesCommand::Unhide { id } => {
+            notes::hide(store, &notes::all(store, &settings)?.find(&id)?.id, false)?;
+            say!("Your agents can see it again.");
+        }
+    }
+    Ok(())
+}
+
+fn list_notes(store: &Store, settings: &Settings) -> Result<()> {
+    let drafts = notes::drafts(store)?;
+    if !drafts.is_empty() {
+        say!("Waiting for your approval:");
+        for (id, draft) in &drafts {
+            say!(
+                "  {}  {}: {}",
+                notes::short(id),
+                draft.content.project,
+                draft.content.title
+            );
+        }
+        say!("\nRead and share one with `thisbe notes approve ID`.\n");
+    }
+    let all = notes::all(store, settings)?;
+    let replies = notes::replies(&all.notes);
+    say_if_empty(all.notes.iter(), "There are no shared notes yet.");
+    for note in &all.notes {
+        let hidden = if note.hidden {
+            ", hidden from your agents"
+        } else {
+            ""
+        };
+        let answers = match replies.get(note.id.as_str()) {
+            None => String::new(),
+            Some(1) => ", 1 reply".into(),
+            Some(count) => format!(", {count} replies"),
+        };
+        say!(
+            "{}  {}: {}",
+            notes::short(&note.id),
+            note.content.project,
+            note.content.title
+        );
+        let author = note.author.as_deref().unwrap_or("You");
+        say!(
+            "          {author}, {}{answers}{hidden}",
+            ago_from(note.written_at)
+        );
+        if note.author.is_none() {
+            let reasons = note.content.blocked(settings);
+            if !reasons.is_empty() {
+                say!("          Not being sent: {}", reasons.join("; "));
+            }
+        }
+    }
+    if all.refused > 0 {
+        say!(
+            "\n{} not shown, because the author's signature does not match.",
+            all.refused
+        );
+    }
+    Ok(())
+}
+
+fn show_draft(known: &[Listed], draft: &notes::Draft) {
+    let change = if draft.replaces.is_some() {
+        ", a new version of your note"
+    } else {
+        ""
+    };
+    say!("Draft by {}, {}{change}", draft.agent, ago_from(draft.written_at));
+    show_content(known, &draft.content);
+}
+
+/// Every line of the text is marked, so that it can't look like part of what Thisbe says.
+fn show_content(known: &[Listed], content: &Content) {
+    say!("Project: {}", content.project);
+    if let Some(id) = &content.reply_to {
+        let title = known
+            .iter()
+            .find(|n| n.id == *id)
+            .map(|n| n.content.title.as_str());
+        say!(
+            "Reply to: {} ({})",
+            title.unwrap_or("a note that is not here"),
+            notes::short(id)
+        );
+    }
+    say!("Title: {}\n", content.title);
+    content.body.lines().for_each(|line| say!("  | {line}"));
+}
+
+fn ago_from(time: u64) -> String {
+    ago(now().saturating_sub(time))
 }
 
 fn show_check(settings: &Settings, report: &Report) -> Result<ExitCode> {
@@ -525,6 +768,11 @@ fn show_status(store: &Store, history: bool) -> Result<()> {
             }
             Err(error) => say!("  {} can't be shared: {error:#}", report.agent),
         }
+    }
+    match notes::drafts(store)?.len() {
+        0 => {}
+        1 => say!("\nA note is waiting for your approval. See `thisbe notes`."),
+        count => say!("\n{count} notes are waiting for your approval. See `thisbe notes`."),
     }
     say!("\nHooks:");
     let health = sessions::hook_health(store)?;

@@ -258,7 +258,7 @@ fn instructions(agent: Agent, label: &str) -> String {
          start a task or it changes, call Thisbe's set_summary tool with session \"{label}\" and one \
          plain line of at most {MAX_SUMMARY} characters about the task, written for those people to \
          read. Leave out anything private: names of other projects or people, quotes from the user, \
-         code and secrets."
+         code and secrets. Thisbe's list_notes tool shows notes people shared about their projects."
     );
     match agent {
         Agent::ClaudeCode => {

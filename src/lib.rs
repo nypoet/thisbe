@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod inbox;
 pub mod mcp;
 pub mod network;
+pub mod notes;
 pub mod pairing;
 pub mod projects;
 pub mod scan;
