@@ -20,7 +20,7 @@ use thisbe::sessions::{self, Agent, hook};
 use thisbe::settings::{Person, Settings};
 use thisbe::status::Activity;
 use thisbe::store::Store;
-use thisbe::{daemon, mcp};
+use thisbe::{daemon, mcp, repo};
 use tokio::sync::oneshot;
 
 const PASSWORD: &str = "correct horse battery";
@@ -917,4 +917,255 @@ fn a_draft_changed_after_the_person_saw_it_is_not_approved() {
     alex.approve(|s| s.private_words.remove("harmless").unwrap());
     alex.approve(|s| s.projects.remove("murmur").unwrap());
     assert!(notes::outgoing(&alex.store, &settings()).unwrap().is_empty());
+}
+
+/// An empty repository on this computer, and its address.
+fn shared_repo(temp: &Path) -> (PathBuf, String) {
+    let folder = temp.join("shared.git");
+    git(temp, &["init", "-q", "--bare", folder.to_str().unwrap()]);
+    let path = folder.to_str().unwrap().replace('\\', "/");
+    (folder, format!("file:///{}", path.trim_start_matches('/')))
+}
+
+fn git(folder: &Path, arguments: &[&str]) -> String {
+    let mut git = Command::new("git");
+    let names = ["-c", "user.name=Someone", "-c", "user.email=someone@example.com"];
+    let output = git
+        .arg("-C")
+        .arg(folder)
+        .args(names)
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn branch(machine: &Machine, name: &str) -> String {
+    format!("{name}/{}", machine.id())
+}
+
+#[test]
+fn every_version_of_a_note_is_kept() {
+    let alex = Machine::new("Alex <b>");
+    let settings = alex.store.settings().unwrap();
+    let id = alex.note("Watering: the plan!", None, None);
+    let first = repo::record(&alex.store, &settings).unwrap();
+    assert_eq!(
+        repo::record(&alex.store, &settings).unwrap(),
+        first,
+        "nothing changed"
+    );
+    alex.note("Second", None, Some(&id));
+    repo::record(&alex.store, &settings).unwrap();
+    let history = alex.temp.path().join("home/notes/history.git");
+    let branch = format!("alex-b/{}", alex.id());
+    let names = git(&history, &["ls-tree", "--name-only", &format!("{branch}~1")]);
+    assert_eq!(
+        names,
+        format!("README.md\n{id}.json\nwatering-the-plan-{}.md", &id[..8])
+    );
+    assert!(git(&history, &["show", &format!("{branch}:second-{}.md", &id[..8])]).starts_with("# Second"));
+    notes::remove(&alex.store, &alex.owner, &alex.approver, &id).unwrap();
+    repo::record(&alex.store, &settings).unwrap();
+
+    let versions = repo::versions(&alex.store, &settings, &id).unwrap();
+    let titles: Vec<_> = versions
+        .iter()
+        .map(|n| n.content.as_ref().map(|c| c.title.as_str()))
+        .collect();
+    assert_eq!(titles, [Some("Watering: the plan!"), Some("Second"), None]);
+    let authors = git(&history, &["log", "--format=%an %ae %cn %ce", &branch]);
+    assert!(
+        authors
+            .lines()
+            .all(|line| line == "Alex b notes@thisbe.invalid Alex b notes@thisbe.invalid")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn notes_arrive_through_a_repository_without_meeting() {
+    let (alex, sam, stranger) = (
+        Machine::new("Alex"),
+        Machine::new("Sam"),
+        Machine::new("Stranger"),
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let (folder, address) = shared_repo(temp.path());
+    alex.pair("Alex", &sam, "Sam");
+    let sync = async |machine: &Machine| repo::sync(&machine.store, &mut repo::AlreadyRead::new()).await;
+
+    // Nothing happens until the person chose a repository.
+    let first = alex.note("From Alex", None, None);
+    sync(&alex).await.unwrap();
+    assert_eq!(git(&folder, &["branch"]), "");
+    for machine in [&alex, &sam, &stranger] {
+        repo::check_suitable(&machine.store, &address).await.unwrap();
+        machine.approve(|s| s.notes_repo = Some(address.clone()));
+    }
+    stranger.note("From a stranger", None, None);
+    alex.draft("Only a draft", "text", None, None).unwrap();
+
+    // One at a time, as if the others were off.
+    sync(&stranger).await.unwrap();
+    sync(&alex).await.unwrap();
+    sync(&sam).await.unwrap();
+    assert_eq!(sam.titles(), ["From Alex"]);
+    sam.note("Answer", Some(&first), None);
+    sync(&sam).await.unwrap();
+    notes::remove(&alex.store, &alex.owner, &alex.approver, &first).unwrap();
+    sync(&alex).await.unwrap();
+    assert_eq!(alex.titles(), ["Answer"]);
+    sync(&sam).await.unwrap();
+    assert_eq!(sam.titles(), ["Answer"]);
+
+    // If this machine's history is lost, the one in the repository is continued, not replaced.
+    let before = git(&folder, &["rev-parse", &branch(&alex, "alex")]);
+    fs::remove_dir_all(alex.temp.path().join("home/notes/history.git")).unwrap();
+    alex.note("Later", None, None);
+    sync(&alex).await.unwrap();
+    git(
+        &folder,
+        &["merge-base", "--is-ancestor", &before, &branch(&alex, "alex")],
+    );
+    sync(&sam).await.unwrap();
+    assert_eq!(sam.titles(), ["Answer", "Later"]);
+
+    // Used for something else, it is refused.
+    git(&folder, &["branch", "main", &before]);
+    assert!(repo::check_suitable(&alex.store, &address).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tampered_repository_changes_nothing() {
+    let (alex, sam) = (Machine::new("Alex"), Machine::new("Sam"));
+    let temp = tempfile::tempdir().unwrap();
+    let (_, address) = shared_repo(temp.path());
+    alex.pair("Alex", &sam, "Sam");
+    for machine in [&alex, &sam] {
+        machine.approve(|s| s.notes_repo = Some(address.clone()));
+    }
+    let id = alex.note("First", None, None);
+    repo::sync(&alex.store, &mut repo::AlreadyRead::new())
+        .await
+        .unwrap();
+    let work = temp.path().join("work");
+    git(
+        temp.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            &branch(&alex, "alex"),
+            &address,
+            work.to_str().unwrap(),
+        ],
+    );
+    let old = fs::read_to_string(work.join(format!("{id}.json"))).unwrap();
+    alex.note("Second", None, Some(&id));
+    repo::sync(&alex.store, &mut repo::AlreadyRead::new())
+        .await
+        .unwrap();
+    repo::sync(&sam.store, &mut repo::AlreadyRead::new())
+        .await
+        .unwrap();
+    assert_eq!(sam.titles(), ["Second"]);
+
+    // Someone with access to the repository puts back the old version, changes one, invents one, adds
+    // files that would be dangerous if they were checked out, and hides one behind a link.
+    git(&work, &["pull", "-q"]);
+    fs::write(work.join(format!("{id}.json")), &old).unwrap();
+    fs::write(
+        work.join(format!("{}.json", "ab".repeat(16))),
+        old.replace("First", "Fake"),
+    )
+    .unwrap();
+    let forged = serde_json::to_string(&signed(&sam.approver, &"cd".repeat(16), 1, "Forged")).unwrap();
+    fs::write(work.join(format!("{}.json", "cd".repeat(16))), forged).unwrap();
+    fs::write(work.join("settings.json"), "{}").unwrap();
+    fs::write(work.join(".gitattributes"), "* filter=evil").unwrap();
+    git(&work, &["add", "-A"]);
+    let target = git(&work, &["hash-object", "-w", "README.md"]);
+    let link = format!("120000,{target},{}.json", "ef".repeat(16));
+    git(&work, &["update-index", "--add", "--cacheinfo", &link]);
+    git(&work, &["commit", "-qm", "Tamper"]);
+    git(&work, &["push", "-q", "origin", "HEAD"]);
+
+    let result = repo::sync(&sam.store, &mut repo::AlreadyRead::new()).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("2 files from Alex were refused")
+    );
+    assert_eq!(
+        (sam.titles(), sam.notes().refused),
+        (vec!["Second".to_owned()], 0)
+    );
+    // Alex's own machine puts things right again.
+    repo::sync(&alex.store, &mut repo::AlreadyRead::new())
+        .await
+        .unwrap();
+    repo::sync(&sam.store, &mut repo::AlreadyRead::new())
+        .await
+        .unwrap();
+    assert_eq!(sam.titles(), ["Second"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_background_program_uses_the_repository() {
+    let (alex, sam) = (Machine::new("Alex"), Machine::new("Sam"));
+    let temp = tempfile::tempdir().unwrap();
+    let (folder, address) = shared_repo(temp.path());
+    alex.pair("Alex", &sam, "Sam");
+    alex.note("First", None, None);
+    for machine in [&alex, &sam] {
+        machine.approve(|s| s.notes_repo = Some(address.clone()));
+    }
+    // Separate networks, so they can't reach each other.
+    let running = alex.run(&network());
+    let start = Instant::now();
+    while git(&folder, &["branch"]).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "nothing was sent");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    running.stop().await;
+    let running = sam.run(&network());
+    sam.wait_for_titles(&["First"]).await;
+    running.stop().await;
+    assert!(repo::last_sync(&sam.store).unwrap().unwrap().problem.is_none());
+}
+
+#[test]
+fn only_ordinary_repository_addresses_are_accepted() {
+    for good in [
+        "git@github.com:sam/notes.git",
+        "https://example.com/n.git",
+        "ssh://git@host:22/n",
+        "file:///n",
+    ] {
+        repo::check_address(good).unwrap();
+    }
+    let bad = [
+        "ext::sh -c evil",
+        "ext::evil",
+        "--upload-pack=evil",
+        "-x@host:path",
+        "git@host:-x",
+        "ssh://-oProxy/x",
+        "https://sam:token@example.com/n",
+        "https://token@example.com/n",
+        "http://example.com/n",
+        "notes",
+        "",
+        "git@host:a b",
+        "git://host/n",
+    ];
+    for bad in bad {
+        assert!(repo::check_address(bad).is_err(), "accepted {bad:?}");
+    }
 }

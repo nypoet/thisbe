@@ -20,6 +20,7 @@ use crate::approval::Signed;
 use crate::inbox::{self, MAX_SESSIONS, ReceivedStatus};
 use crate::network::{Network, receive, send};
 use crate::notes::{self, Message, OutgoingNote};
+use crate::repo;
 use crate::sessions;
 use crate::settings::{KeyChange, People, Settings};
 use crate::status::{Outcome, OutgoingStatus, prepare};
@@ -40,6 +41,8 @@ const RECEIVE_GAP: Duration = Duration::from_millis(500);
 const NOTE_RECEIVE_GAP: Duration = Duration::from_millis(20);
 const PATIENCE: Duration = Duration::from_secs(20);
 const MAX_HANDSHAKES: usize = 16;
+const REPO_CHECK: Duration = Duration::from_secs(5 * 60);
+const REPO_GAP: Duration = Duration::from_secs(5);
 
 #[derive(Serialize)]
 struct Outgoing {
@@ -60,6 +63,7 @@ struct Current {
     sessions: Vec<OutgoingStatus>,
     notes: Arc<Vec<OutgoingNote>>,
     key_changes: Vec<KeyChange>,
+    notes_repo: Option<String>,
 }
 
 pub fn is_running(store: &Store) -> Result<bool> {
@@ -80,6 +84,7 @@ pub async fn run(store: Store, network: Network, stop: impl Future<Output = ()>)
         () = stop => Ok(()),
         result = keep_current(store.clone(), publish) => result,
         () = send_to_everyone(endpoint.clone(), current.clone()) => Ok(()),
+        () = sync_with_repo(store.clone(), current.clone()) => Ok(()),
         () = accept_everyone(store, endpoint.clone(), current) => Ok(()),
     };
     endpoint.close().await;
@@ -176,6 +181,7 @@ fn look(store: &Store, previous: Check, tidy: bool) -> (Check, Result<Option<Cur
         people: settings.people,
         notes: notes.clone(),
         key_changes: settings.key_changes,
+        notes_repo: settings.notes_repo,
     };
     let seen = Seen {
         at: Instant::now(),
@@ -203,6 +209,36 @@ fn without_times(current: &Current) -> Result<String> {
         session["updated_at"] = 0.into();
     }
     Ok(format!("{:?}{value}", current.people))
+}
+
+/// Syncs notes through the person's git repository, if they chose one.
+async fn sync_with_repo(store: Store, mut current: watch::Receiver<Arc<Current>>) {
+    let mut already_read = repo::AlreadyRead::new();
+    let mut last_problem = None;
+    loop {
+        let now = current.borrow_and_update().clone();
+        if now.notes_repo.is_some() {
+            let result = repo::sync(&store, &mut already_read).await;
+            let problem = result.as_ref().err().map(|error| format!("{error:#}"));
+            if problem != last_problem {
+                match &problem {
+                    Some(problem) => eprintln!("Could not sync with the notes repository: {problem}"),
+                    None => eprintln!("Syncing with the notes repository again"),
+                }
+                last_problem = problem;
+            }
+            if let Err(error) = repo::save_last_sync(&store, &result) {
+                eprintln!("Could not save the result of the last sync: {error:#}");
+            }
+        }
+        sleep(REPO_GAP).await;
+        let news = current.wait_for(|c| {
+            c.notes_repo != now.notes_repo || c.people != now.people || !Arc::ptr_eq(&c.notes, &now.notes)
+        });
+        if let Ok(Err(_)) = timeout(REPO_CHECK, news).await {
+            return;
+        }
+    }
 }
 
 async fn send_to_everyone(endpoint: Endpoint, mut current: watch::Receiver<Arc<Current>>) {

@@ -11,6 +11,7 @@ pub mod network;
 pub mod notes;
 pub mod pairing;
 pub mod projects;
+pub mod repo;
 pub mod scan;
 pub mod service;
 pub mod sessions;

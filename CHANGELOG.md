@@ -22,3 +22,5 @@ All notable changes to this project are documented here. The format follows
 - `thisbe status` says when the folder of a shared project is gone.
 - Notes: agents draft them, people approve the exact text, and connected people
   receive them signed by their author. Others can reply to a note or hide it.
+- A git history of your notes, and syncing them through a private git repository
+  if you choose one.

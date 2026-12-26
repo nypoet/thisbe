@@ -19,6 +19,9 @@ pub struct Settings {
     pub people: People,
     /// A relay to use instead of iroh's public ones.
     pub relay: Option<RelayUrl>,
+    /// A private git repository to sync notes through as well.
+    #[serde(default)]
+    pub notes_repo: Option<String>,
     /// Proof, for people who know an older approval key, of which key replaced it.
     pub key_changes: Vec<KeyChange>,
 }
@@ -39,6 +42,7 @@ impl Settings {
             private_words: PrivateWords::default(),
             people: People::default(),
             relay: None,
+            notes_repo: None,
             key_changes: Vec::new(),
         })
     }
@@ -65,7 +69,7 @@ pub struct Person {
     pub approval_key: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct People(Vec<Person>);
 
 impl People {

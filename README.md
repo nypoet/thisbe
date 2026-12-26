@@ -134,6 +134,21 @@ on, and their agents can search and read it. Only you can change or remove it.
 Others can answer with a note of their own (`thisbe notes write "Title"
 --reply-to ID`) or hide it from their agents (`thisbe notes hide ID`).
 
+Each version is kept in a git history on your machine:
+`thisbe notes history ID`.
+
+**If your machines are rarely on at the same time**, notes can also go through a
+private git repository. Create a new, empty one, give the others access, and have
+everyone run this with its address:
+
+```sh
+thisbe notes repo git@github.com:sam/our-notes.git
+```
+
+Git must be able to open it without asking for a password. Each person has their
+own branch, and Thisbe still checks every signature. Whoever hosts the repository
+can read the notes, and removed ones stay in its history.
+
 ### Updating
 
 In the folder you cloned:
@@ -144,7 +159,8 @@ cargo install --locked --path .
 thisbe start
 ```
 
-Your settings and connections are kept.
+Your settings and connections are kept. Start new agent sessions afterwards,
+because open ones keep using the old version's tools.
 
 ### More commands
 
@@ -192,7 +208,6 @@ against.
 
 ## Planned
 
-- Keeping notes in a private git repository too, with their history
 - A local web page for status and approvals
 - Ready-made downloads for Linux, macOS and Windows
 

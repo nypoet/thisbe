@@ -39,6 +39,9 @@ otherwise.
   receive, and their agent may send it to their AI provider.
 - **An agent that follows text it was told is only information.** Keep your
   agent's permission prompts on.
+- **Notes in a git repository.** If you choose to use one, its host and everyone
+  with access can read the notes, including removed ones. They can also delete or
+  hold back notes there, but not change them unnoticed.
 - **Connection details.** iroh's lookup servers and relays can see IP addresses,
   timing and the amount of traffic they carry.
 

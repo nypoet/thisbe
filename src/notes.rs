@@ -139,7 +139,7 @@ fn new_id() -> Result<String> {
 }
 
 /// Ids become file names, so nothing else is accepted.
-fn full_id(text: &str) -> Result<()> {
+pub(crate) fn full_id(text: &str) -> Result<()> {
     let ok = text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     ensure!(ok, "the note's id is not valid");
     Ok(())
@@ -336,13 +336,17 @@ pub fn sign_again(store: &Store, settings: &Settings, approver: &Approver) -> Re
 /// An approved note that passed every check just now. The only thing that may be sent.
 #[derive(Debug, Clone)]
 pub struct OutgoingNote {
-    id: String,
+    note: Note,
     signed: Signed,
 }
 
 impl OutgoingNote {
     pub fn id(&self) -> &str {
-        &self.id
+        &self.note.id
+    }
+
+    pub fn note(&self) -> &Note {
+        &self.note
     }
 
     pub fn signed(&self) -> &Signed {
@@ -359,8 +363,17 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<OutgoingNote>>
             .is_none_or(|content| content.blocked(settings).is_empty())
     });
     Ok(ready
-        .map(|(note, signed)| OutgoingNote { id: note.id, signed })
+        .map(|(note, signed)| OutgoingNote { note, signed })
         .collect())
+}
+
+/// Opens one of the person's own notes, which may be from before they changed their password.
+pub(crate) fn open_mine(store: &Store, settings: &Settings, signed: &Signed) -> Result<Note> {
+    let owner = store.owner()?;
+    let old = settings.key_changes.iter().map(|change| change.old_key.as_str());
+    let mut keys = [owner.public_key()].into_iter().chain(old);
+    keys.find_map(|key| open(key, signed).ok())
+        .context("a note in the history was changed")
 }
 
 /// Changes whenever [`outgoing`] could return something new for the same settings.
