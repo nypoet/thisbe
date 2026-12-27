@@ -237,10 +237,7 @@ fn commit_at(repo: &Path, name: &str) -> Result<Option<String>> {
     match output.status.code() {
         Some(0) => Ok(Some(String::from_utf8(output.stdout)?.trim().to_owned())),
         Some(1) => Ok(None),
-        _ => bail!(
-            "git could not read the history: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ),
+        _ => bail!("git could not read the history: {}", error_text(&output.stderr)),
     }
 }
 
@@ -250,12 +247,18 @@ fn tree_of(repo: &Path, commit: &str) -> Result<Vec<u8>> {
 
 fn run(git: &mut Command) -> Result<Vec<u8>> {
     let output = git.output().context("could not run git")?;
-    ensure!(
-        output.status.success(),
-        "git: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    ensure!(output.status.success(), "git: {}", error_text(&output.stderr));
     Ok(output.stdout)
+}
+
+/// What git said, on one line. Part of it can come from a server, so it may not control the terminal.
+fn error_text(error: &[u8]) -> String {
+    let text = String::from_utf8_lossy(error);
+    let lines = text
+        .split(is_hidden)
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    lines.collect::<Vec<_>>().join(" ")
 }
 
 fn run_with_input(mut git: Command, input: Vec<u8>) -> Result<Vec<u8>> {
@@ -269,11 +272,7 @@ fn run_with_input(mut git: Command, input: Vec<u8>) -> Result<Vec<u8>> {
     let writer = std::thread::spawn(move || stdin.write_all(&input));
     let output = child.wait_with_output()?;
     let wrote = writer.join().expect("writer thread does not panic");
-    ensure!(
-        output.status.success(),
-        "git: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    ensure!(output.status.success(), "git: {}", error_text(&output.stderr));
     wrote.context("could not write to git")?;
     Ok(output.stdout)
 }
@@ -301,7 +300,12 @@ pub fn check_address(address: &str) -> Result<()> {
             scheme != "https" || user.is_none(),
             "leave the user name or token out of the address"
         );
-        ensure!(!server.starts_with('-'), "that is not a repository address");
+        let host = server.rsplit_once('@').map_or(server, |(_, host)| host);
+        let named = scheme == "file" || !host.is_empty();
+        ensure!(
+            named && !server.starts_with('-') && !host.starts_with('-'),
+            "that is not a repository address"
+        );
         return Ok(());
     }
     // The short form, such as git@github.com:sam/notes.git
@@ -322,7 +326,7 @@ pub async fn check_suitable(store: &Store, address: &str) -> Result<()> {
         .args(["ls-remote", "--", address])
         .output()
         .await?;
-    let error = String::from_utf8_lossy(&remote.stderr).trim().to_owned();
+    let error = error_text(&remote.stderr);
     ensure!(
         remote.status.success(),
         "git could not open that repository: {error}"
@@ -396,11 +400,7 @@ async fn run_remote(repo: &Path, arguments: &[&str]) -> Result<String> {
     let mut git = remote_git(repo, false);
     let output = tokio::time::timeout(PATIENCE, git.args(arguments).output()).await;
     let output = output.context("the notes repository took too long to answer")??;
-    ensure!(
-        output.status.success(),
-        "git: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    ensure!(output.status.success(), "git: {}", error_text(&output.stderr));
     Ok(String::from_utf8(output.stdout)?)
 }
 

@@ -5,7 +5,7 @@
 //! read or were changed without approval, everything stops.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -372,8 +372,12 @@ async fn send_note(connection: &Connection, message: &Message) -> Result<()> {
     Ok(())
 }
 
+/// The open connection from each machine for each protocol.
+type Open = Arc<Mutex<HashMap<(EndpointId, Vec<u8>), Connection>>>;
+
 async fn accept_everyone(store: Store, endpoint: Endpoint, current: watch::Receiver<Arc<Current>>) {
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+    let open = Open::default();
     let mut tasks = JoinSet::new();
     while let Some(incoming) = endpoint.accept().await {
         while tasks.try_join_next().is_some() {}
@@ -381,13 +385,27 @@ async fn accept_everyone(store: Store, endpoint: Endpoint, current: watch::Recei
             incoming.refuse();
             continue;
         };
-        let (store, current) = (store.clone(), current.clone());
+        let (store, current, open) = (store.clone(), current.clone(), open.clone());
         tasks.spawn(async move {
             let accepted = accept(incoming, &current).await;
             drop(permit);
             if let Ok(connection) = accepted {
+                let key = (connection.remote_id(), connection.alpn().to_vec());
+                let connections = || open.lock().unwrap_or_else(PoisonError::into_inner);
+                // The limits on messages are per connection, so a new one replaces the old one.
+                let old = connections().insert(key.clone(), connection.clone());
+                if let Some(old) = old {
+                    old.close(0u32.into(), b"replaced");
+                }
                 let result = receive_updates(&store, &connection, current).await;
                 connection.close(u32::from(result.is_err()).into(), b"");
+                let mut connections = connections();
+                if connections
+                    .get(&key)
+                    .is_some_and(|now| now.stable_id() == connection.stable_id())
+                {
+                    connections.remove(&key);
+                }
             }
         });
     }

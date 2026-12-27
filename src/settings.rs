@@ -69,6 +69,9 @@ pub struct Person {
     pub approval_key: String,
 }
 
+/// What Thisbe calls the person at this machine, so nobody else may have these names.
+const RESERVED: [&str; 2] = ["you", "your user"];
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct People(Vec<Person>);
 
@@ -81,7 +84,7 @@ impl People {
         self.0.iter().find(|p| p.machine == *machine)
     }
 
-    /// Adds a person, with a number after their name if someone already has it. Returns the name.
+    /// Adds a person, with a number after their name if it is already taken. Returns the name.
     pub fn add(&mut self, mut person: Person) -> Result<String> {
         ensure!(
             self.with_machine(&person.machine).is_none(),
@@ -96,7 +99,10 @@ impl People {
                     format!("{name} ({n})")
                 }
             })
-            .find(|name| self.0.iter().all(|p| p.name != *name))
+            .find(|name| {
+                let name = name.to_lowercase();
+                !RESERVED.contains(&name.as_str()) && self.0.iter().all(|p| p.name.to_lowercase() != name)
+            })
             .expect("numbers don't run out");
         self.0.push(person);
         Ok(self.0.last().expect("just added").name.clone())

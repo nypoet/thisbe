@@ -213,6 +213,7 @@ fn describe(note: &Listed) -> Value {
     json!({
         "id": notes::short(&note.id),
         "author": note.author.as_deref().unwrap_or("your user"),
+        "written_by_your_user": note.author.is_none(),
         "project": note.content.project,
         "title": note.content.title,
         "reply_to": note.content.reply_to.as_deref().map(notes::short),

@@ -421,6 +421,10 @@ pub fn receive(store: &Store, person: &Person, message: Message) -> Result<()> {
                 return Ok(());
             }
             if !store.path(&file).exists() {
+                if is_taken(store, &note.id)? {
+                    // Not an error, because that would also hold back the notes that come after it.
+                    return Ok(());
+                }
                 let count = ids(store, &folder)?.len();
                 ensure!(count < MAX_NOTES, "{} has sent too many notes", person.name);
             }
@@ -428,6 +432,19 @@ pub fn receive(store: &Store, person: &Person, message: Message) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a note here already has this id. Real ids are random, so only a copied one can be taken.
+fn is_taken(store: &Store, id: &str) -> Result<bool> {
+    if store.path(file(MINE, id)).exists() {
+        return Ok(true);
+    }
+    for folder in fs::read_dir(store.path(RECEIVED)).into_iter().flatten() {
+        if folder?.path().join(format!("{id}.json")).exists() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The person's approval key today, starting from the one they had when we paired.
@@ -484,7 +501,7 @@ pub struct Listed {
 pub struct All {
     /// Newest first.
     pub notes: Vec<Listed>,
-    /// Files that were changed or damaged, and are not shown.
+    /// Files that were changed or damaged, or that use another note's id. They are not shown.
     pub refused: usize,
 }
 
@@ -497,17 +514,25 @@ impl All {
 pub fn all(store: &Store, settings: &Settings) -> Result<All> {
     let hidden: BTreeSet<String> = store.read(Path::new(HIDDEN))?.unwrap_or_default();
     let mut all = All::default();
+    // The person's own notes come first, so nobody can take over their ids.
+    let mut taken = BTreeSet::new();
     let mut add = |author: Option<&str>, stored: Stored| {
         all.refused += stored.refused;
-        all.notes.extend(stored.notes.into_iter().filter_map(|(note, _)| {
-            Some(Listed {
+        for (note, _) in stored.notes {
+            if !taken.insert(note.id.clone()) {
+                all.refused += 1;
+                continue;
+            }
+            let Some(content) = note.content else { continue };
+            all.notes.push(Listed {
                 hidden: hidden.contains(&note.id),
                 id: note.id,
                 author: author.map(str::to_owned),
-                written_at: note.written_at,
-                content: note.content?,
-            })
-        }));
+                // A time in the future would keep a note at the top.
+                written_at: note.written_at.min(now()),
+                content,
+            });
+        }
     };
     add(
         None,

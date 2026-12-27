@@ -22,10 +22,11 @@ otherwise.
 | Situation | Protection |
 |---|---|
 | An agent shares something private by mistake | Only listed projects and fixed fields are sent, after a scan for secrets and private words |
-| An agent, or text that misleads it, tries to approve something | Approval needs a password typed in a terminal, and settings are signed with a key made from it |
+| An agent, or text that misleads it, tries to approve something | Approval needs a password that only you know, typed in a terminal or on the web page, and settings are signed with a key made from it |
 | A stranger connects | Only paired machines are accepted. iroh verifies the machine's key |
 | Someone reads or replaces an invite on its way | Both people compare four words. Each side is committed to its part before the words are known |
-| A connected person's machine sends harmful data | Messages are limited in size and rate, and every field is checked again on arrival |
+| A connected person's machine sends harmful data | Messages are limited in size and rate, each machine gets one connection of each kind, and every field is checked again on arrival |
+| A connected person tries to pass for you or someone else | Names come from pairing and can't be the same as another or mean "you". A note that copies another note's id is not shown |
 | A connected person's agent sends text that tries to give instructions | Agents see it only on request, labelled as data, and Thisbe never acts on it |
 | Someone changes a note or invents one in another person's name | Notes are signed by their author and checked on arrival and whenever they are read |
 | Another website open in your browser tries to use Thisbe's page | The page is off by default, listens on this computer only, checks the address and origin of each request, and needs a key that only the sign-in link has |
@@ -34,7 +35,8 @@ otherwise.
 ## What it does not protect against
 
 - **Malicious software running as you.** It could replace Thisbe's files or
-  record your password as you type it.
+  record your password as you type it. If it kept a copy of older settings you
+  approved, it could also put those back.
 - **Secrets the scan doesn't recognise.** The scan catches common mistakes only.
 - **People you connected with.** They can keep, copy or pass on what they
   receive, and their agent may send it to their AI provider.
@@ -42,9 +44,12 @@ otherwise.
   agent's permission prompts on.
 - **Notes in a git repository.** If you choose to use one, its host and everyone
   with access can read the notes, including removed ones. They can also delete or
-  hold back notes there, but not change them unnoticed.
+  hold back notes there, but not change them unnoticed. Thisbe checks that a
+  repository is private when you add it, not afterwards.
 - **Connection details.** iroh's lookup servers and relays can see IP addresses,
   timing and the amount of traffic they carry.
+- **Being kept busy.** Someone who knows your machine's address on iroh could use
+  up its connections, so that others can't reach you for a while.
 
 The key for the web page can be read by programs running as you, including your
 agents. It shows status and notes and can save, delete and hide drafts and notes

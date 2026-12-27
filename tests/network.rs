@@ -1156,6 +1156,10 @@ fn only_ordinary_repository_addresses_are_accepted() {
         "-x@host:path",
         "git@host:-x",
         "ssh://-oProxy/x",
+        "ssh://git@-oProxy/x",
+        "ssh://git@-oProxy:22/x",
+        "https://-x/n",
+        "ssh:///x",
         "https://sam:token@example.com/n",
         "https://token@example.com/n",
         "http://example.com/n",
@@ -1167,4 +1171,113 @@ fn only_ordinary_repository_addresses_are_accepted() {
     for bad in bad {
         assert!(repo::check_address(bad).is_err(), "accepted {bad:?}");
     }
+}
+
+/// Someone connected can read a note's id and use it for a note of their own.
+#[test]
+fn a_copied_id_does_not_get_in_the_way_of_the_real_note() {
+    let (alex, sam, robin) = (Machine::new("Alex"), Machine::new("Sam"), Machine::new("Robin"));
+    alex.pair("Alex", &sam, "Sam");
+    alex.pair("Alex", &robin, "Robin");
+    let people: Vec<Person> = alex.store.settings().unwrap().people.iter().cloned().collect();
+    let from_sam = |note: Signed| notes::receive(&alex.store, &people[0], Message::Note(note));
+    let from_robin = |note: Signed| notes::receive(&alex.store, &people[1], Message::Note(note));
+    let mine = alex.note("Mine", None, None);
+    let robins = "cd".repeat(16);
+    from_robin(signed(&robin.approver, &robins, 1, "Robin's")).unwrap();
+
+    // Not an error, because that would end the connection and hold back every later note.
+    from_sam(signed(&sam.approver, &mine, 9, "Copy")).unwrap();
+    from_sam(signed(&sam.approver, &robins, 9, "Copy")).unwrap();
+    from_sam(signed(&sam.approver, &"ef".repeat(16), 1, "Sam's")).unwrap();
+    let mut titles = alex.titles();
+    titles.sort();
+    assert_eq!(titles, ["Mine", "Robin's", "Sam's"]);
+
+    // The same if the copy was saved by an older version of Thisbe.
+    let folder = alex
+        .temp
+        .path()
+        .join("home/notes/received")
+        .join(sam.id().to_string());
+    let copy = serde_json::to_string(&signed(&sam.approver, &mine, 9, "Copy")).unwrap();
+    fs::write(folder.join(format!("{mine}.json")), copy).unwrap();
+    let found = alex.notes();
+    assert_eq!(
+        (found.find(&mine).unwrap().author.as_ref(), found.refused),
+        (None, 1)
+    );
+
+    // A removed note's id stays taken.
+    notes::remove(&alex.store, &alex.owner, &alex.approver, &mine).unwrap();
+    assert!(!alex.titles().contains(&"Copy".to_owned()));
+}
+
+#[test]
+fn nobody_can_pass_for_the_user_or_for_someone_else() {
+    let (alex, sam) = (Machine::new("Alex"), Machine::new("Sam"));
+    alex.pair("Alex", &sam, "Sam");
+    alex.note("Mine", None, None);
+    let mut people = alex.store.settings().unwrap().people;
+    let mut add = |name: &str| {
+        let machine = SecretKey::generate().public();
+        let person = Person {
+            name: name.into(),
+            machine,
+            approval_key: String::new(),
+        };
+        people.add(person).unwrap()
+    };
+    assert_eq!(add("Your user"), "Your user (2)");
+    assert_eq!(add("YOU"), "YOU (2)");
+    assert_eq!(add("sam"), "sam (2)");
+    assert_eq!(add("Robin"), "Robin");
+
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_notes", "arguments": {}}});
+    let mut output = Vec::new();
+    mcp::serve(
+        &alex.store,
+        &alex.project,
+        format!("{request}\n").as_bytes(),
+        &mut output,
+    )
+    .unwrap();
+    let reply: Value = serde_json::from_slice(&output).unwrap();
+    let notes: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(notes["notes"][0]["written_by_your_user"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_has_one_connection_of_each_kind() {
+    let (alex, network) = (Machine::new("Alex"), network());
+    let key = SecretKey::generate();
+    alex.add("Friend", key.public());
+    let running = alex.run(&network);
+    let friend = network
+        .endpoint(key, &[daemon::PROTOCOL, daemon::NOTES_PROTOCOL])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let mut connections = Vec::new();
+    for protocol in [
+        daemon::NOTES_PROTOCOL,
+        daemon::PROTOCOL,
+        daemon::PROTOCOL,
+        daemon::PROTOCOL,
+    ] {
+        connections.push(friend.connect(alex.id(), protocol).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let open: Vec<_> = connections.iter().map(|c| c.close_reason().is_none()).collect();
+    assert_eq!(open, [true, false, false, true]);
+
+    // The one that is left still works.
+    let mut stream = connections[3].open_uni().await.unwrap();
+    write(&mut stream, message("Hello").to_string().as_bytes())
+        .await
+        .unwrap();
+    stream.finish().unwrap();
+    alex.wait_for(friend.id(), "the message", has_summary("Hello"))
+        .await;
+    running.stop().await;
 }
