@@ -5,17 +5,17 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
-use iroh::{RelayUrl, SecretKey};
+use iroh::RelayUrl;
 use thisbe::approval::{Approver, MIN_PASSWORD_CHARS, Owner};
 use thisbe::network::Network;
 use thisbe::notes::{self, Content, Listed, NewDraft};
-use thisbe::pairing::{self, Confirm, Invite, Me};
+use thisbe::pairing::{self, Invite, Me, Meet};
 use thisbe::scan::scan;
 use thisbe::sessions::{self, Agent};
 use thisbe::settings::Settings;
 use thisbe::status::{Activity, Outcome, Report, prepare};
 use thisbe::store::{Store, now};
-use thisbe::{connect, daemon, inbox, mcp, repo, service, version, web};
+use thisbe::{connect, daemon, inbox, mcp, passkeys, repo, service, version, web};
 use zeroize::Zeroizing;
 
 /// Share what your coding agents are working on with people you trust.
@@ -369,19 +369,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
             say!("Allowed.");
         }
         Commands::Password => {
-            let old = store.owner()?;
-            let old_password = ask("Current approval password: ")?;
-            old.unlock(&old_password)?;
-            let new_password = ask_new_password()?;
-            let _lock = store.lock("settings")?;
-            let mut settings = store.settings()?;
-            let (new, approver) = Owner::create(&new_password)?;
-            settings.change_key(&old, &old_password, &new)?;
-            store.save(&new, &approver, &settings)?;
-            notes::sign_again(&store, &settings, &approver).context(
-                "the password was changed, but your notes were not signed again; change it once more",
-            )?;
+            let old = ask("Current approval password: ")?;
+            store.owner()?.unlock(&old)?;
+            let had_passkeys = !passkeys::all(&store)?.is_empty();
+            store.change_password(&old, &ask_new_password()?)?;
             say!("Changed.");
+            if had_passkeys {
+                say!("Add your fingerprint or security key again in the web page.");
+            }
         }
         Commands::Relay { address } => {
             let relay = match address.as_str() {
@@ -392,7 +387,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 s.relay = relay;
                 Ok(())
             })?;
-            say!("Changed. Run `thisbe start` again to use it.");
+            say!("Changed.");
         }
         Commands::Connect { agent, install } => connect(agent, install)?,
         Commands::Hook { agent } => {
@@ -459,7 +454,12 @@ fn ask(prompt: &str) -> Result<Zeroizing<String>> {
 
 struct AskPerson;
 
-impl Confirm for AskPerson {
+impl Meet for AskPerson {
+    fn show_invite(&self, code: &str) {
+        say!("\nSend this invite to one person. It works once, for 10 minutes, while this waits:\n");
+        say!("    thisbe join {code}\n");
+    }
+
     async fn confirm(&self, name: &str, words: &str) -> Result<bool> {
         say!("\nConnected to {name:?}. Call them, or ask in person, and compare these words:\n");
         say!("    {words}\n");
@@ -490,37 +490,14 @@ fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
     let (owner, approver) = unlock(store)?;
     let me = Me::new(&settings.person, &owner, &approver, store.machine_key()?)?;
 
-    let person = async_runtime()?.block_on(async {
-        let network = Network::Public {
-            relay: settings.relay,
-        };
-        // A key used only for this meeting, so the invite does not reveal the machine's own.
-        let endpoint = network
-            .endpoint(SecretKey::generate(), &[pairing::PROTOCOL])
-            .await?;
-        let person = match invite {
-            Some(invite) => {
-                say!("Connecting…");
-                pairing::join(&endpoint, &invite, &me, &AskPerson).await
-            }
-            None => {
-                // Without this the invite could be used before anyone can find us.
-                let online = tokio::time::timeout(std::time::Duration::from_secs(20), endpoint.online());
-                online.await.context("could not reach the internet")?;
-                let invite = Invite::new(endpoint.id())?;
-                say!("\nSend this invite to one person. It works once, for 10 minutes, while this waits:\n");
-                say!("    thisbe join {}\n", invite.code());
-                pairing::invite(&endpoint, &invite, &me, &AskPerson).await
-            }
-        };
-        endpoint.close().await;
-        person
-    })?;
-
-    let _lock = store.lock("settings")?;
-    let mut settings = store.settings()?;
-    let name = settings.people.add(person)?;
-    store.save(&owner, &approver, &settings)?;
+    if invite.is_some() {
+        say!("Connecting…");
+    }
+    let network = Network::Public {
+        relay: settings.relay,
+    };
+    let person = async_runtime()?.block_on(pairing::meet(&network, invite, &me, &AskPerson))?;
+    let name = store.change(&owner, &approver, |s| s.people.add(person))?;
     say!("Connected with {name:?}. Run `thisbe start` if you have not yet.");
     Ok(())
 }

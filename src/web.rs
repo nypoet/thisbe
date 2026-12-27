@@ -3,13 +3,15 @@
 //! It is off until the person turns it on, and listens on this computer only. Another website open in
 //! the same browser can't use it: every request for data needs a key that only the sign-in link has, and
 //! requests made under another name or from another page are refused. An agent on this computer could read
-//! the key, so everything that needs approval still needs the password.
+//! the key, so everything that needs approval still needs the password, a passkey, or a tab
+//! that the person unlocked.
 
 use std::cmp::Ordering;
-use std::net::Ipv4Addr;
+use std::future::IntoFuture;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use axum::extract::{DefaultBodyLimit, Path as UrlPath, Request, State};
@@ -18,23 +20,31 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use iroh::RelayUrl;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::approval::{Approver, Owner, to_hex};
+use crate::network::Network;
 use crate::notes::{self, Draft, NewDraft};
+use crate::pairing::Invite;
 use crate::settings::Settings;
 use crate::status::{Outcome, prepare};
 use crate::store::{Store, now};
-use crate::{daemon, inbox, repo, sessions, version};
+use crate::{daemon, inbox, passkeys, repo, sessions, version};
+
+mod meeting;
+use meeting::Meeting;
 
 const FILE: &str = "web.json";
 const PORT: u16 = 8479;
 const MAX_REQUEST: usize = 128 * 1024;
+const UNLOCK_TIME: Duration = Duration::from_secs(15 * 60);
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,9 +54,10 @@ pub struct Access {
 }
 
 impl Access {
+    /// By name and not by number, because browsers only allow passkeys for names.
     /// The key is after the `#`, which browsers never send anywhere.
     pub fn link(&self) -> String {
-        format!("http://127.0.0.1:{}/#{}", self.port, self.key)
+        format!("http://localhost:{}/#{}", self.port, self.key)
     }
 }
 
@@ -59,11 +70,7 @@ pub fn turn_on(store: &Store, port: Option<u16>) -> Result<Access> {
     let old = access(store)?;
     let key = match &old {
         Some(old) => old.key.clone(),
-        None => {
-            let mut bytes = [0u8; 32];
-            getrandom::fill(&mut bytes).context("could not get random data from the system")?;
-            to_hex(&bytes)
-        }
+        None => random()?,
     };
     let port = port.or(old.as_ref().map(|old| old.port)).unwrap_or(PORT);
     let new = Access { port, key };
@@ -71,6 +78,12 @@ pub fn turn_on(store: &Store, port: Option<u16>) -> Result<Access> {
         store.write(Path::new(FILE), &new)?;
     }
     Ok(new)
+}
+
+fn random() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).context("could not get random data from the system")?;
+    Ok(to_hex(&bytes))
 }
 
 /// Turns the page off. The sign-in link stops working for good.
@@ -82,7 +95,7 @@ pub fn turn_off(store: &Store) -> Result<()> {
 }
 
 /// Serves the page whenever it is turned on. Problems here never stop sharing.
-pub(crate) async fn serve(store: Store) {
+pub(crate) async fn serve(store: Store, network: Network) {
     let mut last_problem = String::new();
     loop {
         if let Ok(Some(access)) = access(&store) {
@@ -92,7 +105,7 @@ pub(crate) async fn serve(store: Store) {
                 }
             };
             let result = tokio::select! {
-                result = listen(store.clone(), access.clone()) => result,
+                result = listen(store.clone(), network.clone(), access.clone()) => result,
                 () = changed => Ok(()),
             };
             let problem = result.err().map(|error| format!("{error:#}")).unwrap_or_default();
@@ -105,21 +118,67 @@ pub(crate) async fn serve(store: Store) {
     }
 }
 
-async fn listen(store: Store, access: Access) -> Result<()> {
+async fn listen(store: Store, network: Network, access: Access) -> Result<()> {
+    let problem = || format!("could not use port {}", access.port);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, access.port)).await;
-    let listener = listener.with_context(|| format!("could not use port {}", access.port))?;
+    let listener = listener.with_context(problem)?;
+    // "localhost" can mean this address too. If it were left free, another program could answer there.
+    let second = match TcpListener::bind((Ipv6Addr::LOCALHOST, access.port)).await {
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            return Err(error).with_context(problem);
+        }
+        // Not every computer has IPv6.
+        second => second.ok(),
+    };
     let page = Arc::new(Page {
         store,
+        network,
         access,
         one_password_at_a_time: Semaphore::new(1),
+        unlocked: Mutex::default(),
+        meeting: Mutex::default(),
     });
-    Ok(axum::serve(listener, router(page)).await?)
+    let first = axum::serve(listener, router(page.clone())).into_future();
+    match second {
+        Some(second) => {
+            tokio::try_join!(first, axum::serve(second, router(page)).into_future())?;
+        }
+        None => first.await?,
+    }
+    Ok(())
 }
 
 struct Page {
     store: Store,
+    network: Network,
     access: Access,
     one_password_at_a_time: Semaphore,
+    unlocked: Mutex<Vec<Unlocked>>,
+    meeting: Mutex<Option<Meeting>>,
+}
+
+/// A tab in which the person typed the password a short time ago. The tab holds the token in memory
+/// only, so an agent that can read files doesn't get it.
+struct Unlocked {
+    token: [u8; 32],
+    since: Instant,
+    /// Also by the clock, because `Instant` may stand still while the computer sleeps.
+    until: u64,
+    owner: Owner,
+    approver: Arc<Approver>,
+}
+
+impl Page {
+    /// The tabs that are still unlocked. Forgets the keys of the others.
+    fn unlocked(&self) -> MutexGuard<'_, Vec<Unlocked>> {
+        let mut all = self.unlocked.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|one| one.since.elapsed() < UNLOCK_TIME && now() < one.until);
+        all
+    }
+
+    fn meeting(&self) -> MutexGuard<'_, Option<Meeting>> {
+        self.meeting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 type Shared = State<Arc<Page>>;
@@ -218,7 +277,7 @@ fn answer(result: Result<Value>) -> Response {
         Ok(value) => Json(value).into_response(),
         Err(error) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": format!("{error:#}")})),
+            Json(json!({"error": format!("{error:#}"), "locked": error.is::<Locked>()})),
         )
             .into_response(),
     }
@@ -290,6 +349,10 @@ fn everything(store: &Store) -> Result<Value> {
         "notes": notes.collect::<Vec<_>>(),
         "refused_notes": all.refused,
         "projects": projects.collect::<Vec<_>>(),
+        "passkeys": passkeys::all(store)?.iter().map(|p| {
+            json!({"id": p.id, "name": p.name, "added_at": p.added_at})
+        }).collect::<Vec<_>>(),
+        "relay": settings.relay.as_ref().map(ToString::to_string),
         "words": settings.private_words.iter().collect::<Vec<_>>(),
         "hooks": sessions::hook_health(store)?,
         "notes_repo": settings.notes_repo,
@@ -306,6 +369,16 @@ fn seal(id: &str, draft: &Draft) -> String {
 #[derive(Deserialize)]
 struct Input {
     password: Option<Zeroizing<String>>,
+    /// Instead of the password: the token of an unlocked tab.
+    unlocked: Option<Zeroizing<String>>,
+    /// Instead of the password: the secret of the passkey with this id.
+    passkey: Option<String>,
+    secret: Option<Zeroizing<String>>,
+    new_password: Option<Zeroizing<String>>,
+    #[serde(default)]
+    ticket: String,
+    #[serde(default)]
+    same: bool,
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -324,10 +397,13 @@ struct Input {
 
 async fn act(State(page): Shared, UrlPath(action): UrlPath<String>, Json(input): Json<Input>) -> Response {
     // Checking a password takes a lot of memory and must not be tried many times at once.
-    let _permit = page.one_password_at_a_time.acquire().await;
     let asked = input.password.is_some();
+    let _permit = match asked {
+        true => page.one_password_at_a_time.acquire().await.ok(),
+        false => None,
+    };
     let task = page.clone();
-    let result = tokio::task::spawn_blocking(move || perform(&task.store, &action, input)).await;
+    let result = tokio::task::spawn_blocking(move || perform(&task, &action, input)).await;
     let result = result.map_err(Into::into).flatten();
     if asked && result.is_err() {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -335,24 +411,48 @@ async fn act(State(page): Shared, UrlPath(action): UrlPath<String>, Json(input):
     answer(result)
 }
 
-fn perform(store: &Store, action: &str, input: Input) -> Result<Value> {
-    let unlock = || -> Result<(Owner, Approver)> {
-        let password = input
-            .password
-            .as_ref()
-            .context("the approval password is missing")?;
+/// Tells the page to ask for the password again.
+#[derive(Debug)]
+struct Locked;
+
+impl std::fmt::Display for Locked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this tab is locked again; approve it once more")
+    }
+}
+
+impl std::error::Error for Locked {}
+
+/// Runs where waiting is allowed.
+fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
+    let store = &page.store;
+    let with_password = || -> Result<(Owner, Arc<Approver>)> {
+        let password = input.password.as_ref();
         let owner = store.owner()?;
-        let approver = owner.unlock(password)?;
-        Ok((owner, approver))
+        let approver = owner.unlock(password.context("the approval password is missing")?)?;
+        Ok((owner, Arc::new(approver)))
+    };
+    let unlock = || -> Result<(Owner, Arc<Approver>)> {
+        if let (Some(id), Some(secret)) = (&input.passkey, &input.secret) {
+            let owner = store.owner()?;
+            let approver = passkeys::unlock(store, &owner, id, secret)?;
+            return Ok((owner, Arc::new(approver)));
+        }
+        let Some(token) = &input.unlocked else {
+            return with_password();
+        };
+        let (token, owner) = (hash(token), store.owner()?);
+        let all = page.unlocked();
+        let found = all
+            .iter()
+            .find(|one| one.token == token && one.owner.public_key() == owner.public_key());
+        Ok((owner, found.ok_or(Locked)?.approver.clone()))
     };
     let change = |edit: &dyn Fn(&mut Settings) -> Result<()>| -> Result<()> {
         // Mistakes are reported before the slower check of the password.
         edit(&mut store.settings()?)?;
         let (owner, approver) = unlock()?;
-        let _lock = store.lock("settings")?;
-        let mut settings = store.settings()?;
-        edit(&mut settings)?;
-        store.save(&owner, &approver, &settings)
+        store.change(&owner, &approver, edit)
     };
     let own_note = || -> Result<String> {
         let all = notes::all(store, &store.settings()?)?;
@@ -373,6 +473,95 @@ fn perform(store: &Store, action: &str, input: Input) -> Result<Value> {
             };
             let id = notes::draft(store, &project.context("choose a shared project")?.root, new)?;
             return Ok(json!({"id": id}));
+        }
+        "unlock" => {
+            let (owner, approver) = with_password()?;
+            let token = random()?;
+            page.unlocked().push(Unlocked {
+                token: hash(&token),
+                since: Instant::now(),
+                until: now() + UNLOCK_TIME.as_secs(),
+                owner,
+                approver,
+            });
+            // So that the key does not stay in memory after the tab is closed.
+            let page = Arc::downgrade(page);
+            Handle::current().spawn(async move {
+                tokio::time::sleep(UNLOCK_TIME).await;
+                if let Some(page) = page.upgrade() {
+                    drop(page.unlocked());
+                }
+            });
+            return Ok(json!({"token": token, "seconds": UNLOCK_TIME.as_secs()}));
+        }
+        "lock" => {
+            let token = input.unlocked.as_ref().map(|token| hash(token));
+            page.unlocked().retain(|one| Some(one.token) != token);
+        }
+        // Always with the password, so that a borrowed unlocked tab can't leave a way in.
+        "add-passkey" => {
+            let (_, approver) = with_password()?;
+            let secret = input.secret.as_ref().context("the passkey gave no secret")?;
+            passkeys::add(store, &approver, &input.id, &input.name, secret)?;
+        }
+        "remove-passkey" => {
+            unlock()?;
+            passkeys::remove(store, &input.id)?;
+        }
+        "change-password" => {
+            let old = input
+                .password
+                .as_ref()
+                .context("the current password is missing")?;
+            let new = input
+                .new_password
+                .as_ref()
+                .context("the new password is missing")?;
+            store.change_password(old, new)?;
+            page.unlocked().clear();
+        }
+        "set-relay" => {
+            let relay = match input.name.trim() {
+                "" => None,
+                url => Some(url.parse::<RelayUrl>().context("that is not a relay address")?),
+            };
+            change(&|s| {
+                s.relay.clone_from(&relay);
+                Ok(())
+            })?;
+        }
+        "set-repo" => {
+            let address = Some(input.name.trim()).filter(|address| !address.is_empty());
+            let (owner, approver) = unlock()?;
+            if let Some(address) = address {
+                Handle::current().block_on(repo::check_suitable(store, address))?;
+            }
+            store.change(&owner, &approver, |s| {
+                s.notes_repo = address.map(Into::into);
+                Ok(())
+            })?;
+        }
+        "meet" => {
+            let invite = match input.text.trim() {
+                "" => None,
+                code => Some(Invite::parse(code)?),
+            };
+            let (owner, approver) = unlock()?;
+            let ticket = random()?;
+            let (store, network) = (store.clone(), page.network.clone());
+            let new = Meeting::start(store, network, invite, owner, approver, &ticket)?;
+            *page.meeting() = Some(new);
+            return Ok(json!({"ticket": ticket}));
+        }
+        "meeting" | "meeting-answer" | "meeting-end" => {
+            let mut meeting = page.meeting();
+            let current = meeting.as_ref().context("nobody is being connected")?;
+            current.check(&input.ticket)?;
+            match action {
+                "meeting" => return current.stage(),
+                "meeting-answer" => current.answer(input.same)?,
+                _ => *meeting = None,
+            }
         }
         "discard" => notes::discard(store, &input.id)?,
         "approve" => {
@@ -412,6 +601,10 @@ fn perform(store: &Store, action: &str, input: Input) -> Result<Value> {
     Ok(json!({}))
 }
 
+fn hash(token: &str) -> [u8; 32] {
+    Sha256::digest(token).into()
+}
+
 fn record(store: &Store) {
     // The note itself is saved. The background program tries again with the next change.
     if let Err(error) = store
@@ -419,5 +612,47 @@ fn record(store: &Store) {
         .and_then(|settings| repo::record(store, &settings))
     {
         eprintln!("Could not save the history: {error:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlocked_tabs_are_forgotten_when_their_time_is_over() {
+        let page = Page {
+            store: Store::new("unused"),
+            network: Network::Public { relay: None },
+            access: Access {
+                port: 0,
+                key: String::new(),
+            },
+            one_password_at_a_time: Semaphore::new(1),
+            unlocked: Mutex::default(),
+            meeting: Mutex::default(),
+        };
+        let (owner, approver) = Owner::create("correct horse battery").unwrap();
+        let approver = Arc::new(approver);
+        let add = |name: &str, since, until| {
+            let one = Unlocked {
+                token: hash(name),
+                since,
+                until,
+                owner: owner.clone(),
+                approver: approver.clone(),
+            };
+            page.unlocked.lock().unwrap().push(one);
+        };
+        let later = now() + 60;
+        add("good", Instant::now(), later);
+        // The computer slept, so only the clock went on.
+        add("slept", Instant::now(), now());
+        // The clock was set back.
+        if let Some(before) = Instant::now().checked_sub(UNLOCK_TIME) {
+            add("clock", before, later);
+        }
+        let left: Vec<_> = page.unlocked().iter().map(|one| one.token).collect();
+        assert_eq!(left, [hash("good")]);
     }
 }

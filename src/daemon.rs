@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use iroh::endpoint::{Connection, Incoming};
-use iroh::{Endpoint, EndpointId};
+use iroh::{Endpoint, EndpointId, RelayUrl};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -69,6 +69,7 @@ struct Current {
     sessions: Vec<OutgoingStatus>,
     notes: Arc<Vec<OutgoingNote>>,
     key_changes: Vec<KeyChange>,
+    relay: Option<RelayUrl>,
     notes_repo: Option<String>,
 }
 
@@ -81,21 +82,49 @@ pub async fn run(store: Store, network: Network, stop: impl Future<Output = ()>)
     let Some(_lock) = store.try_lock("daemon")? else {
         bail!("Thisbe is already running")
     };
-    tidy_all(&store, &store.settings()?)?;
-    let endpoint = network
-        .endpoint(store.machine_key()?, &[PROTOCOL, NOTES_PROTOCOL])
-        .await?;
-    let (publish, current) = watch::channel(Arc::new(Current::default()));
+    let settings = store.settings()?;
+    tidy_all(&store, &settings)?;
+    let first = Current {
+        relay: settings.relay,
+        ..Current::default()
+    };
+    let (publish, current) = watch::channel(Arc::new(first));
+    let open = Mutex::new(None);
     let result = tokio::select! {
         () = stop => Ok(()),
         result = keep_current(store.clone(), publish) => result,
-        () = send_to_everyone(endpoint.clone(), current.clone()) => Ok(()),
+        result = share(&store, &network, &open, current.clone()) => result,
         () = sync_with_repo(store.clone(), current.clone()) => Ok(()),
-        () = web::serve(store.clone()) => Ok(()),
-        () = accept_everyone(store, endpoint.clone(), current) => Ok(()),
+        () = web::serve(store.clone(), network.clone()) => Ok(()),
     };
-    endpoint.close().await;
+    let endpoint = open.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(endpoint) = endpoint {
+        Endpoint::close(&endpoint).await;
+    }
     result
+}
+
+/// Sends and receives, and starts again when the person chooses another relay.
+async fn share(
+    store: &Store,
+    network: &Network,
+    open: &Mutex<Option<Endpoint>>,
+    mut current: watch::Receiver<Arc<Current>>,
+) -> Result<()> {
+    loop {
+        let relay = current.borrow().relay.clone();
+        let network = network.with_relay(relay.clone());
+        let endpoint = network
+            .endpoint(store.machine_key()?, &[PROTOCOL, NOTES_PROTOCOL])
+            .await?;
+        *open.lock().unwrap_or_else(PoisonError::into_inner) = Some(endpoint.clone());
+        tokio::select! {
+            () = send_to_everyone(endpoint.clone(), current.clone()) => return Ok(()),
+            () = accept_everyone(store.clone(), endpoint.clone(), current.clone()) => return Ok(()),
+            changed = async { current.wait_for(|c| c.relay != relay).await.map(drop) } => changed?,
+        }
+        endpoint.close().await;
+    }
 }
 
 async fn keep_current(store: Store, publish: watch::Sender<Arc<Current>>) -> Result<()> {
@@ -130,8 +159,10 @@ async fn keep_current(store: Store, publish: watch::Sender<Arc<Current>>) -> Res
                 }
                 last_content.clear();
                 let version = publish.borrow().version + 1;
+                let relay = publish.borrow().relay.clone();
                 publish.send_replace(Arc::new(Current {
                     version,
+                    relay,
                     ..Current::default()
                 }));
             }
@@ -188,6 +219,7 @@ fn look(store: &Store, previous: Check, tidy: bool) -> (Check, Result<Option<Cur
         people: settings.people,
         notes: notes.clone(),
         key_changes: settings.key_changes,
+        relay: settings.relay,
         notes_repo: settings.notes_repo,
     };
     let seen = Seen {

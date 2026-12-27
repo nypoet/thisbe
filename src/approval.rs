@@ -7,10 +7,13 @@
 //! Software running as the user could still replace every file, including the public key, or record
 //! the password while it is typed. This protects against agents, not against malware.
 
+use aes_gcm::aead::Aead;
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use anyhow::{Context, Result, bail, ensure};
 use argon2::{Algorithm, Argon2, Params, Version};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub const MIN_PASSWORD_CHARS: usize = 12;
@@ -94,6 +97,21 @@ impl Owner {
         open_signed(&self.public_key, purpose, signed)
     }
 
+    /// Opens what [`Approver::seal`] made. Only this owner's own key is accepted.
+    pub(crate) fn unseal(&self, secret: &[u8; 32], sealed: &str) -> Result<Approver> {
+        self.check_format()?;
+        let sealed = from_hex(sealed)?;
+        let (nonce, sealed) = sealed.split_first_chunk::<12>().context("it is damaged")?;
+        let seed = sealing_cipher(secret)?.decrypt(&Nonce::from(*nonce), sealed);
+        let seed = Zeroizing::new(seed.map_err(|_| anyhow::anyhow!("that passkey does not fit"))?);
+        let key = SigningKey::from_bytes(seed.as_slice().try_into().context("it is damaged")?);
+        ensure!(
+            key.verifying_key() == self.verifying_key()?,
+            "that passkey is for an older approval password"
+        );
+        Ok(Approver(key))
+    }
+
     pub fn public_key(&self) -> &str {
         &self.public_key
     }
@@ -130,7 +148,22 @@ fn parse_public_key(text: &str) -> Result<VerifyingKey> {
     VerifyingKey::from_bytes(&bytes).context("the approval key is not valid")
 }
 
+fn sealing_cipher(secret: &[u8; 32]) -> Result<Aes256Gcm> {
+    let key = Sha256::digest([b"thisbe/v1/passkey\0", &secret[..]].concat());
+    Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow::anyhow!("wrong key length"))
+}
+
 impl Approver {
+    /// Encrypts the approval key, so that only someone with the secret can approve.
+    pub(crate) fn seal(&self, secret: &[u8; 32]) -> Result<String> {
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).context("could not get random data from the system")?;
+        let seed = Zeroizing::new(self.0.to_bytes());
+        let sealed = sealing_cipher(secret)?.encrypt(&Nonce::from(nonce), &seed[..]);
+        let sealed = sealed.map_err(|_| anyhow::anyhow!("could not encrypt the approval key"))?;
+        Ok(to_hex(&[&nonce[..], &sealed].concat()))
+    }
+
     pub fn sign<T: Serialize>(&self, purpose: Purpose, content: &T) -> Result<Signed> {
         let payload = serde_json::to_string(content)?;
         let signature = to_hex(&self.0.sign(&message(purpose, &payload)).to_bytes());

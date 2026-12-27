@@ -18,6 +18,14 @@ pub enum Network {
 }
 
 impl Network {
+    /// The same network through this relay, or iroh's own if there is none.
+    pub(crate) fn with_relay(&self, relay: Option<RelayUrl>) -> Self {
+        match self {
+            Network::Public { .. } => Network::Public { relay },
+            Network::Private(addresses) => Network::Private(addresses.clone()),
+        }
+    }
+
     pub async fn endpoint(&self, key: SecretKey, protocols: &[&[u8]]) -> Result<Endpoint> {
         let builder = match self {
             Network::Public { relay: None } => Endpoint::builder(presets::N0),

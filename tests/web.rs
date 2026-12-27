@@ -27,6 +27,10 @@ struct Site {
 
 impl Site {
     async fn new() -> Self {
+        Self::on(Network::Private(MemoryLookup::new()), "Alex").await
+    }
+
+    async fn on(network: Network, name: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("work");
         let made = Command::new("git")
@@ -35,7 +39,7 @@ impl Site {
             .status();
         assert!(made.unwrap().success());
         let store = Store::new(temp.path().join("home"));
-        store.set_up("Alex", PASSWORD).unwrap();
+        store.set_up(name, PASSWORD).unwrap();
         let owner = store.owner().unwrap();
         let mut settings = store.settings().unwrap();
         settings.projects.add("murmur", &project).unwrap();
@@ -43,7 +47,6 @@ impl Site {
             .save(&owner, &owner.unlock(PASSWORD).unwrap(), &settings)
             .unwrap();
 
-        let network = Network::Private(MemoryLookup::new());
         let task = tokio::spawn(daemon::run(store.clone(), network, std::future::pending()));
         let port = StdListener::bind("127.0.0.1:0")
             .unwrap()
@@ -115,6 +118,24 @@ impl Site {
 
     async fn act(&self, action: &str, input: Value) -> (u16, Value) {
         self.ask(&format!("/api/do/{action}"), Some(input)).await
+    }
+
+    fn store_file(&self, name: &str) -> PathBuf {
+        self.project.parent().unwrap().join("home").join(name)
+    }
+
+    /// Waits until connecting with someone has come this far.
+    async fn meeting(&self, ticket: &Value, stage: &str) -> Value {
+        for _ in 0..200 {
+            let (status, now) = self.act("meeting", ticket.clone()).await;
+            assert_eq!(status, 200, "{now}");
+            if now["stage"] == stage {
+                return now;
+            }
+            assert_ne!(now["stage"], "failed", "{now}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never got to {stage}");
     }
 
     async fn state(&self) -> Value {
@@ -296,5 +317,187 @@ async fn settings_change_only_with_the_password() {
     assert_eq!(site.act("add-project", again).await.0, 200);
     assert_eq!(site.state().await["projects"][0]["name"], "again");
     assert_eq!(site.act("unknown", json!({})).await.0, 400);
+    site.task.abort();
+}
+
+/// Makes a draft and returns what approving it needs, apart from proof that it is the person.
+async fn waiting_draft(site: &Site, title: &str) -> Value {
+    let draft = json!({"name": "murmur", "title": title, "text": "text"});
+    assert_eq!(site.act("draft", draft).await.0, 200);
+    let draft = site.state().await["drafts"][0].clone();
+    json!({"id": draft["id"], "seal": draft["seal"]})
+}
+
+fn with(input: &Value, more: Value) -> Value {
+    let mut input = input.clone();
+    input
+        .as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    input
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passkey_approves_only_with_its_secret() {
+    let site = Site::new().await;
+    let secret = "5a".repeat(32);
+    let key = json!({"id": "key_1", "name": "Laptop", "secret": secret});
+
+    // Adding one needs the password itself, even in an unlocked tab.
+    let (_, unlocked) = site.act("unlock", json!({"password": PASSWORD})).await;
+    for proof in [json!({}), json!({"unlocked": unlocked["token"]})] {
+        assert_eq!(site.act("add-passkey", with(&key, proof)).await.0, 400);
+    }
+    let proof = json!({"password": PASSWORD});
+    assert_eq!(site.act("add-passkey", with(&key, proof.clone())).await.0, 200);
+    assert_eq!(site.act("add-passkey", with(&key, proof)).await.0, 400);
+    assert_eq!(site.state().await["passkeys"][0]["name"], "Laptop");
+    let file = site.store_file("passkeys.json");
+    assert!(!std::fs::read_to_string(&file).unwrap().contains(&secret));
+
+    let draft = waiting_draft(&site, "First").await;
+    for (id, secret) in [
+        ("key_1", "5b".repeat(32)),
+        ("key_1", String::new()),
+        ("key_2", secret.clone()),
+    ] {
+        let proof = json!({"passkey": id, "secret": secret});
+        assert_eq!(site.act("approve", with(&draft, proof)).await.0, 400);
+    }
+    let proof = json!({"passkey": "key_1", "secret": secret});
+    let (status, answer) = site.act("approve", with(&draft, proof.clone())).await;
+    assert_eq!(status, 200, "{answer}");
+
+    // An agent puts a passkey there that it made itself, with another approval key inside.
+    let other = Site::new().await;
+    let theirs = with(&key, json!({"password": PASSWORD}));
+    assert_eq!(other.act("add-passkey", theirs).await.0, 200);
+    let mine = std::fs::read(&file).unwrap();
+    std::fs::copy(other.store_file("passkeys.json"), &file).unwrap();
+    let draft = waiting_draft(&site, "Second").await;
+    assert_eq!(site.act("approve", with(&draft, proof.clone())).await.0, 400);
+    std::fs::write(&file, mine).unwrap();
+
+    // A new password makes old passkeys and unlocked tabs useless.
+    let (_, unlocked) = site.act("unlock", json!({"password": PASSWORD})).await;
+    let new = "another good password";
+    let wrong = json!({"password": "wrong password here", "new_password": new});
+    assert_eq!(site.act("change-password", wrong).await.0, 400);
+    let old_file = std::fs::read(&file).unwrap();
+    let right = json!({"password": PASSWORD, "new_password": new});
+    assert_eq!(site.act("change-password", right).await.0, 200);
+    assert_eq!(site.state().await["passkeys"], json!([]));
+    std::fs::write(&file, old_file).unwrap();
+    let unlocked = json!({"unlocked": unlocked["token"]});
+    for proof in [proof, unlocked, json!({"password": PASSWORD})] {
+        assert_eq!(site.act("approve", with(&draft, proof)).await.0, 400);
+    }
+    let proof = json!({"password": new});
+    assert_eq!(site.act("approve", with(&draft, proof)).await.0, 200);
+    site.task.abort();
+    other.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlocked_tab_approves_until_it_is_locked() {
+    let site = Site::new().await;
+    for proof in [json!({}), json!({"password": "wrong password here"})] {
+        assert_eq!(site.act("unlock", proof).await.0, 400);
+    }
+    let (_, first) = site.act("unlock", json!({"password": PASSWORD})).await;
+    let (_, second) = site.act("unlock", json!({"password": PASSWORD})).await;
+    let (first, second) = (
+        json!({"unlocked": first["token"]}),
+        json!({"unlocked": second["token"]}),
+    );
+    let word = |name: &str, proof: &Value| with(&json!({"name": name}), proof.clone());
+    assert_eq!(site.act("add-word", word("zebras", &first)).await.0, 200);
+    let (status, answer) = site
+        .act("add-word", word("lions", &json!({"unlocked": "ab".repeat(32)})))
+        .await;
+    assert_eq!((status, &answer["locked"]), (400, &json!(true)));
+    // Nothing that others can read tells the token.
+    let token = first["unlocked"].as_str().unwrap();
+    assert!(!site.state().await.to_string().contains(token));
+
+    assert_eq!(site.act("lock", first.clone()).await.0, 200);
+    assert_eq!(site.act("add-word", word("lions", &first)).await.0, 400);
+    assert_eq!(site.act("add-word", word("lions", &second)).await.0, 200);
+    site.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_people_connect_in_the_page() {
+    let network = Network::Private(MemoryLookup::new());
+    let alex = Site::on(network.clone(), "Alex").await;
+    let sam = Site::on(network, "Sam").await;
+    assert_eq!(alex.act("meet", json!({})).await.0, 400);
+    let proof = json!({"password": PASSWORD});
+    let (_, started) = alex.act("meet", proof.clone()).await;
+    let waiting = alex.meeting(&started, "waiting").await;
+    // The invite is only for the tab that asked for it.
+    let invite = waiting["invite"].as_str().unwrap();
+    assert!(!alex.state().await.to_string().contains(invite));
+    for action in ["meeting", "meeting-answer", "meeting-end"] {
+        let guess = json!({"ticket": "ab".repeat(32), "same": true});
+        assert_eq!(alex.act(action, guess).await.0, 400);
+    }
+
+    let text = json!({"text": format!("thisbe join {invite}")});
+    let (_, joined) = sam.act("meet", with(&proof, text)).await;
+    let (alex_sees, sam_sees) = (
+        alex.meeting(&started, "compare").await,
+        sam.meeting(&joined, "compare").await,
+    );
+    assert_eq!(
+        (&alex_sees["name"], &sam_sees["name"]),
+        (&json!("Sam"), &json!("Alex"))
+    );
+    assert_eq!(alex_sees["words"], sam_sees["words"]);
+    assert_eq!(
+        alex.act("meeting-answer", with(&started, json!({"same": true})))
+            .await
+            .0,
+        200
+    );
+    // Nothing is saved before both have answered.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(alex.state().await["people"], json!([]));
+    assert_eq!(
+        sam.act("meeting-answer", with(&joined, json!({"same": true})))
+            .await
+            .0,
+        200
+    );
+    alex.meeting(&started, "done").await;
+    sam.meeting(&joined, "done").await;
+    assert_eq!(alex.state().await["people"][0]["name"], "Sam");
+    assert_eq!(sam.state().await["people"][0]["name"], "Alex");
+    alex.task.abort();
+    sam.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_and_repository_change_only_when_approved() {
+    let site = Site::new().await;
+    let relay = json!({"name": "https://relay.example.com"});
+    assert_eq!(site.act("set-relay", relay.clone()).await.0, 400);
+    let proof = json!({"password": PASSWORD});
+    assert_eq!(site.act("set-relay", with(&relay, proof.clone())).await.0, 200);
+    let shown = site.state().await["relay"].clone();
+    assert!(shown.as_str().unwrap().starts_with("https://relay.example.com"));
+    let bad = with(&json!({"name": "not an address"}), proof.clone());
+    assert_eq!(site.act("set-relay", bad).await.0, 400);
+    let public = with(&json!({"name": ""}), proof.clone());
+    assert_eq!(site.act("set-relay", public).await.0, 200);
+    assert_eq!(site.state().await["relay"], Value::Null);
+
+    let bad = with(&json!({"name": "--upload-pack=evil"}), proof.clone());
+    assert_eq!(site.act("set-repo", bad).await.0, 400);
+    assert_eq!(site.act("set-repo", json!({"name": ""})).await.0, 400);
+    assert_eq!(
+        site.act("set-repo", with(&json!({"name": ""}), proof)).await.0,
+        200
+    );
     site.task.abort();
 }

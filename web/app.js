@@ -31,6 +31,9 @@ if (/^#[0-9a-f]{64}$/.test(location.hash)) {
   history.replaceState(null, "", "/#notes");
 }
 
+// Passkeys only work under a name, not a number.
+if (location.hostname === "127.0.0.1") location.replace(`http://localhost:${location.port}/#${localStorage.getItem(KEY) ?? ""}`);
+
 async function request(path, body) {
   const response = await fetch(path, {
     method: body ? "POST" : "GET",
@@ -42,6 +45,7 @@ async function request(path, body) {
   });
   if (response.status === 401) throw new Error("You are not signed in. Run “thisbe web” and open the link it shows.");
   const answer = await response.json().catch(() => ({ error: "Thisbe gave an unexpected answer." }));
+  if (answer.locked) lock();
   if (!response.ok) throw new Error(sentence(answer.error));
   return answer;
 }
@@ -59,6 +63,7 @@ async function refresh() {
     problem.hidden = false;
     return;
   }
+  if (unlocked && performance.now() > unlocked.until) lock();
   render();
 }
 
@@ -84,6 +89,8 @@ function render() {
     if ((link.hash === "#settings") === settings) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
+  $("lock").hidden = !unlocked;
+  if (unlocked) $("lock").textContent = `Lock (${Math.ceil((unlocked.until - performance.now()) / 60000)} min)`;
   document.title = state.drafts.length ? `(${state.drafts.length}) Thisbe` : "Thisbe";
   if (settings) return draw("settings", rest, settingsPage);
 
@@ -264,8 +271,8 @@ function draftPane(id) {
         ? [h("p", { class: "error" }, `This can’t be sent: ${item.blocked.join("; ")}`), h("div", { class: "actions" }, discard)]
         : [h("p", {}, names.length ? `Share exactly this with ${names.join(", ")}, and anyone you connect with later?` : "Share exactly this with everyone you connect with?"),
           quiet("Their agents, and the companies that run those, may read it."),
-          form(passwordField(), "Approve and share", async ({ password }) => {
-            await act("approve", { id, seal: item.seal, password });
+          form([approval()], "Approve and share", async (proof) => {
+            await act("approve", { id, seal: item.seal, ...proof });
             return () => go("notes");
           }, discard)]],
   };
@@ -330,6 +337,106 @@ $("pane").addEventListener("input", (event) => {
   if (written?.text && current) unsaved[current.join("/")] = { name: written.name.value, title: written.title.value, text: written.text.value };
 });
 
+// Approving
+
+/** Set for 15 minutes after typing the password, if the person wants that. Only kept in this tab's memory. */
+let unlocked = null;
+const PREFER_UNLOCK = "thisbe-prefer-unlock";
+/** Any fixed text works: a passkey mixes it with a secret of its own. */
+const PURPOSE = new TextEncoder().encode("thisbe approval");
+const canUsePasskeys = () => window.PublicKeyCredential !== undefined && location.hostname === "localhost";
+
+function lock() {
+  if (unlocked) act("lock", { unlocked: unlocked.token }).catch(() => {});
+  unlocked = null;
+  $("lock").hidden = true;
+  for (const node of document.querySelectorAll(".approval")) node.fill();
+}
+$("lock").addEventListener("click", lock);
+$("lock").title = "Ask for the password again from now on";
+
+const toText = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const toBytes = (text) => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
+const toHex = (bytes) => Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+const secretOf = (credential) => credential.getClientExtensionResults().prf?.results?.first;
+const random = () => crypto.getRandomValues(new Uint8Array(32));
+
+/** Asks for a touch of one of these passkeys, which gives the secret that the approval key is stored with. */
+async function touch(ids) {
+  const credential = await navigator.credentials.get({ publicKey: {
+    challenge: random(), rpId: "localhost", userVerification: "required",
+    allowCredentials: ids.map((id) => ({ type: "public-key", id: toBytes(id) })),
+    extensions: { prf: { eval: { first: PURPOSE } } },
+  } }).catch(stopped);
+  const secret = secretOf(credential);
+  if (!secret) throw new Error("This browser can’t use that fingerprint or security key here. Use the password.");
+  return { passkey: toText(credential.rawId), secret: toHex(secret) };
+}
+
+function stopped(error) {
+  throw new Error(error.name === "InvalidStateError" ? "That one is already added." : "Nothing was approved. The fingerprint or security key was not used.");
+}
+
+/** Adds a passkey. Some devices only give the secret when it is used, so that takes a second touch. */
+async function addPasskey({ name, password }) {
+  // Checked first, so that a typing mistake doesn't leave a useless passkey behind.
+  await act("lock", { unlocked: (await act("unlock", { password })).token });
+  const credential = await navigator.credentials.create({ publicKey: {
+    challenge: random(), rp: { id: "localhost", name: "Thisbe" },
+    user: { id: random(), name: `Thisbe (${state.person})`, displayName: `Thisbe (${state.person})` },
+    pubKeyCredParams: [-7, -8, -257].map((alg) => ({ type: "public-key", alg })),
+    excludeCredentials: state.passkeys.map((key) => ({ type: "public-key", id: toBytes(key.id) })),
+    authenticatorSelection: { residentKey: "discouraged", userVerification: "required" },
+    extensions: { prf: { eval: { first: PURPOSE } } },
+  } }).catch(stopped);
+  const { prf } = credential.getClientExtensionResults();
+  if (!prf?.enabled) throw new Error("This browser or device doesn’t support what Thisbe needs. Another browser or a security key may. You can also stay unlocked for 15 minutes after typing the password.");
+  const id = toText(credential.rawId);
+  const secret = prf.results?.first ? toHex(prf.results.first) : (await touch([id])).secret;
+  await act("add-passkey", { name, password, id, secret });
+}
+
+/** Counts password fields, because a draft and a dialog can both show one. */
+let fields = 0;
+
+/** How the person proves that it is them: unlocked, with a passkey, or by typing the password. */
+function approval() {
+  const node = h("div", { class: "approval" });
+  let typing = false;
+  node.fill = () => {
+    const passkeys = state.passkeys.length > 0 && canUsePasskeys();
+    const way = unlocked ? "unlocked" : passkeys && !typing ? "passkey" : "password";
+    // Drawing it again would lose a password that is being typed.
+    if (node.way === way) return;
+    node.way = way;
+    node.replaceChildren(...(way === "unlocked" ? [] : way === "passkey"
+      ? [quiet("Confirm with your fingerprint or security key, or ", h("button", { type: "button", class: "link", onclick: () => {
+        typing = true;
+        node.fill();
+        node.querySelector("input").focus();
+      } }, "type the password"), ".")]
+      : [...passwordField(`password-${++fields}`), h("label", { class: "check" },
+        h("input", { type: "checkbox", checked: localStorage.getItem(PREFER_UNLOCK) !== null }), "Don’t ask again in this tab for 15 minutes")]));
+  };
+  /** What to send along as proof. */
+  node.prove = async () => {
+    if (node.way === "unlocked" && unlocked) return { unlocked: unlocked.token };
+    if (node.way === "passkey") return touch(state.passkeys.map((key) => key.id));
+    const [password, stay] = node.querySelectorAll("input");
+    if (!stay?.checked) {
+      localStorage.removeItem(PREFER_UNLOCK);
+      return { password: password.value };
+    }
+    localStorage.setItem(PREFER_UNLOCK, "");
+    const { token, seconds } = await act("unlock", { password: password.value });
+    // A little early, so that the page never shows more time than there is.
+    unlocked = { token, until: performance.now() + (seconds - 5) * 1000 };
+    return { unlocked: token };
+  };
+  node.fill();
+  return node;
+}
+
 // Forms
 
 /** A form that stays open and says what is wrong if it doesn't work. */
@@ -340,15 +447,20 @@ function form(fields, label, submit, ...others) {
     onsubmit: async (event) => {
       event.preventDefault();
       const { elements } = event.target;
+      const proof = event.target.querySelector(".approval");
       send.disabled = true;
       error.textContent = "";
       try {
-        const next = await submit(Object.fromEntries(new FormData(event.target)));
+        const values = Object.fromEntries(new FormData(event.target));
+        if (proof) delete values.password;
+        const next = await submit({ ...values, ...(await proof?.prove()) });
         if (elements.password) elements.password.value = "";
         await refresh();
+        for (const node of document.querySelectorAll(".approval")) node.fill();
         next?.();
       } catch (reason) {
         error.textContent = reason.message;
+        proof?.fill();
         if (elements.password) { elements.password.value = ""; elements.password.focus(); }
       } finally {
         send.disabled = false;
@@ -357,25 +469,96 @@ function form(fields, label, submit, ...others) {
   }, fields, error, h("div", { class: "actions" }, send, others));
 }
 
-const field = (name, label, options = {}) => [
-  h("label", { for: `field-${name}` }, label),
-  h("input", { id: `field-${name}`, name, required: true, autocomplete: "off", ...options }),
+const field = (name, label, { id = `field-${name}`, ...options } = {}) => [
+  h("label", { for: id }, label),
+  h("input", { id, name, required: true, autocomplete: "off", ...options }),
 ];
-const passwordField = () => field("password", "Approval password", { type: "password" });
+const passwordField = (id) => field("password", "Approval password", { type: "password", id });
 
+
+const cancel = () => button("Cancel", () => dialog.close());
+
+function show(title, ...content) {
+  dialog.replaceChildren(h("h2", { id: "dialog-title" }, title), ...content.flat(Infinity).filter(Boolean));
+  if (!dialog.open) dialog.showModal();
+}
 
 function confirm(title, text, label, action, input, fields = []) {
-  dialog.replaceChildren(h("h2", { id: "dialog-title" }, title), ...(text ? [h("p", {}, text)] : []),
-    form([...fields, ...passwordField()], label, async (values) => {
-      await act(action, { ...input, ...values });
-      return () => { dialog.close(); if (action === "remove-note") go("notes"); };
-    }, button("Cancel", () => dialog.close())));
-  dialog.showModal();
+  show(title, text && h("p", {}, text), form([...fields, approval()], label, async (values) => {
+    await act(action, { ...input, ...values });
+    return () => { dialog.close(); if (action === "remove-note") go("notes"); };
+  }, cancel()));
 }
 
 dialog.setAttribute("aria-labelledby", "dialog-title");
-// Nothing typed there is kept.
-dialog.addEventListener("close", () => dialog.replaceChildren());
+// Nothing typed there is kept, and connecting with someone ends.
+dialog.addEventListener("close", () => {
+  dialog.replaceChildren();
+  if (meeting) act("meeting-end", meeting).catch(() => {});
+  meeting = null;
+});
+
+// Connecting with someone
+
+/** The ticket of the connection that is being made in this tab. */
+let meeting = null;
+
+function connect(joining) {
+  const shared = state.projects.map((project) => project.name).join(", ");
+  show(joining ? "Use an invite" : "Invite someone",
+    h("p", {}, `They will see what your agents do in every project you share${shared ? `: ${shared}` : ""}. Only connect with someone you trust.`),
+    form([joining ? field("text", "The invite they sent you") : [], approval()], joining ? "Connect" : "Make an invite", async (values) => {
+      const started = await act("meet", values);
+      // The person may have closed the dialog meanwhile.
+      if (!dialog.open) { act("meeting-end", started).catch(() => {}); return undefined; }
+      meeting = started;
+      return () => follow(started);
+    }, cancel()));
+}
+
+const stages = {
+  starting: () => ["Connecting…", [quiet("This can take a moment.")]],
+  finishing: () => ["Almost done", [quiet("Waiting for the other person to compare the words too.")]],
+  waiting: ({ invite }) => ["Send this invite to one person", [
+    h("p", { class: "text exact" }, h("code", {}, `thisbe join ${invite}`)),
+    h("p", {}, "They run it in a terminal, or paste it in their Thisbe page under Settings, “Use an invite”."),
+    quiet("It works once, for 10 minutes, while this stays open."),
+    h("div", { class: "actions" }, button("Copy", (event) => {
+      navigator.clipboard.writeText(`thisbe join ${invite}`).then(() => { event.target.textContent = "Copied"; }, () => { event.target.textContent = "Select it to copy"; });
+    }, "main"), cancel())]],
+  compare: ({ name, words }) => [`Is this really ${name}?`, [
+    h("p", {}, "Call them, or ask in person, and compare these words:"),
+    h("p", { class: "words" }, words),
+    h("p", {}, "If the words differ, someone may be in the middle."),
+    h("div", { class: "actions" }, [[true, "They are the same", "main"], [false, "They differ"]].map(([same, label, kind]) =>
+      button(label, () => act("meeting-answer", { ...meeting, same }).catch(() => {}), kind)))]],
+  done: ({ name }) => [`Connected with ${name}`, [
+    h("p", {}, "You now see what each other’s agents are doing in shared projects."),
+    h("div", { class: "actions" }, button("Done", () => dialog.close(), "main"))]],
+  failed: ({ error }) => ["Not connected", [
+    h("p", { class: "error" }, sentence(error)), h("div", { class: "actions" }, button("Close", () => dialog.close()))]],
+};
+
+/** Shows how far it is until it ends or the dialog is closed. */
+async function follow(ticket) {
+  let last = "";
+  while (meeting === ticket) {
+    let now;
+    try {
+      now = await act("meeting", ticket);
+    } catch (error) {
+      now = { stage: "failed", error: error.message };
+    }
+    if (meeting !== ticket) return;
+    if (now.stage !== last) {
+      last = now.stage;
+      show(...stages[now.stage](now));
+      if (now.stage === "done") refresh();
+      if (now.stage === "done" || now.stage === "failed") return;
+    }
+    await new Promise((resolve) => { setTimeout(resolve, 700); });
+  }
+}
 
 // Dividers
 
@@ -427,6 +610,9 @@ function settingsPage() {
   const row = (label, name, details, text, action) => h("li", {},
     h("div", { class: "grow" }, h("b", {}, name), details),
     button(label, () => confirm(`${label} “${name}”?`, text, label, action, { name })));
+  const place = (title, now, action, value, text, placeholder) => h("li", {},
+    h("div", { class: "grow" }, h("b", {}, title), quiet(now)),
+    button("Change", () => confirm(title, text, "Save", action, {}, field("name", "Address", { value, placeholder, required: false }))));
   return [
     h("h1", {}, "Settings"),
     h("section", {},
@@ -441,16 +627,43 @@ function settingsPage() {
         "Others no longer see this project. They keep what they already received.", "remove-project")),
         "No project is shared, so nothing is sent.")),
     h("section", {},
-      h("h2", {}, "People"),
+      h("div", { class: "heading" }, h("h2", {}, "People"),
+        h("div", { class: "actions" }, button("Use an invite", () => connect(true)), button("Invite someone", () => connect(false)))),
       list(state.people.map((person) => row("Remove", person.name, quiet("Machine ", h("code", {}, person.machine)),
         "You stop sharing with each other, and what they sent is deleted here. They keep what they already received.", "remove-person")),
         "You are not connected with anyone."),
-      quiet("To connect with someone, run ", h("code", {}, "thisbe invite"), " in a terminal.")),
+      ),
     h("section", {},
       h("div", { class: "heading" }, h("h2", {}, "Private words"), button("Add a word", () => confirm("Add a private word",
         "A status or note that contains it is never sent.", "Add", "add-word", {}, field("name", "Word or name", { maxlength: 60 })))),
       list(state.words.map((word) => row("Remove", word, null, "It can be sent again.", "remove-word")),
         "Add names that should never be sent, such as clients or private projects.")),
+    h("section", {},
+      h("div", { class: "heading" }, h("h2", {}, "Approving"), h("div", { class: "actions" },
+        canUsePasskeys() && button("Add a fingerprint or security key", () => show("Add a fingerprint or security key",
+          h("p", {}, "You can then approve with a touch instead of the password. Your browser asks for it next."),
+          form([...field("name", "Name", { maxlength: 40, placeholder: "My laptop" }), ...passwordField()], "Continue", async (values) => {
+            await addPasskey(values);
+            return () => dialog.close();
+          }, cancel()))),
+        button("Change the password", () => show("Change the approval password",
+          h("p", {}, "It can’t be recovered if you forget it.", state.passkeys.length > 0 && " Your fingerprints and security keys have to be added again."),
+          form([...field("password", "Current password", { type: "password" }), ...field("new_password", "New password, at least 12 characters", { type: "password", minlength: 12 }),
+            ...field("again", "New password again", { type: "password" })], "Change", async ({ password, new_password, again }) => {
+            if (new_password !== again) throw new Error("The new passwords don’t match.");
+            await act("change-password", { password, new_password });
+            return () => { lock(); dialog.close(); };
+          }, cancel()))))),
+      list(state.passkeys.map((key) => h("li", {}, h("div", { class: "grow" }, h("b", {}, key.name), quiet(`Added ${ago(key.added_at)}`)),
+        button("Remove", () => confirm(`Remove “${key.name}”?`, "It can no longer approve anything here.", "Remove", "remove-passkey", { id: key.id })))),
+        "You type the password to approve something.")),
+    h("section", {},
+      h("h2", {}, "Connection"),
+      h("ul", { class: "rows" },
+        place("Relay", state.relay ?? "iroh’s public relays", "set-relay", state.relay,
+          "Used when two machines can’t reach each other directly. It can’t read what is sent. Leave it empty to use iroh’s public relays.", "https://relay.example.com"),
+        place("Notes repository", state.notes_repo ?? "None. Notes only sync directly.", "set-repo", state.notes_repo,
+          "A private git repository also syncs notes when a machine is off. Everyone who can open it, and the company that hosts it, can read them, and removed notes stay in its history. Leave it empty to stop using one.", "git@github.com:you/notes.git"))),
   ];
 }
 

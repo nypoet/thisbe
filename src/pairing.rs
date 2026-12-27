@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::approval::{Approver, Owner, Purpose, Signed, from_hex, open_signed, to_hex};
-use crate::network::{receive, send};
+use crate::network::{Network, receive, send};
 use crate::settings::Person;
 use crate::status::clean_line;
 use crate::words::WORDS;
@@ -28,7 +28,7 @@ pub const INVITE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const INVITE_PREFIX: &str = "thisbe1";
 const MAX_MESSAGE: usize = 4096;
 const PATIENCE: Duration = Duration::from_secs(30);
-const PATIENCE_FOR_PEOPLE: Duration = Duration::from_secs(5 * 60);
+pub(crate) const PATIENCE_FOR_PEOPLE: Duration = Duration::from_secs(5 * 60);
 
 /// Where to connect, and proof of having been invited. Works once, while the inviter waits.
 pub struct Invite {
@@ -52,9 +52,14 @@ impl Invite {
         )
     }
 
+    /// Also takes the whole command that the other person was told to run.
     pub fn parse(code: &str) -> Result<Self> {
         let parse = || {
-            let text = code.trim().strip_prefix(INVITE_PREFIX)?.to_uppercase();
+            let text = code
+                .split_whitespace()
+                .last()?
+                .strip_prefix(INVITE_PREFIX)?
+                .to_uppercase();
             let bytes = data_encoding::BASE32_NOPAD.decode(text.as_bytes()).ok()?;
             let (id, secret) = bytes.split_first_chunk::<32>()?;
             Some(Invite {
@@ -142,13 +147,42 @@ impl Me {
     }
 }
 
-/// Asks the person whether the other side shows the same words.
-pub trait Confirm {
+/// The person at this machine.
+pub trait Meet {
+    fn show_invite(&self, code: &str);
+    /// Asks whether the other side shows the same words.
     fn confirm(&self, name: &str, words: &str) -> impl Future<Output = Result<bool>> + Send;
 }
 
+/// Uses the invite, or makes one and waits, on a connection only for this.
+pub async fn meet(
+    network: &Network,
+    their_invite: Option<Invite>,
+    me: &Me,
+    person: &impl Meet,
+) -> Result<Person> {
+    // A key used only for this meeting, so the invite does not reveal the machine's own.
+    let endpoint = network.endpoint(SecretKey::generate(), &[PROTOCOL]).await?;
+    let result = async {
+        if let Some(theirs) = their_invite {
+            return join(&endpoint, &theirs, me, person).await;
+        }
+        if let Network::Public { .. } = network {
+            // Without this the invite could be used before anyone can find us.
+            let online = tokio::time::timeout(Duration::from_secs(20), endpoint.online());
+            online.await.context("could not reach the internet")?;
+        }
+        let mine = Invite::new(endpoint.id())?;
+        person.show_invite(&mine.code());
+        invite(&endpoint, &mine, me, person).await
+    };
+    let result = result.await;
+    endpoint.close().await;
+    result
+}
+
 /// Waits for the invited person. Connections without the right invite are ignored.
-pub async fn invite(endpoint: &Endpoint, invite: &Invite, me: &Me, person: &impl Confirm) -> Result<Person> {
+pub async fn invite(endpoint: &Endpoint, invite: &Invite, me: &Me, person: &impl Meet) -> Result<Person> {
     let guest = async {
         loop {
             let incoming = endpoint.accept().await.context("the connection was closed")?;
@@ -190,7 +224,7 @@ pub async fn invite(endpoint: &Endpoint, invite: &Invite, me: &Me, person: &impl
 }
 
 /// Uses an invite from someone else.
-pub async fn join(endpoint: &Endpoint, invite: &Invite, me: &Me, person: &impl Confirm) -> Result<Person> {
+pub async fn join(endpoint: &Endpoint, invite: &Invite, me: &Me, person: &impl Meet) -> Result<Person> {
     let connecting = endpoint.connect(invite.meeting_point, PROTOCOL);
     let connection = tokio::time::timeout(PATIENCE, connecting)
         .await
@@ -235,7 +269,7 @@ async fn finish(
     card: &Card,
     session: &[u8; 32],
     roles: (&str, &str),
-    person: &impl Confirm,
+    person: &impl Meet,
 ) -> Result<Person> {
     let them: CardContent = open_signed(&card.approval_key, Purpose::Machine, &card.approved)?;
     let name = clean_line("the other person's name", &them.name, 40)?;

@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod network;
 pub mod notes;
 pub mod pairing;
+pub mod passkeys;
 pub mod projects;
 pub mod repo;
 pub mod scan;

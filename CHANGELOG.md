@@ -26,5 +26,8 @@ All notable changes to this project are documented here. The format follows
 - A git history of your notes, and syncing them through a private git repository
   if you choose one.
 - People see which version of Thisbe the others run, and who should update.
-- A local web page with live status, notes, approvals, projects and private words.
+- A local web page with live status, notes, approvals and settings, including
+  connecting with someone, the relay, the notes repository and the password.
   Its parts can be resized, and the reading area can be closed.
+- Approving in the web page with a fingerprint or security key, or for 15 minutes
+  after typing the password once.

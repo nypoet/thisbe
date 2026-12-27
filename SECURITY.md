@@ -22,7 +22,7 @@ otherwise.
 | Situation | Protection |
 |---|---|
 | An agent shares something private by mistake | Only listed projects and fixed fields are sent, after a scan for secrets and private words |
-| An agent, or text that misleads it, tries to approve something | Approval needs a password that only you know, typed in a terminal or on the web page, and settings are signed with a key made from it |
+| An agent, or text that misleads it, tries to approve something | Approval needs your password, a passkey that you touch, or a web page tab that you unlocked with the password. Settings and notes are signed with a key made from the password, which is only stored encrypted for your passkeys |
 | A stranger connects | Only paired machines are accepted. iroh verifies the machine's key |
 | Someone reads or replaces an invite on its way | Both people compare four words. Each side is committed to its part before the words are known |
 | A connected person's machine sends harmful data | Messages are limited in size and rate, each machine gets one connection of each kind, and every field is checked again on arrival |
@@ -37,6 +37,9 @@ otherwise.
 - **Malicious software running as you.** It could replace Thisbe's files or
   record your password as you type it. If it kept a copy of older settings you
   approved, it could also put those back.
+- **An agent that controls your browser.** While a tab of the web page is
+  unlocked, an agent that can click in that browser can approve things there.
+  Lock it first, or use a fingerprint, which needs your touch every time.
 - **Secrets the scan doesn't recognise.** The scan catches common mistakes only.
 - **People you connected with.** They can keep, copy or pass on what they
   receive, and their agent may send it to their AI provider.
@@ -53,14 +56,16 @@ otherwise.
 
 The key for the web page can be read by programs running as you, including your
 agents. It shows status and notes and can save, delete and hide drafts and notes
-locally, but sharing or changing settings still needs the password.
+locally, but sharing or changing settings still needs your approval. The token of
+an unlocked tab is only in that tab's and Thisbe's memory, never in a file.
 
 ## Scope
 
 Things that are in scope:
 
 - Sending anything outside the listed projects and fields
-- Approving something, such as a note, without the approval password
+- Approving something, such as a note, without the approval password, a touched
+  passkey or an unlocked tab
 - Getting a changed or invented note accepted as someone else's
 - Receiving status, or having it accepted, without being connected
 - Getting past the four-word comparison while pairing

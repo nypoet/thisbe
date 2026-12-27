@@ -232,7 +232,7 @@ fn draft_note(store: &Store, folder: &Path, agent: &str, arguments: &Value) -> R
     let id = notes::draft(store, folder, new)?;
     Ok(json!({
         "status": "Saved as a draft. It is not shared yet.",
-        "next": format!("Ask your user to read and approve it in their own terminal: thisbe notes approve {}. \
+        "next": format!("Ask your user to read and approve it in Thisbe's web page, or in their own terminal: thisbe notes approve {}. \
             It needs their password, which you must never ask for.", notes::short(&id)),
     }))
 }

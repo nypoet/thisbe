@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::approval::{Approver, Owner, Purpose, Signed, from_hex, to_hex};
 use crate::settings::Settings;
+use crate::{notes, passkeys};
 
 const SETTINGS: &str = "settings.json";
 const MACHINE_KEY: &str = "machine.key";
@@ -86,6 +87,37 @@ impl Store {
                 approved,
             },
         )
+    }
+
+    /// Changes the settings as they are now, unless the password was changed since it was entered.
+    pub fn change<T>(
+        &self,
+        owner: &Owner,
+        approver: &Approver,
+        edit: impl FnOnce(&mut Settings) -> Result<T>,
+    ) -> Result<T> {
+        let _lock = self.lock("settings")?;
+        ensure!(
+            self.owner()?.public_key() == owner.public_key(),
+            "the approval password changed meanwhile; try again"
+        );
+        let mut settings = self.settings()?;
+        let result = edit(&mut settings)?;
+        self.save(owner, approver, &settings)?;
+        Ok(result)
+    }
+
+    /// Passkeys have to be added again afterwards, because they hold the old key.
+    pub fn change_password(&self, old: &str, new: &str) -> Result<()> {
+        let _lock = self.lock("settings")?;
+        let owner = self.owner()?;
+        let mut settings = self.settings()?;
+        let (new_owner, approver) = Owner::create(new)?;
+        settings.change_key(&owner, old, &new_owner)?;
+        self.save(&new_owner, &approver, &settings)?;
+        passkeys::remove_all(self)?;
+        notes::sign_again(self, &settings, &approver)
+            .context("the password was changed, but your notes were not signed again; change it once more")
     }
 
     pub fn machine_key(&self) -> Result<SecretKey> {

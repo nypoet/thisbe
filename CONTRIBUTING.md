@@ -53,7 +53,8 @@ server.
 | `src/inbox.rs` | Checks and keeps what others sent |
 | `src/version.rs`, `build.rs` | Which version someone runs |
 | `src/service.rs` | Runs Thisbe in the background |
-| `src/web.rs`, `web/` | The web page |
+| `src/web.rs`, `src/web/`, `web/` | The web page |
+| `src/passkeys.rs` | Approving with a fingerprint or security key |
 | `src/mcp.rs` | The tools agents can use |
 
 ## Rules for changes

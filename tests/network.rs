@@ -16,7 +16,7 @@ use thisbe::approval::{Approver, Owner, Purpose, Signed};
 use thisbe::inbox::{self, Latest};
 use thisbe::network::Network;
 use thisbe::notes::{self, All, Content, Message, NewDraft, Note};
-use thisbe::pairing::{self, Confirm, Invite, Me};
+use thisbe::pairing::{self, Invite, Me, Meet};
 use thisbe::sessions::{self, Agent, hook};
 use thisbe::settings::{Person, Settings};
 use thisbe::status::Activity;
@@ -362,6 +362,27 @@ async fn strangers_and_bad_messages_are_refused() {
     running.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn another_relay_is_used_without_a_restart() {
+    let (alex, sam, network) = (Machine::new("Alex"), Machine::new("Sam"), network());
+    alex.add("Sam", sam.id());
+    sam.add("Alex", alex.id());
+    let running = [alex.run(&network), sam.run(&network)];
+    alex.agent("UserPromptSubmit", &alex.project, json!({}));
+    alex.summary("Before");
+    sam.wait_for(alex.id(), "the first summary", has_summary("Before"))
+        .await;
+
+    alex.approve(|s| s.relay = Some("https://relay.example.com".parse().unwrap()));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    alex.summary("After");
+    sam.wait_for(alex.id(), "a summary after the change", has_summary("After"))
+        .await;
+    for one in running {
+        one.stop().await;
+    }
+}
+
 #[test]
 fn versions_say_who_should_update() {
     let version = |number: &str, commit: Option<&str>, commit_time| Version {
@@ -476,7 +497,9 @@ impl Says {
     }
 }
 
-impl Confirm for Says {
+impl Meet for Says {
+    fn show_invite(&self, _code: &str) {}
+
     async fn confirm(&self, name: &str, words: &str) -> Result<bool> {
         *self.heard.lock().unwrap() = Some((name.into(), words.into()));
         Ok(self.answer)

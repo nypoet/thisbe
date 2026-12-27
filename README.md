@@ -52,7 +52,7 @@ decisions, findings and questions.
 - **Private by default.** Nothing is shared until you list a project. Prompts,
   code and command output are never sent, and other projects are never mentioned.
 - **You approve, not your agent.** Sharing a project, a note or connecting with
-  someone needs a password that you type. An agent running as you can't approve by
+  someone needs your password or fingerprint. An agent running as you can't approve by
   editing a file or running a command.
 - **Other people's text stays information.** Agents get it only when they ask,
   labelled as data and not instructions, and it never starts anything.
@@ -111,7 +111,8 @@ Other agents that support MCP can run `thisbe mcp` and set their own summary.
 
 **3. Connect with someone.** One person runs `thisbe invite` and sends the
 invite to the other, who runs the `thisbe join` command it shows. Compare the
-four words by phone or in person before you both answer yes.
+four words by phone or in person before you both answer yes. This also works in
+the web page's settings, once Thisbe is running.
 
 **4. Start it.** Thisbe then runs in the background, now and whenever you log in.
 
@@ -131,10 +132,17 @@ hooks are working.
 thisbe web
 ```
 
-This turns on a page with live status, notes and approvals, and opens it. Only
-this computer can reach it, and the link signs you in, so keep it to yourself.
-Anything that needs approval still asks for your password. `thisbe web --off`
-turns it off.
+This turns on a page with live status, notes, approvals and settings, and opens
+it. Only this computer can reach it, and the link signs you in, so keep it to
+yourself. `thisbe web --off` turns it off.
+
+Approving there needs your password. There are two ways to type it less:
+
+- **Use your fingerprint.** Under Settings, add Touch ID, Windows Hello or a
+  security key, and approve with a touch. Your browser and device must support
+  the passkey feature called PRF; Thisbe tells you if they don't.
+- **Stay unlocked.** Tick "Don't ask again in this tab for 15 minutes". Only that
+  tab is unlocked, until the time is over or you close it, reload it or lock it.
 
 If Thisbe runs on a computer you reach over SSH, `thisbe web` also shows the
 command that makes the page reachable from the computer in front of you. That
@@ -230,7 +238,6 @@ against.
 
 ## Planned
 
-- Connecting with people from the web page
 - Ready-made downloads for Linux, macOS and Windows
 
 ## The name
