@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
   schedule:
     # New security advisories can affect code that has not changed.
     - cron: "17 6 * * 1"
@@ -38,7 +39,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - name: Background service
-        if: runner.os == 'macOS'
+        if: runner.os != 'Linux'
         run: cargo test --locked --test safety -- --ignored
 
   oldest-rust:

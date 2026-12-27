@@ -36,7 +36,11 @@ enum Commands {
     /// Send and receive status in the background, now and whenever you log in
     ///
     /// Run this again after updating Thisbe.
-    Start,
+    Start {
+        /// Thisbe's folder, for when Windows starts it at login
+        #[arg(long, hide = true)]
+        home: Option<PathBuf>,
+    },
     /// Stop sending and receiving in the background
     Stop,
     /// Send and receive status in this terminal until stopped
@@ -226,11 +230,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
             store.set_up(&name, &ask_new_password()?)?;
             say!("Ready. Nothing is shared until you add a project and connect with someone.");
         }
-        Commands::Start => {
+        Commands::Start { home } => {
+            let store = home.as_ref().map_or(store, Store::new);
             store.settings()?;
-            service::start(&std::env::current_exe()?)?;
+            service::start(&std::env::current_exe()?, &store, home.as_deref())?;
             // Wait to see whether it keeps running, for example if `thisbe run` is open elsewhere.
             std::thread::sleep(std::time::Duration::from_secs(2));
+            // Windows can take longer.
+            let mut tries = 0;
+            while !daemon::is_running(&store)? && tries < 40 {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
             ensure!(
                 daemon::is_running(&store)?,
                 "it did not start; try `thisbe run` to see why"
@@ -238,7 +249,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             say!("Thisbe is running in the background, and will start when you log in.");
         }
         Commands::Stop => {
-            if service::stop()? {
+            if service::stop(&store)? {
                 // The system may answer before the program has finished closing its connections.
                 let mut tries = 0;
                 while daemon::is_running(&store)? {
@@ -260,7 +271,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 relay: settings.relay,
             };
             say!("Thisbe is running. Press Ctrl+C to stop.");
-            async_runtime()?.block_on(daemon::run(store, network, stop_signal()))?;
+            let stop = stop_signal(store.clone());
+            async_runtime()?.block_on(daemon::run(store, network, stop))?;
         }
         Commands::Status { history } => show_status(&store, history)?,
         Commands::Web { off: true, .. } => {
@@ -1066,7 +1078,7 @@ fn async_runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-async fn stop_signal() {
+async fn stop_signal(store: Store) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -1078,5 +1090,8 @@ async fn stop_signal() {
             return;
         }
     }
-    let _ = tokio::signal::ctrl_c().await;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = service::stop_requested(&store) => {}
+    }
 }

@@ -9,16 +9,31 @@ use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::approval::to_hex;
+use crate::daemon;
+use crate::store::Store;
+
+/// Programs listed here start when the person logs in. Windows shows them in its startup settings.
+const WINDOWS_STARTUP: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+/// Windows has no signal that politely ends a program without a window, so a file does it.
+const STOP_REQUEST: &str = "stop";
 
 /// Starts the background service, or restarts it if it is running.
-pub fn start(program: &Path) -> Result<()> {
-    let service = Service::new()?;
+///
+/// `home` is Thisbe's folder, if it isn't the usual one.
+pub fn start(program: &Path, store: &Store, home: Option<&Path>) -> Result<()> {
+    let service = Service::new(home)?;
     let program = program.to_str().context("the path to thisbe is not valid text")?;
     if cfg!(target_os = "linux") {
         service.save(&service.systemd_unit(program)?)?;
         systemctl(&["daemon-reload"])?;
         systemctl(&["enable", "--quiet", &service.file_name])?;
         systemctl(&["restart", &service.file_name])
+    } else if cfg!(windows) {
+        let command = service.windows_command(program);
+        let value = ["/v", &service.name, "/t", "REG_SZ", "/d", &command, "/f"];
+        run("reg", &[&["add", WINDOWS_STARTUP], &value[..]].concat())?;
+        stop_and_wait(store)?;
+        service.start_hidden(program)
     } else {
         service.save(&service.launchd_plist(program)?)?;
         let domain = launchd_domain()?;
@@ -41,8 +56,17 @@ pub fn start(program: &Path) -> Result<()> {
 }
 
 /// Stops the background service and keeps it from starting again. Returns false if there is none.
-pub fn stop() -> Result<bool> {
-    let service = Service::new()?;
+pub fn stop(store: &Store) -> Result<bool> {
+    let service = Service::new(None)?;
+    if cfg!(windows) {
+        let value = [WINDOWS_STARTUP, "/v", &service.name];
+        if run("reg", &[&["query"], &value[..]].concat()).is_err() {
+            return Ok(false);
+        }
+        run("reg", &[&["delete"], &value[..], &["/f"]].concat())?;
+        stop_and_wait(store)?;
+        return Ok(true);
+    }
     if !service.file.exists() {
         return Ok(false);
     }
@@ -62,6 +86,28 @@ pub fn stop() -> Result<bool> {
     Ok(true)
 }
 
+fn stop_and_wait(store: &Store) -> Result<()> {
+    let mut tries = 0;
+    while daemon::is_running(store)? {
+        // Again each time, because a program that is just starting ignores older requests.
+        store.write_bytes(Path::new(STOP_REQUEST), b"")?;
+        tries += 1;
+        ensure!(tries < 40, "Thisbe is still running; try again");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Ok(())
+}
+
+/// Finishes when `thisbe stop` or `thisbe start` asks this program to end. Only used on Windows.
+pub async fn stop_requested(store: &Store) {
+    let file = store.path(STOP_REQUEST);
+    let _ = fs::remove_file(&file);
+    while !file.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let _ = fs::remove_file(&file);
+}
+
 struct Service {
     name: String,
     file_name: String,
@@ -71,8 +117,9 @@ struct Service {
 }
 
 impl Service {
-    fn new() -> Result<Self> {
-        let home = std::env::var_os("THISBE_HOME").filter(|h| !h.is_empty());
+    fn new(home: Option<&Path>) -> Result<Self> {
+        let home = home.map(|h| h.as_os_str().to_owned());
+        let home = home.or_else(|| std::env::var_os("THISBE_HOME").filter(|h| !h.is_empty()));
         let home = home.map(|h| absolute(&h)).transpose()?;
         let suffix = home
             .as_ref()
@@ -93,6 +140,9 @@ impl Service {
                 format!("{name}.plist"),
                 dirs.home_dir().join("Library/LaunchAgents"),
             )
+        } else if cfg!(windows) {
+            // This one is an entry in the registry, not a file.
+            (format!("Thisbe{suffix}"), String::new(), PathBuf::new())
         } else {
             bail!("running in the background is not supported on this system yet; keep `thisbe run` open");
         };
@@ -107,6 +157,33 @@ impl Service {
     fn save(&self, content: &str) -> Result<()> {
         fs::create_dir_all(self.file.parent().expect("has a folder"))?;
         fs::write(&self.file, content).with_context(|| format!("could not write {}", self.file.display()))
+    }
+
+    /// What Windows runs when the person logs in. Paths can't contain quotes there.
+    fn windows_command(&self, program: &str) -> String {
+        let home = self.home.as_deref().map(|home| home.trim_end_matches('\\'));
+        let home = home.map(|home| format!(" --home \"{home}\"")).unwrap_or_default();
+        format!("\"{program}\" start{home}")
+    }
+
+    /// Windows opens a window for a program like this one, and for every git it runs, unless it is
+    /// started hidden. PowerShell can do that, and also keeps it apart from whoever waits for our output.
+    fn start_hidden(&self, program: &str) -> Result<()> {
+        let script = "Start-Process -FilePath $env:THISBE_PROGRAM -ArgumentList run -WindowStyle Hidden";
+        let mut command = Command::new("powershell");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        command.env("THISBE_PROGRAM", program);
+        if let Some(home) = &self.home {
+            command.env("THISBE_HOME", home);
+        }
+        let output = command.output().context("could not run PowerShell")?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            output.status.success(),
+            "PowerShell could not start Thisbe: {}",
+            error.trim()
+        );
+        Ok(())
     }
 
     fn systemd_unit(&self, program: &str) -> Result<String> {

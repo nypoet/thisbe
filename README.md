@@ -120,7 +120,9 @@ the web page's settings, once Thisbe is running.
 thisbe start
 ```
 
-On Windows, or on Linux without systemd, keep `thisbe run` open instead.
+On Linux without systemd, keep `thisbe run` open instead. On Windows, a window
+shows for a moment when you log in. This was only tested automatically on
+Windows, not yet on someone's own computer.
 
 Then use `thisbe status` to see what everyone is doing, or
 `thisbe status --history` for the last 7 days. It also shows whether your agents'
@@ -188,6 +190,9 @@ git pull
 cargo install --locked --path .
 thisbe start
 ```
+
+On Windows, run `thisbe stop` before installing, because Windows can't replace a
+program that is running.
 
 Your settings and connections are kept. Start new agent sessions afterwards,
 because open ones keep using the old version's tools.
