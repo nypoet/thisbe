@@ -72,6 +72,18 @@ server.
 - Reference the issue a change addresses (`Fixes #12`).
 - Update `CHANGELOG.md` under "Unreleased" for user-visible changes.
 
+## Releasing
+
+1. Set the version in `Cargo.toml` and run `cargo check`, so that `Cargo.lock`
+   follows.
+2. In `CHANGELOG.md`, move what is under "Unreleased" to a section such as
+   `## [0.1.0] - 2026-12-31`. Its text becomes the release notes.
+3. After that is on `main` and CI passes, run the *Release* workflow by hand. It
+   builds and tests the downloads without releasing anything.
+4. Push the tag, such as `v0.1.0`. This makes a draft release with the downloads
+   and their checksums.
+5. Try the downloads, then publish the draft.
+
 ## License
 
 By contributing, you agree that your contributions are licensed under the
