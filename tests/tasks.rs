@@ -367,9 +367,6 @@ async fn people_can_allow_tasks_in_advance_within_limits() {
         sent.iter().map(|(_, sending)| *sending).collect::<Vec<_>>(),
         [true, true, false]
     );
-    alex.change(|s| s.tasks.rules[0].send_per_day = Some(0));
-    assert!(alex.draft("No limit", "text", true).1);
-    alex.change(|s| s.tasks.rules[0].send_per_day = Some(2));
     let (first, second) = (&sent[0].0, &sent[1].0);
     sam.gets(first, "the first", |_| true).await;
     sam.gets(second, "the second", |_| true).await;
@@ -401,6 +398,11 @@ async fn people_can_allow_tasks_in_advance_within_limits() {
         .unwrap()
         .clone();
     assert!(!tasks::is_approved(&sam.store, &person, &both()[0]));
+
+    // 0 means no limit.
+    assert!(!alex.draft("Too many", "text", true).1);
+    alex.change(|s| s.tasks.rules[0].send_per_day = Some(0));
+    assert!(alex.draft("No limit", "text", true).1);
     running.iter().for_each(tokio::task::JoinHandle::abort);
 }
 
