@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::approval::{Approver, Owner, Purpose, Signed, from_hex, open_signed, to_hex};
+use crate::computers::clean_name;
 use crate::network::{Network, receive, send};
 use crate::settings::Person;
 use crate::status::clean_line;
@@ -26,6 +27,8 @@ use crate::words::WORDS;
 pub const PROTOCOL: &[u8] = b"thisbe/pair/1";
 pub const INVITE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const INVITE_PREFIX: &str = "thisbe1";
+/// For another computer of the same person. Older versions don't take it.
+const OWN_PREFIX: &str = "thisbeown1";
 const MAX_MESSAGE: usize = 4096;
 const PATIENCE: Duration = Duration::from_secs(30);
 pub(crate) const PATIENCE_FOR_PEOPLE: Duration = Duration::from_secs(5 * 60);
@@ -34,6 +37,8 @@ pub(crate) const PATIENCE_FOR_PEOPLE: Duration = Duration::from_secs(5 * 60);
 pub struct Invite {
     meeting_point: EndpointId,
     secret: [u8; 16],
+    /// Whether both computers belong to one person.
+    own: bool,
 }
 
 impl Invite {
@@ -41,13 +46,25 @@ impl Invite {
         Ok(Invite {
             meeting_point,
             secret: random()?,
+            own: false,
         })
+    }
+
+    /// An invite for another computer of the same person.
+    #[must_use]
+    pub fn own(self) -> Self {
+        Invite { own: true, ..self }
+    }
+
+    pub fn is_own(&self) -> bool {
+        self.own
     }
 
     pub fn code(&self) -> String {
         let bytes = [&self.meeting_point.as_bytes()[..], &self.secret].concat();
         format!(
-            "{INVITE_PREFIX}{}",
+            "{}{}",
+            if self.own { OWN_PREFIX } else { INVITE_PREFIX },
             data_encoding::BASE32_NOPAD.encode(&bytes).to_lowercase()
         )
     }
@@ -55,19 +72,33 @@ impl Invite {
     /// Also takes the whole command that the other person was told to run.
     pub fn parse(code: &str) -> Result<Self> {
         let parse = || {
-            let text = code
-                .split_whitespace()
-                .last()?
-                .strip_prefix(INVITE_PREFIX)?
-                .to_uppercase();
+            let code = code.split_whitespace().last()?;
+            let (own, text) = match code.strip_prefix(OWN_PREFIX) {
+                Some(text) => (true, text),
+                None => (false, code.strip_prefix(INVITE_PREFIX)?),
+            };
+            let text = text.to_uppercase();
             let bytes = data_encoding::BASE32_NOPAD.decode(text.as_bytes()).ok()?;
             let (id, secret) = bytes.split_first_chunk::<32>()?;
             Some(Invite {
                 meeting_point: EndpointId::from_bytes(id).ok()?,
                 secret: secret.try_into().ok()?,
+                own,
             })
         };
         parse().context("that is not a complete Thisbe invite")
+    }
+
+    fn check_kind(&self, me: &Me) -> Result<()> {
+        ensure!(
+            self.own || !me.own,
+            "this invite is from someone else, not for another computer of yours"
+        );
+        ensure!(
+            me.own || !self.own,
+            "this invite is for another computer of the same person; give this computer a name"
+        );
+        Ok(())
     }
 
     fn proof(&self) -> String {
@@ -79,6 +110,7 @@ impl Invite {
 pub struct Me {
     machine: SecretKey,
     card: Card,
+    own: bool,
 }
 
 /// Who someone is, approved with their password.
@@ -92,6 +124,9 @@ pub struct Card {
 struct CardContent {
     name: String,
     machine: EndpointId,
+    /// What the computer is called, only told to the person's other ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    computer: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -119,10 +154,18 @@ struct Answer {
 }
 
 impl Me {
-    pub fn new(name: &str, owner: &Owner, approver: &Approver, machine: SecretKey) -> Result<Self> {
+    /// `computer` is this computer's name, to connect it with another one of the same person.
+    pub fn new(
+        name: &str,
+        computer: Option<&str>,
+        owner: &Owner,
+        approver: &Approver,
+        machine: SecretKey,
+    ) -> Result<Self> {
         let content = CardContent {
             name: name.to_owned(),
             machine: machine.public(),
+            computer: computer.map(clean_name).transpose()?,
         };
         let approved = approver.sign(Purpose::Machine, &content)?;
         Ok(Me {
@@ -131,6 +174,7 @@ impl Me {
                 approval_key: owner.public_key().to_owned(),
                 approved,
             },
+            own: computer.is_some(),
         })
     }
 
@@ -172,7 +216,8 @@ pub async fn meet(
             let online = tokio::time::timeout(Duration::from_secs(20), endpoint.online());
             online.await.context("could not reach the internet")?;
         }
-        let mine = Invite::new(endpoint.id())?;
+        let mut mine = Invite::new(endpoint.id())?;
+        mine.own = me.own;
         person.show_invite(&mine.code());
         invite(&endpoint, &mine, me, person).await
     };
@@ -183,6 +228,7 @@ pub async fn meet(
 
 /// Waits for the invited person. Connections without the right invite are ignored.
 pub async fn invite(endpoint: &Endpoint, invite: &Invite, me: &Me, person: &impl Meet) -> Result<Person> {
+    invite.check_kind(me)?;
     let guest = async {
         loop {
             let incoming = endpoint.accept().await.context("the connection was closed")?;
@@ -225,6 +271,7 @@ pub async fn invite(endpoint: &Endpoint, invite: &Invite, me: &Me, person: &impl
 
 /// Uses an invite from someone else.
 pub async fn join(endpoint: &Endpoint, invite: &Invite, me: &Me, person: &impl Meet) -> Result<Person> {
+    invite.check_kind(me)?;
     let connecting = endpoint.connect(invite.meeting_point, PROTOCOL);
     let connection = tokio::time::timeout(PATIENCE, connecting)
         .await
@@ -272,7 +319,10 @@ async fn finish(
     person: &impl Meet,
 ) -> Result<Person> {
     let them: CardContent = open_signed(&card.approval_key, Purpose::Machine, &card.approved)?;
-    let name = clean_line("the other person's name", &them.name, 40)?;
+    let name = match me.own {
+        true => clean_name(&them.computer.context("the other computer has no name")?)?,
+        false => clean_line("the other person's name", &them.name, 40)?,
+    };
     ensure!(
         them.machine != me.machine.public(),
         "you can't connect a machine to itself"
@@ -309,9 +359,8 @@ async fn finish(
     // Make sure our answer arrived before the connection goes away.
     let _ = tokio::time::timeout(Duration::from_secs(5), tx.stopped()).await;
     Ok(Person {
-        name,
-        machine: them.machine,
-        approval_key: card.approval_key.clone(),
+        mine: me.own,
+        ..Person::new(name, them.machine, card.approval_key.clone())
     })
 }
 

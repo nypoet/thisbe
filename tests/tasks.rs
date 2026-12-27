@@ -118,11 +118,7 @@ impl Machine {
     }
 
     fn knows(&self, name: &str, other: &Machine) {
-        let person = Person {
-            name: name.into(),
-            machine: other.id(),
-            approval_key: other.owner.public_key().into(),
-        };
+        let person = Person::new(name.into(), other.id(), other.owner.public_key().into());
         self.change(|s| s.people.add(person).map(drop).unwrap());
     }
 

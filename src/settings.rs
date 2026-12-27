@@ -5,6 +5,7 @@ use iroh::{EndpointId, RelayUrl};
 use serde::{Deserialize, Serialize};
 
 use crate::approval::{Owner, Purpose, Signed};
+use crate::computers::Lists;
 use crate::models::{self, ModelSettings};
 use crate::projects::Projects;
 use crate::scan::{Allowed, PrivateWords};
@@ -28,6 +29,15 @@ pub struct Settings {
     pub tasks: TaskSettings,
     #[serde(default)]
     pub models: ModelSettings,
+    /// What this computer is called among the person's own ones.
+    #[serde(default)]
+    pub computer: Option<String>,
+    /// The person's own computers that were taken away.
+    #[serde(default)]
+    pub removed: Vec<EndpointId>,
+    /// What others are told about the person's computers. Made again for each change.
+    #[serde(default)]
+    pub lists: Option<Lists>,
     /// Proof, for people who know an older approval key, of which key replaced it.
     pub key_changes: Vec<KeyChange>,
 }
@@ -51,6 +61,9 @@ impl Settings {
             notes_repo: None,
             tasks: TaskSettings::default(),
             models: ModelSettings::default(),
+            computer: None,
+            removed: Vec::new(),
+            lists: None,
             key_changes: Vec::new(),
         })
     }
@@ -58,6 +71,12 @@ impl Settings {
     /// Disconnects someone. What was allowed for them must not come back if they are connected again.
     pub fn remove_person(&mut self, name: &str) -> Result<()> {
         let person = self.people.remove(name)?;
+        if person.mine {
+            self.removed.retain(|machine| *machine != person.machine);
+            self.removed.push(person.machine);
+            let extra = self.removed.len().saturating_sub(MAX_REMOVED);
+            self.removed.drain(..extra);
+        }
         self.tasks.rules.retain(|rule| rule.machine != person.machine);
         models::forget(self, |machine, _| *machine == person.machine);
         Ok(())
@@ -91,8 +110,27 @@ pub struct Person {
     pub machine: EndpointId,
     /// Their public approval key when we paired.
     pub approval_key: String,
+    /// Whether it is another computer of the person at this one.
+    #[serde(default)]
+    pub mine: bool,
+    /// The connected computer that vouched for this one, if there was no invite.
+    #[serde(default)]
+    pub via: Option<EndpointId>,
 }
 
+impl Person {
+    pub fn new(name: String, machine: EndpointId, approval_key: String) -> Self {
+        Person {
+            name,
+            machine,
+            approval_key,
+            mine: false,
+            via: None,
+        }
+    }
+}
+
+const MAX_REMOVED: usize = 50;
 /// What Thisbe calls the person at this machine, so nobody else may have these names.
 const RESERVED: [&str; 2] = ["you", "your user"];
 

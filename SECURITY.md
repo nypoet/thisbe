@@ -26,6 +26,8 @@ otherwise.
 | A stranger connects | Only paired machines are accepted. iroh verifies the machine's key |
 | Someone reads or replaces an invite on its way | Both people compare four words. Each side is committed to its part before the words are known |
 | A connected person's machine sends harmful data | Messages are limited in size and rate, each machine gets one connection of each kind, and every field is checked again on arrival |
+| Someone adds a computer in another person's name | A computer is only suggested if a connected one vouches for it in a list signed with that person's approval password, and you approve each one. Permissions don't carry over to it |
+| A computer is lost or stolen | Removing it on one of your computers also disconnects it from your others and from everyone they are connected with, once they are online. An older list can't bring it back |
 | A connected person tries to pass for you or someone else | Names come from pairing and can't be the same as another or mean "you". A note that copies another note's id is not shown |
 | A connected person's agent sends text that tries to give instructions | Agents see it only on request, labelled as data. Only a task can start an agent |
 | Someone changes a note or invents one in another person's name | Notes are signed by their author and checked on arrival and whenever they are read |
@@ -62,6 +64,9 @@ otherwise.
 - **An agent that names the wrong project.** For shared models, Thisbe believes the
   folder that a program on your computer gives. One that gives the folder of an allowed
   project could send text from another.
+- **Someone with one of your computers and its password.** They could suggest a computer
+  of their own to the people you are connected with. Those still have to approve it, so
+  ask when you didn't expect a new one.
 - **Secrets the scan doesn't recognise.** The scan catches common mistakes only.
 - **People you connected with.** They can keep, copy or pass on what they
   receive, and their agent may send it to their AI provider.

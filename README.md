@@ -155,6 +155,23 @@ If Thisbe runs on a computer you reach over SSH, `thisbe` also shows the command
 that makes the page reachable from the computer in front of you. That command shows
 nothing while it works; leave it running.
 
+### Several computers
+
+To add another computer of yours, set up Thisbe there. Then choose "Add a computer"
+under Settings on one of them, use the invite on the other one, and compare the words.
+
+People you are connected with then see that you added a computer, and connect to it
+after approving it once. On the new computer, you do the same for them. No more
+invites are needed.
+
+- **Permissions are for one computer.** Sharing freely, tasks and models are allowed
+  for each computer separately, also between your own.
+- **Removing one is enough.** If you remove a computer on one of yours, the others and
+  the people you are connected with disconnect it too, without approving anything.
+  They have to be online to learn about it.
+- **Who learns what.** People you are connected with learn the names of your computers.
+  Only your own computers learn who else you are connected with.
+
 ### Sharing freely
 
 You choose this for each person and project, when you connect or later under
@@ -286,6 +303,8 @@ because open ones keep using the old version's tools.
 | `thisbe allow "..."` | Marks something the scan found as a false alarm |
 | `thisbe stop` | Stops sharing until you run `thisbe start` |
 | `thisbe people remove "Sam"` | Stops sharing with someone |
+| `thisbe invite --own "laptop"` | Adds another computer of yours; the name is for this one |
+| `thisbe people accept` | Connects computers that you or others added |
 | `thisbe relay https://relay.example.com` | Uses your own iroh relay |
 | `thisbe password` | Changes your approval password |
 

@@ -111,7 +111,7 @@ function render() {
   $("home").classList.toggle("chosen", chosen);
   $("home").classList.toggle("closed", closed);
   const pane = current && panes[current[0]](current[1]);
-  draw("people", [minute, current, state.people, state.mine, state.hooks], peopleList);
+  draw("people", [minute, current, state.people, state.suggested, state.mine, state.hooks], peopleList);
   draw("list", [minute, current, state.drafts, state.notes, state.tasks, state.refused_notes, state.last_sync, state.notes_repo], noteList);
   draw("pane", [current, pane ? pane.from : null], () => [back(), closeButton(), pane ? pane.make() : nothing(chosen)]);
 }
@@ -250,11 +250,12 @@ function peopleList() {
       const text = !person.online ? person.seen : latest ? latest.summary ?? latest.project ?? "" : "No agent at work";
       return h("li", {}, h("a", { href: `#person/${person.id}`, id: `person-${person.id}`, "aria-current": isOpen("person", person.id) },
         h("span", { class: `dot ${person.online ? "on" : ""}` }),
-        h("span", { class: "who" }, h("b", {}, person.name),
+        h("span", { class: "who" }, h("b", {}, person.name), person.mine && h("span", { class: "quiet" }, "yours"),
           held ? h("span", { class: "error" }, "Problem") : working && h("span", { class: "working" }, "Working")),
         h("span", { class: "quiet what" }, text)));
     })),
-    state.people.length === 0 && quiet("Connect with someone in Settings.")];
+    state.people.length === 0 && quiet("Connect with someone in Settings."),
+    state.suggested.length > 0 && h("p", { class: "quiet" }, h("a", { href: "#settings" }, state.suggested.length === 1 ? "A computer is waiting to be connected" : `${state.suggested.length} computers are waiting to be connected`))];
 }
 
 function sessionCard(session, online) {
@@ -745,6 +746,38 @@ dialog.addEventListener("close", () => {
 /** The ticket of the connection that is being made in this tab. */
 let meeting = null;
 
+/** Connects with someone, or with another computer of the person here. */
+function connectOwn(joining) {
+  show(joining ? "Connect this computer to your others" : "Add a computer of yours",
+    h("p", {}, joining ? "Make the invite on your other computer, under Settings, “Add a computer”." : "Set up Thisbe on the other computer first. Then use the invite there, under Settings, “Your computers”."),
+    quiet("Your computers tell each other who you are connected with. Those people learn the names of your computers, and connect to a new one after approving it once."),
+    form([joining ? field("text", "The invite from your other computer") : [],
+      field("computer", "What to call this computer", { value: state.computer ?? "", placeholder: "laptop", maxlength: 30 }),
+      approval()], joining ? "Connect" : "Make an invite", startMeeting, cancel()));
+}
+
+async function startMeeting(values) {
+  const started = await act("meet", values);
+  // The person may have closed the dialog meanwhile.
+  if (!dialog.open) { act("meeting-end", started).catch(() => {}); return undefined; }
+  meeting = started;
+  return () => follow(started);
+}
+
+/** Connects computers that a connected one vouches for. */
+function acceptComputers(suggested) {
+  const mine = suggested[0].mine;
+  show("Connect these computers?",
+    h("p", {}, `They will see what your agents do in every project you share. ${mine ? "" : "Notes for everyone go to them too. "}You allow anything more for each computer.`),
+    form([h("fieldset", {}, h("legend", {}, "Computers"), suggested.map((one) => [
+      tick("free", one.name, true, one.id), quiet(`${one.via_mine ? `Known from your ${one.via}` : `${one.via} says it is theirs`} · Machine ${one.id.slice(0, 10)}`)])),
+    quiet("They have to accept this computer too."), approval()], "Connect", async (values) => {
+      if (!values.free?.length) throw new Error("Choose a computer.");
+      await act("accept-computers", values);
+      return () => { dialog.close(); refresh(); };
+    }, cancel()));
+}
+
 function connect(joining) {
   const shared = state.projects.map((project) => project.name).join(", ");
   show(joining ? "Use an invite" : "Invite someone",
@@ -754,27 +787,22 @@ function connect(joining) {
         state.projects.map((project) => tick("free", project.name, false, project.name)),
         tick("accept", "Also start their tasks for these projects without asking me"), quiet(starts()),
         quiet("If you tick nothing, you approve each note and task yourself. You can change this later in Settings.")),
-      approval()], joining ? "Connect" : "Make an invite", async (values) => {
-      const started = await act("meet", values);
-      // The person may have closed the dialog meanwhile.
-      if (!dialog.open) { act("meeting-end", started).catch(() => {}); return undefined; }
-      meeting = started;
-      return () => follow(started);
-    }, cancel()));
+      approval()], joining ? "Connect" : "Make an invite", startMeeting, cancel()));
 }
 
 const stages = {
   starting: () => ["Connecting…", [quiet("This can take a moment.")]],
-  finishing: () => ["Almost done", [quiet("Waiting for the other person to compare the words too.")]],
-  waiting: ({ invite }) => ["Send this invite to one person", [
-    h("p", { class: "text exact" }, h("code", {}, `thisbe join ${invite}`)),
-    h("p", {}, "They run it in a terminal, or paste it in their Thisbe page under Settings, “Use an invite”."),
+  finishing: () => ["Almost done", [quiet("Waiting for the other side to compare the words too.")]],
+  waiting: ({ invite }) => [invite.startsWith("thisbeown") ? "Use this invite on your other computer" : "Send this invite to one person", [
+    h("p", { class: "text exact" }, h("code", {}, invite.startsWith("thisbeown") ? invite : `thisbe join ${invite}`)),
+    h("p", {}, invite.startsWith("thisbeown") ? "Paste it in the Thisbe page there under Settings, “Your computers”, “Use an invite”."
+      : "They run it in a terminal, or paste it in their Thisbe page under Settings, “Use an invite”."),
     quiet("It works once, for 10 minutes, while this stays open."),
     h("div", { class: "actions" }, button("Copy", (event) => {
-      navigator.clipboard.writeText(`thisbe join ${invite}`).then(() => { event.target.textContent = "Copied"; }, () => { event.target.textContent = "Select it to copy"; });
+      navigator.clipboard.writeText(invite.startsWith("thisbeown") ? invite : `thisbe join ${invite}`).then(() => { event.target.textContent = "Copied"; }, () => { event.target.textContent = "Select it to copy"; });
     }, "main"), cancel())]],
-  compare: ({ name, words }) => [`Is this really ${name}?`, [
-    h("p", {}, "Call them, or ask in person, and compare these words:"),
+  compare: ({ name, words, own }) => [own ? `Is this really your ${name}?` : `Is this really ${name}?`, [
+    h("p", {}, own ? "Look at your other computer and compare these words:" : "Call them, or ask in person, and compare these words:"),
     h("p", { class: "words" }, words),
     h("p", {}, "If the words differ, someone may be in the middle."),
     h("div", { class: "actions" }, [[true, "They are the same", "main"], [false, "They differ"]].map(([same, label, kind]) =>
@@ -957,6 +985,18 @@ function settingsPage() {
   const row = (label, name, details, text, action, more) => h("li", {},
     h("div", { class: "grow" }, h("b", {}, name), details), more,
     button(label, () => confirm(`${label} “${name}”?`, text, label, action, { name })));
+  const freely = (person) => rulesFor(person.name).map((rule) => h("li", { class: "under" },
+    h("div", { class: "grow" }, h("b", {}, rule.project), quiet(describeRule(rule))),
+    button("Change", () => shareFreely(person.name, rule)),
+    button("Stop", () => confirm(`Stop sharing freely with ${person.name}?`, "You approve each note and task again. They keep what they already received.", "Stop", "allow-tasks", { person: person.name, name: rule.project }))));
+  /** A person's other computers come right after the first one. */
+  const people = (mine) => state.people.filter((person) => person.mine === mine).sort((a, b) => a.name.localeCompare(b.name));
+  const waiting = (mine) => {
+    const suggested = state.suggested.filter((one) => one.mine === mine);
+    return suggested.length > 0 && h("div", { class: "box waiting" },
+      h("p", { class: "grow" }, mine ? "You added other computers: " : "New to connect: ", h("b", {}, suggested.map((one) => one.name).join(", "))),
+      button("Connect", () => acceptComputers(suggested), "main"));
+  };
   const place = (title, now, action, value, text, placeholder) => h("li", {},
     h("div", { class: "grow" }, h("b", {}, title), quiet(now)),
     button("Change", () => confirm(title, text, "Save", action, {}, field("name", "Address", { value, placeholder, required: false }))));
@@ -971,15 +1011,20 @@ function settingsPage() {
     h("section", {},
       h("div", { class: "heading" }, h("h2", {}, "People"),
         h("div", { class: "actions" }, button("Use an invite", () => connect(true)), button("Invite someone", () => connect(false)))),
-      list(state.people.map((person) => [row("Remove", person.name, quiet("Machine ", h("code", {}, person.machine)),
+      list(people(false).map((person) => [row("Remove", person.name, quiet("Machine ", h("code", {}, person.machine)),
         "You stop sharing with each other, and what they sent is deleted here. They keep what they already received.", "remove-person",
         notYetFree(person.name).length > 0 && button(rulesFor(person.name).length > 0 ? "Share another project" : "Share freely", () => shareFreely(person.name))),
-      rulesFor(person.name).map((rule) => h("li", { class: "under" },
-        h("div", { class: "grow" }, h("b", {}, rule.project), quiet(describeRule(rule))),
-        button("Change", () => shareFreely(person.name, rule)),
-        button("Stop", () => confirm(`Stop sharing freely with ${person.name}?`, "You approve each note and task again. They keep what they already received.", "Stop", "allow-tasks", { person: person.name, name: rule.project }))))]),
+      freely(person)]),
         "You are not connected with anyone."),
-      ),
+      waiting(false)),
+    h("section", {},
+      h("div", { class: "heading" }, h("h2", {}, "Your computers"),
+        h("div", { class: "actions" }, button("Use an invite", () => connectOwn(true)), button("Add a computer", () => connectOwn(false)))),
+      list(people(true).map((person) => [row("Remove", person.name, quiet("Machine ", h("code", {}, person.machine)),
+        "Your computers and the people you are connected with stop sharing with it. They keep what they already received.", "remove-person",
+        notYetFree(person.name).length > 0 && button(rulesFor(person.name).length > 0 ? "Share another project" : "Share freely", () => shareFreely(person.name))),
+      freely(person)]), state.computer ? `This one is called ${state.computer}. No other computer of yours is connected.` : "Only this one."),
+      waiting(true)),
     h("section", {},
       h("div", { class: "heading" }, h("h2", {}, "Private words"), button("Add a word", () => confirm("Add a private word",
         "A status or note that contains it is never sent.", "Add", "add-word", {}, field("name", "Word or name", { maxlength: 60 })))),

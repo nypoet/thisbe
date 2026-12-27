@@ -75,6 +75,7 @@ impl Machine {
         let name = self.store.settings().unwrap().person;
         Me::new(
             &name,
+            None,
             &self.owner,
             &self.approver,
             self.store.machine_key().unwrap(),
@@ -88,11 +89,7 @@ impl Machine {
     }
 
     fn add_with_key(&self, name: &str, id: EndpointId, approval_key: &str) {
-        let person = Person {
-            name: name.into(),
-            machine: id,
-            approval_key: approval_key.into(),
-        };
+        let person = Person::new(name.into(), id, approval_key.into());
         self.approve(|s| s.people.add(person).map(drop).unwrap());
     }
 
@@ -1278,11 +1275,7 @@ fn nobody_can_pass_for_the_user_or_for_someone_else() {
     let mut people = alex.store.settings().unwrap().people;
     let mut add = |name: &str| {
         let machine = SecretKey::generate().public();
-        let person = Person {
-            name: name.into(),
-            machine,
-            approval_key: String::new(),
-        };
+        let person = Person::new(name.into(), machine, String::new());
         people.add(person).unwrap()
     };
     assert_eq!(add("Your user"), "Your user (2)");

@@ -372,6 +372,7 @@ fn team_status(store: &Store) -> Result<Value> {
         let age = now().saturating_sub(latest.last_seen);
         people.push(json!({
             "person": person.name,
+            "your_users_own_computer": person.mine,
             "online": age < OFFLINE_SECONDS,
             "last_seen_minutes_ago": (latest.last_seen > 0).then_some(age / 60),
             "sessions": latest.sessions.iter().map(|s| json!({

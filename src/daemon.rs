@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::approval::Signed;
+use crate::computers::{self, Lists};
 use crate::inbox::{self, MAX_SESSIONS, ReceivedStatus};
 use crate::models::lend::{Lender, Working, keep_working};
 use crate::models::{self, ModelSettings, Offer};
@@ -62,6 +63,9 @@ struct Outgoing {
     sessions: Vec<OutgoingStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     models: Vec<Offer>,
+    /// The person's other computers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    computers: Option<Signed>,
 }
 
 #[derive(Deserialize)]
@@ -72,6 +76,8 @@ struct IncomingMessage {
     sessions: Vec<ReceivedStatus>,
     #[serde(default)]
     models: Vec<Offer>,
+    #[serde(default)]
+    computers: Option<Signed>,
 }
 
 /// What may be sent right now, and to whom.
@@ -91,6 +97,7 @@ pub(crate) struct Current {
     notes: Arc<Vec<OutgoingNote>>,
     tasks: Vec<(EndpointId, tasks::Message)>,
     key_changes: Vec<KeyChange>,
+    lists: Option<Lists>,
     relay: Option<RelayUrl>,
     notes_repo: Option<String>,
 }
@@ -284,6 +291,7 @@ fn look(
         working,
         notes: notes.clone(),
         key_changes: settings.key_changes,
+        lists: settings.lists,
         relay: settings.relay,
         notes_repo: settings.notes_repo,
     };
@@ -313,8 +321,8 @@ fn without_times(current: &Current) -> Result<String> {
         session["updated_at"] = 0.into();
     }
     Ok(format!(
-        "{:?}{:?}{:?}{}{:?}{value}",
-        current.people, current.projects, current.models, current.paused, current.working
+        "{:?}{:?}{:?}{:?}{}{:?}{value}",
+        current.people, current.lists, current.projects, current.models, current.paused, current.working
     ))
 }
 
@@ -424,13 +432,14 @@ async fn send_updates(
     loop {
         let now = current.borrow_and_update().clone();
         // Checked for every message, right before sending.
-        if now.people.with_machine(machine).is_none() {
+        let Some(person) = now.people.with_machine(machine) else {
             return Ok(());
-        }
+        };
         let mut message = Outgoing {
             version: version::this(),
             sessions: now.sessions.clone(),
             models: models::offers(&now.models, machine, now.paused, &now.working),
+            computers: now.lists.as_ref().map(|lists| lists.for_person(person).clone()),
         };
         while serde_json::to_vec(&message)?.len() > MAX_MESSAGE {
             message.sessions.pop();
@@ -610,13 +619,19 @@ async fn receive_updates(
             NOTE_RECEIVE_GAP
         } else {
             let message: IncomingMessage = receive(&mut stream, MAX_MESSAGE, PATIENCE).await?;
-            if !is_connected(&current, &machine) {
+            let Some(person) = current.borrow().people.with_machine(&machine).cloned() else {
                 return Ok(());
-            }
+            };
             let store = store.clone();
             tokio::task::spawn_blocking(move || {
                 // Two connections from one machine must not mix their writes.
                 let _lock = store.lock("inbox")?;
+                // It comes again every minute, for example when a new approval key is known here.
+                if let Some(list) = &message.computers
+                    && let Err(error) = computers::receive(&store, &person, list)
+                {
+                    eprintln!("Ignored a list of computers from {:?}: {error:#}", person.name);
+                }
                 inbox::save(
                     &store,
                     &machine,

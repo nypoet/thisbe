@@ -18,7 +18,7 @@ use thisbe::notes::{self, Content, Message, NewDraft, Note};
 use thisbe::sessions::{self, Agent};
 use thisbe::settings::Person;
 use thisbe::store::{Store, now};
-use thisbe::{inbox, version};
+use thisbe::{computers, inbox, version};
 
 const PASSWORD: &str = "demo password";
 
@@ -44,6 +44,9 @@ fn main() -> Result<()> {
     let (robin, robin_approver) = person("Robin")?;
     settings.people.add(sam.clone())?;
     settings.people.add(robin.clone())?;
+    let (office, _) = person("office")?;
+    let office = Person { mine: true, ..office };
+    computers::add_own(&mut settings, "laptop", office)?;
     store.save(&owner, &approver, &settings)?;
 
     let session = |agent: &str, branch: &str, activity: &str, summary: &str, files: &[&str], minutes: u64| {
@@ -85,6 +88,12 @@ fn main() -> Result<()> {
         serde_json::from_value(status)?,
         Vec::new(),
     )?;
+    // Sam has a second computer, which can be connected with one approval.
+    let (second, _) = person("workshop")?;
+    let list = json!({"made": now(), "for_own": false, "removed": [], "computers": [
+        {"name": "workshop", "machine": second.machine, "approval_key": second.approval_key, "mine": true}]});
+    let list = sam_approver.sign(Purpose::Computers, &list)?;
+    computers::receive(&store, &sam, &list)?;
     let input = json!({"hook_event_name": "UserPromptSubmit", "session_id": "demo", "cwd": project});
     sessions::hook(&store, Agent::ClaudeCode, &input.to_string())?;
     sessions::set_summary(
@@ -129,11 +138,7 @@ fn person(name: &str) -> Result<(Person, Approver)> {
     let (owner, approver) = Owner::create(PASSWORD)?;
     let machine = SecretKey::generate().public();
     Ok((
-        Person {
-            name: name.into(),
-            machine,
-            approval_key: owner.public_key().into(),
-        },
+        Person::new(name.into(), machine, owner.public_key().into()),
         approver,
     ))
 }

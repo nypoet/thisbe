@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use iroh::RelayUrl;
 use thisbe::approval::{Approver, MIN_PASSWORD_CHARS, Owner};
+use thisbe::computers;
 use thisbe::models::{self, State};
 use thisbe::network::Network;
 use thisbe::notes::{self, Content, Listed, NewDraft};
@@ -69,11 +70,18 @@ enum Commands {
         command: Option<NotesCommand>,
     },
     /// Connect with someone: make an invite and wait for them
-    Invite,
+    Invite {
+        /// Connect another computer of yours. Give the name of this one, such as "laptop"
+        #[arg(long, value_name = "NAME")]
+        own: Option<String>,
+    },
     /// Connect with someone who sent you an invite
     Join {
-        /// The invite, starting with "thisbe1"
+        /// The invite, starting with "thisbe"
         invite: String,
+        /// If the invite is from another computer of yours: the name of this one, such as "laptop"
+        #[arg(long, value_name = "NAME")]
+        own: Option<String>,
     },
     /// See which models are shared, or pause sharing yours
     Models {
@@ -183,6 +191,8 @@ enum ModelsCommand {
 #[derive(Subcommand)]
 enum PeopleCommand {
     List,
+    /// Connect the computers that people you know, or you, have added
+    Accept,
     /// Stop sharing with someone, and delete what they sent
     Remove {
         name: String,
@@ -289,8 +299,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Web { port, off: false } => open_web_page(&store, port)?,
         Commands::Notes { command } => manage_notes(&store, command.unwrap_or(NotesCommand::List))?,
-        Commands::Invite => pair(&store, None)?,
-        Commands::Join { invite } => pair(&store, Some(Invite::parse(&invite)?))?,
+        Commands::Invite { own } => pair(&store, None, own.as_deref())?,
+        Commands::Join { invite, own } => pair(&store, Some(Invite::parse(&invite)?), own.as_deref())?,
         Commands::Models { command: None } => show_models(&store)?,
         Commands::Models {
             command: Some(command),
@@ -306,9 +316,33 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::People(PeopleCommand::List) => {
             let settings = store.settings()?;
             for person in settings.people.iter() {
-                say!("{}  {}", person.name, person.machine.fmt_short());
+                let own = if person.mine { "  (your computer)" } else { "" };
+                say!("{}  {}{own}", person.name, person.machine.fmt_short());
             }
             say_if_empty(settings.people.iter(), "You are not connected to anyone.");
+            if !computers::suggestions(&store, &settings)?.is_empty() {
+                say!("There are more computers to connect. See `thisbe people accept`.");
+            }
+        }
+        Commands::People(PeopleCommand::Accept) => {
+            let suggestions = computers::suggestions(&store, &store.settings()?)?;
+            if suggestions.is_empty() {
+                say!("There is nothing to connect.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            say!("They will see the status of every project you share:");
+            for one in &suggestions {
+                let machine = one.person.machine.fmt_short();
+                say!("  {}  {machine}, according to {}", one.person.name, one.via.name);
+            }
+            let machines: Vec<_> = suggestions
+                .iter()
+                .map(|one| one.person.machine.to_string())
+                .collect();
+            change(&store, "Connect them all?", |s| {
+                computers::accept(&store, s, &machines)
+            })?;
+            say!("Connected here. They have to accept this computer too.");
         }
         Commands::People(PeopleCommand::Remove { name }) => {
             change(&store, &format!("Stop sharing with {name:?}?"), |s| {
@@ -484,20 +518,34 @@ fn ask(prompt: &str) -> Result<Zeroizing<String>> {
         .context("the approval password must be typed in a terminal")
 }
 
-struct AskPerson;
+struct AskPerson<'a> {
+    /// This computer's name, if the other one is the same person's.
+    own: Option<&'a str>,
+}
 
-impl Meet for AskPerson {
+impl Meet for AskPerson<'_> {
     fn show_invite(&self, code: &str) {
+        if self.own.is_some() {
+            say!(
+                "\nUse this invite on your other computer. It works once, for 10 minutes, while this waits."
+            );
+            say!("Put that computer's name after --own:\n");
+            say!("    thisbe join --own \"NAME\" {code}\n");
+            return;
+        }
         say!("\nSend this invite to one person. It works once, for 10 minutes, while this waits:\n");
         say!("    thisbe join {code}\n");
     }
 
     async fn confirm(&self, name: &str, words: &str) -> Result<bool> {
-        say!("\nConnected to {name:?}. Call them, or ask in person, and compare these words:\n");
+        match self.own {
+            Some(_) => say!("\nConnected to {name:?}. Look there, and compare these words:\n"),
+            None => say!("\nConnected to {name:?}. Call them, or ask in person, and compare these words:\n"),
+        }
         say!("    {words}\n");
         say!("If the words differ, someone may be in the middle. Answer no.");
         tokio::task::spawn_blocking(|| {
-            print!("Do they see the same words? (yes/no) ");
+            print!("Are the words the same there? (yes/no) ");
             std::io::stdout().flush()?;
             let mut answer = String::new();
             std::io::stdin().lock().read_line(&mut answer)?;
@@ -507,10 +555,18 @@ impl Meet for AskPerson {
     }
 }
 
-fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
+fn pair(store: &Store, invite: Option<Invite>, own: Option<&str>) -> Result<()> {
     ensure!(
         std::io::stdin().is_terminal(),
         "connecting with someone needs a person at a terminal"
+    );
+    let is_own = invite.as_ref().map(Invite::is_own);
+    ensure!(
+        is_own.is_none_or(|is_own| is_own == own.is_some()),
+        match own {
+            Some(_) => "this invite is from someone else; use it without --own",
+            None => "this invite is for another computer of yours; add --own and a name for this one",
+        }
     );
     let settings = store.settings()?;
     say!("The person you connect with will see the status of every project you share:");
@@ -520,7 +576,7 @@ fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
         .for_each(|project| say!("  {}", project.name));
     say_if_empty(settings.projects.iter(), "  (none yet)");
     let (owner, approver) = unlock(store)?;
-    let me = Me::new(&settings.person, &owner, &approver, store.machine_key()?)?;
+    let me = Me::new(&settings.person, own, &owner, &approver, store.machine_key()?)?;
 
     if invite.is_some() {
         say!("Connecting…");
@@ -528,8 +584,11 @@ fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
     let network = Network::Public {
         relay: settings.relay,
     };
-    let person = async_runtime()?.block_on(pairing::meet(&network, invite, &me, &AskPerson))?;
-    let name = store.change(&owner, &approver, |s| s.people.add(person))?;
+    let person = async_runtime()?.block_on(pairing::meet(&network, invite, &me, &AskPerson { own }))?;
+    let name = store.change(&owner, &approver, |s| match own {
+        Some(own) => computers::add_own(s, own, person),
+        None => s.people.add(person),
+    })?;
     say!("Connected with {name:?}. Run `thisbe start` if you have not yet.");
     Ok(())
 }

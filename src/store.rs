@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
 use crate::approval::{Approver, Owner, Purpose, Signed, from_hex, to_hex};
+use crate::computers::{self, Lists};
 use crate::settings::Settings;
 use crate::{notes, passkeys};
 
@@ -71,8 +72,16 @@ impl Store {
         Ok(self.settings_file()?.owner)
     }
 
-    /// The settings, only if they are exactly what the person approved.
+    /// The settings, only if they are exactly what the person approved. Computers that their owner took
+    /// away are left out.
     pub fn settings(&self) -> Result<Settings> {
+        let mut settings = self.settings_as_saved()?;
+        computers::drop_removed(self, &mut settings)?;
+        Ok(settings)
+    }
+
+    /// Like [`Store::settings`], but still with computers that their owner took away since.
+    pub(crate) fn settings_as_saved(&self) -> Result<Settings> {
         let file = self.settings_file()?;
         file.owner
             .open(Purpose::Settings, &file.approved)
@@ -80,14 +89,17 @@ impl Store {
     }
 
     pub fn save(&self, owner: &Owner, approver: &Approver, settings: &Settings) -> Result<()> {
-        let approved = approver.sign(Purpose::Settings, settings)?;
+        let mut settings = settings.clone();
+        settings.lists = Lists::new(&settings, approver)?;
+        let approved = approver.sign(Purpose::Settings, &settings)?;
         self.write(
             Path::new(SETTINGS),
             &SettingsFile {
                 owner: owner.clone(),
                 approved,
             },
-        )
+        )?;
+        computers::settled(self)
     }
 
     /// Changes the settings as they are now, unless the password was changed since it was entered.

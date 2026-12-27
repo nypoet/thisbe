@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use crate::approval::{Approver, Owner};
+use crate::computers;
 use crate::network::Network;
 use crate::pairing::{self, INVITE_LIFETIME, Invite, Me, Meet};
 use crate::store::{Store, now};
@@ -23,7 +24,7 @@ use crate::tasks::Rule;
 enum Stage {
     Starting,
     Waiting { invite: String, until: u64 },
-    Compare { name: String, words: String },
+    Compare { name: String, words: String, own: bool },
     Finishing,
     Done { name: String },
     Failed { error: String },
@@ -48,7 +49,10 @@ pub(super) struct Meeting {
     task: AbortHandle,
 }
 
-struct Page(Arc<Mutex<Shared>>);
+struct Page {
+    shared: Arc<Mutex<Shared>>,
+    own: bool,
+}
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
@@ -56,7 +60,7 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 
 impl Meet for Page {
     fn show_invite(&self, code: &str) {
-        lock(&self.0).stage = Stage::Waiting {
+        lock(&self.shared).stage = Stage::Waiting {
             invite: code.to_owned(),
             until: now() + INVITE_LIFETIME.as_secs(),
         };
@@ -64,22 +68,25 @@ impl Meet for Page {
 
     async fn confirm(&self, name: &str, words: &str) -> Result<bool> {
         let (answer, answered) = oneshot::channel();
-        *lock(&self.0) = Shared {
+        *lock(&self.shared) = Shared {
             stage: Stage::Compare {
                 name: name.to_owned(),
                 words: words.to_owned(),
+                own: self.own,
             },
             answer: Some(answer),
         };
         let answer = tokio::time::timeout(pairing::PATIENCE_FOR_PEOPLE, answered).await;
         let same = answer.context("nobody compared the words in time")??;
-        lock(&self.0).stage = Stage::Finishing;
+        lock(&self.shared).stage = Stage::Finishing;
         Ok(same)
     }
 }
 
 impl Meeting {
-    /// Must be called inside the async runtime.
+    /// Must be called inside the async runtime. `computer` is what to call this one, to connect it with
+    /// another one of the same person.
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn start(
         store: Store,
         network: Network,
@@ -88,14 +95,24 @@ impl Meeting {
         approver: Arc<Approver>,
         ticket: &str,
         free: Free,
+        computer: Option<String>,
     ) -> Result<Self> {
         let settings = store.settings()?;
-        let me = Me::new(&settings.person, &owner, &approver, store.machine_key()?)?;
+        let me = Me::new(
+            &settings.person,
+            computer.as_deref(),
+            &owner,
+            &approver,
+            store.machine_key()?,
+        )?;
         let shared = Arc::new(Mutex::new(Shared {
             stage: Stage::Starting,
             answer: None,
         }));
-        let page = Page(shared.clone());
+        let page = Page {
+            shared: shared.clone(),
+            own: computer.is_some(),
+        };
         let task = tokio::spawn(async move {
             let network = network.with_relay(settings.relay);
             let result = async {
@@ -103,7 +120,10 @@ impl Meeting {
                 let save = move || {
                     store.change(&owner, &approver, |s| {
                         let machine = person.machine;
-                        let name = s.people.add(person)?;
+                        let name = match &computer {
+                            Some(computer) => computers::add_own(s, computer, person)?,
+                            None => s.people.add(person)?,
+                        };
                         for project in free.projects {
                             // It may have been removed meanwhile.
                             if s.projects.iter().any(|p| p.name == project) {
@@ -121,7 +141,7 @@ impl Meeting {
                     error: format!("{error:#}"),
                 },
             };
-            lock(&page.0).stage = stage;
+            lock(&page.shared).stage = stage;
         });
         Ok(Meeting {
             ticket: Sha256::digest(ticket).into(),

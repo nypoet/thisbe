@@ -556,3 +556,70 @@ async fn the_page_sets_everything_up() {
     assert!(!site.task.is_finished());
     site.task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_computer_is_added_and_others_accept_it_in_the_page() {
+    let network = Network::Private(MemoryLookup::new());
+    let [laptop, desktop] = [
+        Site::on(network.clone(), "Alex").await,
+        Site::on(network.clone(), "Alex").await,
+    ];
+    let sam = Site::on(network, "Sam").await;
+    let proof = json!({"password": PASSWORD});
+    let connect = async |one: &Site, other: &Site, names: [&str; 2]| {
+        let (_, started) = one.act("meet", with(&proof, json!({"computer": names[0]}))).await;
+        let invite = one.meeting(&started, "waiting").await["invite"].clone();
+        // An invite of the other kind is refused before anything happens.
+        let wrong = json!({"text": invite, "computer": if names[1].is_empty() { "x" } else { "" }});
+        assert_eq!(other.act("meet", with(&proof, wrong)).await.0, 400);
+        let right = json!({"text": invite, "computer": names[1]});
+        let (_, joined) = other.act("meet", with(&proof, right)).await;
+        for (site, ticket) in [(one, &started), (other, &joined)] {
+            assert_eq!(site.meeting(ticket, "compare").await["own"], !names[0].is_empty());
+            site.act("meeting-answer", with(ticket, json!({"same": true})))
+                .await;
+        }
+        one.meeting(&started, "done").await;
+        other.meeting(&joined, "done").await;
+    };
+    connect(&laptop, &sam, ["", ""]).await;
+    connect(&laptop, &desktop, ["laptop", "desktop"]).await;
+    let state = desktop.state().await;
+    assert_eq!(
+        (
+            &state["people"][0]["name"],
+            &state["people"][0]["mine"],
+            &state["computer"]
+        ),
+        (&json!("laptop"), &json!(true), &json!("desktop"))
+    );
+
+    let mut suggested = json!([]);
+    for _ in 0..200 {
+        suggested = sam.state().await["suggested"].clone();
+        if suggested != json!([]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        (&suggested[0]["name"], &suggested[0]["via"], &suggested[0]["mine"]),
+        (&json!("Alex (desktop)"), &json!("Alex"), &json!(false))
+    );
+    let accept = json!({"free": [suggested[0]["id"]]});
+    assert_eq!(sam.act("accept-computers", accept.clone()).await.0, 400);
+    assert_eq!(
+        sam.act("accept-computers", with(&proof, json!({"free": []})))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(sam.state().await["people"].as_array().unwrap().len(), 1);
+    assert_eq!(sam.act("accept-computers", with(&proof, accept)).await.0, 200);
+    let state = sam.state().await;
+    assert_eq!(state["people"][1]["via"], "Alex");
+    assert_eq!(state["suggested"], json!([]));
+    for site in [laptop, desktop, sam] {
+        site.task.abort();
+    }
+}

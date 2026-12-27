@@ -45,6 +45,8 @@ pub enum Purpose {
     Settings,
     /// Saying that a machine belongs to this person.
     Machine,
+    /// Which other computers belong to this person.
+    Computers,
     /// Replacing this approval key with a new one.
     KeyChange,
     /// A note to share, or its removal.
@@ -66,6 +68,7 @@ impl Purpose {
         match self {
             Purpose::Settings => "thisbe/v1/settings",
             Purpose::Machine => "thisbe/v1/machine",
+            Purpose::Computers => "thisbe/v1/computers",
             Purpose::KeyChange => "thisbe/v1/key-change",
             Purpose::Note => "thisbe/v1/note",
             Purpose::Task => "thisbe/v1/task",

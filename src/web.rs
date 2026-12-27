@@ -31,6 +31,7 @@ use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::approval::{Approver, Owner, to_hex};
+use crate::computers;
 use crate::models::{self, Lend};
 use crate::network::Network;
 use crate::notes::{self, Draft, NewDraft};
@@ -307,6 +308,8 @@ fn everything(store: &Store) -> Result<Value> {
         let latest = inbox::latest(store, &person.machine)?;
         people.push(json!({
             "name": person.name,
+            "mine": person.mine,
+            "via": person.via.and_then(|via| settings.people.with_machine(&via)).map(|via| &via.name),
             "machine": person.machine.fmt_short().to_string(),
             "last_seen": latest.last_seen,
             "online": now().saturating_sub(latest.last_seen) < inbox::OFFLINE_SECONDS,
@@ -319,6 +322,11 @@ fn everything(store: &Store) -> Result<Value> {
             "sessions": latest.sessions,
         }));
     }
+    let suggested = computers::suggestions(store, &settings)?.into_iter().map(|one| {
+        json!({"id": one.person.machine, "name": one.person.name, "mine": one.person.mine,
+            "via": one.via.name, "via_mine": one.via.mine})
+    });
+    let suggested: Vec<_> = suggested.collect();
     let mut mine = Vec::new();
     for report in sessions::reports(store)? {
         match prepare(&settings, &report) {
@@ -354,6 +362,8 @@ fn everything(store: &Store) -> Result<Value> {
         "person": settings.person,
         "version": version::text(),
         "people": people,
+        "computer": settings.computer,
+        "suggested": suggested,
         "mine": mine,
         "drafts": drafts.collect::<Vec<_>>(),
         "notes": notes.collect::<Vec<_>>(),
@@ -509,7 +519,10 @@ struct Input {
     on: bool,
     #[serde(default)]
     minutes: u64,
-    /// Projects to share freely with the person who is being connected.
+    /// What to call this computer, when connecting one of the person's own.
+    #[serde(default)]
+    computer: String,
+    /// Projects to share freely with the person who is being connected, or the computers to connect.
     #[serde(default)]
     free: Vec<String>,
     #[serde(default)]
@@ -697,6 +710,20 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
                 "" => None,
                 code => Some(Invite::parse(code)?),
             };
+            let computer = match input.computer.trim() {
+                "" => None,
+                name => Some(computers::clean_name(name)?),
+            };
+            if let Some(invite) = &invite {
+                ensure!(
+                    computer.is_some() || !invite.is_own(),
+                    "this invite is for your own computers; use it under Your computers"
+                );
+                ensure!(
+                    invite.is_own() || computer.is_none(),
+                    "this invite is from someone else; use it under People"
+                );
+            }
             let (owner, approver) = unlock()?;
             let ticket = random()?;
             ensure!(
@@ -708,7 +735,7 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
                 accept: input.accept,
             };
             let (store, network) = (store.clone(), page.network.clone());
-            let new = Meeting::start(store, network, invite, owner, approver, &ticket, free)?;
+            let new = Meeting::start(store, network, invite, owner, approver, &ticket, free, computer)?;
             *page.meeting() = Some(new);
             return Ok(json!({"ticket": ticket}));
         }
@@ -894,6 +921,7 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
         "remove-project" => change(&|s| s.remove_project(&input.name))?,
         "add-word" => change(&|s| s.private_words.add(&input.name))?,
         "remove-word" => change(&|s| s.private_words.remove(&input.name))?,
+        "accept-computers" => change(&|s| computers::accept(store, s, &input.free))?,
         "remove-person" => {
             change(&|s| s.remove_person(&input.name))?;
             daemon::tidy_all(store, &store.settings()?)?;

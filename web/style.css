@@ -151,3 +151,5 @@ dialog::backdrop { background: rgb(10 11 14 / .5); }
 fieldset { margin: 1rem 0; padding: .4rem .9rem .8rem; border: 1px solid var(--line); border-radius: var(--radius); }
 legend { padding: 0 .3rem; font-weight: 600; }
 ul.rows > li.under { padding-left: 2rem; }
+.waiting { display: flex; align-items: center; gap: .8rem; margin-top: .6rem; }
+.waiting p { flex: 1; margin: 0; }

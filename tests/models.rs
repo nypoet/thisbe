@@ -193,11 +193,7 @@ impl Pair {
         let (asker, owner) = (Machine::new("Alex"), Machine::new("Sam O’Neil"));
         for (one, other, name) in [(&asker, &owner, "Sam O’Neil"), (&owner, &asker, "Alex")] {
             one.approve(|s| {
-                let person = Person {
-                    name: name.into(),
-                    machine: other.id(),
-                    approval_key: String::new(),
-                };
+                let person = Person::new(name.into(), other.id(), String::new());
                 s.people.add(person).unwrap();
                 s.models.murmur_port = Some(murmur.port);
             });
@@ -548,11 +544,7 @@ async fn removing_a_person_or_project_forgets_the_permissions() {
         alex.borrow(&sam, true);
     };
     let add = |s: &mut Settings| {
-        let person = Person {
-            name: "Sam".into(),
-            machine: sam.id(),
-            approval_key: String::new(),
-        };
+        let person = Person::new("Sam".into(), sam.id(), String::new());
         s.people.add(person).unwrap();
     };
     alex.approve(add);
