@@ -265,6 +265,21 @@ impl Pair {
         first["models"].as_array().cloned().unwrap_or_default()
     }
 
+    async fn lending(&self) -> Option<Value> {
+        let access = borrow::access(&self.owner.store).unwrap()?;
+        let response = self
+            .client
+            .get(format!("{}/v1/lending", access.url))
+            .bearer_auth(access.key)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .ok()?;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        Some(serde_json::from_slice(&response.bytes().await.unwrap()).unwrap())
+    }
+
     async fn ask_in(&self, folder: Option<&Path>, model: &str, text: &str) -> reqwest::Response {
         let access = borrow::access(&self.asker.store).unwrap().unwrap();
         let body = json!({"model": model, "stream": true, "user": "alex",
@@ -397,6 +412,73 @@ async fn swarm_counts_only_working_models_lent_to_this_machine_for_this_project(
     pair.wait("a smaller grant", async || pair.models().await.len() == 1)
         .await;
     check("1").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lender_sees_the_connected_peer_between_requests_and_until_revocation() {
+    let pair = Pair::new().await;
+    pair.owner.lend(&pair.asker, &["gpu/fast", "gpu/gone"], 0);
+    pair.asker.borrow(&pair.owner, true);
+    // Only lending on the owner's side. No inference request is needed to establish presence.
+    pair.wait("the owner's view of the idle peer", async || {
+        pair.lending()
+            .await
+            .is_some_and(|body| body["peers"][0]["grants"][0]["state"] == "ready")
+    })
+    .await;
+    let body = pair.lending().await.unwrap();
+    let peer = &body["peers"][0];
+    let since = peer["connected_at"].as_u64().unwrap();
+    let seen = peer["last_seen"].as_u64().unwrap();
+    assert!(since > 0 && since <= seen && seen <= thisbe::store::now());
+    assert_eq!(
+        body,
+        json!({"peers": [{
+            "person": "Alex", "connected_at": since, "last_seen": seen,
+            "grants": [
+                {"project": "murmur", "model": "gpu/fast", "state": "ready"},
+                {"project": "murmur", "model": "gpu/gone", "state": "unavailable"}
+            ]
+        }]})
+    );
+
+    let access = borrow::access(&pair.owner.store).unwrap().unwrap();
+    let url = format!("{}/v1/lending", access.url);
+    let get = || pair.client.get(&url).timeout(Duration::from_secs(2));
+    let status = async |request: reqwest::RequestBuilder| request.send().await.unwrap().status();
+    assert_eq!(status(get()).await, 401);
+    assert_eq!(status(get().bearer_auth("wrong")).await, 401);
+    let signed = || get().bearer_auth(&access.key);
+    assert_eq!(status(signed().header("origin", "http://example.com")).await, 403);
+    assert_eq!(status(signed().header("host", "example.com")).await, 403);
+
+    pair.owner.lend(&pair.asker, &["gpu/fast"], 0);
+    for (paused, state) in [(true, "paused"), (false, "ready")] {
+        models::pause(&pair.owner.store, paused).unwrap();
+        pair.wait(state, async || {
+            let Some(body) = pair.lending().await else {
+                return false;
+            };
+            let peer = &body["peers"][0];
+            peer["connected_at"] == since
+                && peer["grants"] == json!([{"project": "murmur", "model": "gpu/fast", "state": state}])
+        })
+        .await;
+    }
+
+    // Keep the listener running in the opposite direction so removal must yield an empty list.
+    pair.owner.borrow(&pair.asker, true);
+    pair.owner.lend(&pair.asker, &[], 0);
+    pair.wait("the peer's removal", async || {
+        pair.lending().await == Some(json!({"peers": []}))
+    })
+    .await;
+    pair.owner.borrow(&pair.asker, false);
+    pair.wait("the listener to stop", async || {
+        borrow::access(&pair.owner.store).unwrap().is_none()
+    })
+    .await;
+    assert_eq!(pair.murmur.asked(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

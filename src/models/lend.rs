@@ -9,16 +9,19 @@ use http_body_util::BodyExt;
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, SendStream};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::Serialize;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::{sleep, timeout};
 
 use super::{
-    Ask, Lend, MAX_REQUEST, PrivateRequest, Refusal, Reply, ask_murmur, count, own_models, request, uncount,
+    Ask, Lend, MAX_REQUEST, Offer, PrivateRequest, Refusal, Reply, State, ask_murmur, count, own_models,
+    request, uncount, used_today,
 };
 use crate::daemon::Current;
+use crate::inbox;
 use crate::network::{receive, send};
 use crate::settings::Person;
-use crate::store::Store;
+use crate::store::{Store, now};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 /// A model may first have to be loaded.
@@ -36,6 +39,67 @@ pub(crate) struct Lender {
     pub current: watch::Receiver<Arc<Current>>,
     waiting: Semaphore,
     running: Semaphore,
+}
+
+/// The owner's local view. Never include another person's offers, session data or machine key.
+#[derive(Serialize)]
+pub(crate) struct Presence {
+    person: String,
+    connected_at: u64,
+    last_seen: u64,
+    grants: Vec<Offer>,
+}
+
+/// The signed settings establish permission. The last verified heartbeat establishes presence.
+/// Neither an idle permission nor an active model request alone establishes both.
+pub(crate) fn presence(store: &Store, current: &Current) -> Result<Vec<Presence>> {
+    let mut peers = Vec::new();
+    let used = if current.models.lend.iter().any(|l| l.per_day > 0) {
+        used_today(store)?
+    } else {
+        Vec::new()
+    };
+    for person in current.people.iter() {
+        let mut grants = Vec::new();
+        for lent in &current.models.lend {
+            if lent.machine != person.machine || !current.projects.contains(&lent.project) {
+                continue;
+            }
+            let paused = current.paused || !lent.is_open();
+            let exhausted = lent.per_day > 0
+                && used
+                    .iter()
+                    .filter(|u| u.lent && u.machine == lent.machine && u.project == lent.project)
+                    .map(|u| u.requests)
+                    .sum::<usize>()
+                    >= lent.per_day;
+            for model in &lent.models {
+                let state = match () {
+                    () if paused => State::Paused,
+                    () if exhausted || !current.working.contains(model) => State::Unavailable,
+                    () => State::Ready,
+                };
+                grants.push(Offer {
+                    project: lent.project.clone(),
+                    model: model.clone(),
+                    state,
+                });
+            }
+        }
+        if grants.is_empty() {
+            continue;
+        }
+        let latest = inbox::latest(store, &person.machine)?;
+        if let Some(connected_at) = latest.online_since(now()) {
+            peers.push(Presence {
+                person: person.name.clone(),
+                connected_at,
+                last_seen: latest.last_seen,
+                grants,
+            });
+        }
+    }
+    Ok(peers)
 }
 
 /// Asks Murmur which models work, but only while some are shared.
@@ -180,5 +244,46 @@ impl Lender {
             }
         }
         Ok(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presence_tracks_approved_projects_and_their_separate_limits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path());
+        let machine = iroh::SecretKey::from_bytes(&[3; 32]).public();
+        let person = Person::new("Alex".into(), machine, String::new());
+        let mut current = Current::default();
+        current.people.add(person.clone())?;
+        current.projects.extend(["a".into(), "b".into()]);
+        current.working.insert("shared".into());
+        for project in ["a", "b", "removed"] {
+            current.models.lend(Lend {
+                machine,
+                project: project.into(),
+                models: BTreeSet::from(["shared".into()]),
+                per_day: 1,
+                hours: None,
+            })?;
+        }
+        assert!(presence(&store, &current)?.is_empty());
+        inbox::save(&store, &machine, None, vec![], vec![])?;
+        let ask = Ask {
+            project: "a".into(),
+            body: [("model".into(), "shared".into())].into_iter().collect(),
+        };
+        assert!(count(&store, true, &person, &ask, 1)?);
+        let peers = presence(&store, &current)?;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].grants.len(), 2);
+        assert_eq!(peers[0].grants[0].state, State::Unavailable);
+        assert_eq!(peers[0].grants[1].state, State::Ready);
+        current.people.remove("Alex")?;
+        assert!(presence(&store, &current)?.is_empty());
+        Ok(())
     }
 }

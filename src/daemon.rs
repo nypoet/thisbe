@@ -92,7 +92,7 @@ pub(crate) struct Current {
     /// Whether the use of this computer's models is paused.
     pub paused: bool,
     /// The models of this computer's owner that work now.
-    working: BTreeSet<String>,
+    pub working: BTreeSet<String>,
     sessions: Vec<OutgoingStatus>,
     notes: Arc<Vec<OutgoingNote>>,
     tasks: Vec<(EndpointId, tasks::Message)>,

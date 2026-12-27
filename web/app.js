@@ -26,9 +26,10 @@ const drawn = {};
 const unsaved = {};
 
 // The sign-in link has the key after the #. It is kept for this browser and removed from the address.
-if (/^#[0-9a-f]{64}$/.test(location.hash)) {
-  localStorage.setItem(KEY, location.hash.slice(1));
-  history.replaceState(null, "", "/#notes");
+const signIn = /^#([0-9a-f]{64})(\/settings)?$/.exec(location.hash);
+if (signIn) {
+  localStorage.setItem(KEY, signIn[1]);
+  history.replaceState(null, "", signIn[2] ? "/#settings" : "/#notes");
 }
 
 // Passkeys only work under a name, not a number.

@@ -263,6 +263,12 @@ it says that it doesn't save it either. Only models on your own computers can be
 shared: Thisbe never offers hosted ones, subscriptions or keys.
 
 Programs on this computer find the service through `models.json` in Thisbe's folder.
+The owner's local Murmur can read `GET /v1/lending` with that service's key.
+It shows connected people with current grants, their shared projects and models,
+and whether each model is ready, paused or unavailable. A verified heartbeat
+keeps the person visible between requests. After 150 seconds without one,
+Thisbe stops reporting them as connected. Open `thisbe web --settings` to
+review or change sharing.
 
 ### Agents
 
