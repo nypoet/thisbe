@@ -32,7 +32,7 @@ otherwise.
 | Another website open in your browser tries to use Thisbe's page | The page is off by default, listens on this computer only, checks the address and origin of each request, and needs a key that only the sign-in link has |
 | A connected person, or someone who broke into their machine, sends a harmful task | Tasks are refused until you turn them on. Each one needs your signed approval, unless you allowed that person in advance for a project and a number per day. Then an agent in the background can only read and change files in a copy, without commands or internet, and one in your open session asks you what it always asks |
 | A task leaves something behind that harms you later | The changes are committed to their own branch without running hooks, and the copy is deleted. Nothing is merged |
-| Agents keep each other busy | An agent can't send notes or tasks alone unless you share freely, there are daily limits, and nothing is sent alone while a received task runs in the background |
+| Agents keep each other busy | An agent can't send notes or tasks alone unless you share freely, there are daily limits unless you turn off the ones for tasks, and nothing is sent alone while a received task runs in the background |
 | An agent changes or removes a note you approved | Notes that are shared freely are signed with the machine's key, which never replaces your approval |
 | Someone watches the network or runs a relay | Contents are encrypted end to end |
 

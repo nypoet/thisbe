@@ -56,9 +56,9 @@ pub struct Rule {
     /// The person's own side sends notes, tasks and reports without asking.
     #[serde(default)]
     pub share: bool,
-    /// Their tasks start without asking, at most this many a day.
+    /// Their tasks start without asking.
     pub accept: Option<Accept>,
-    /// How many tasks a day may be sent without asking.
+    /// How many tasks a day may be sent without asking, or 0 for no limit.
     pub send_per_day: Option<usize>,
 }
 
@@ -84,12 +84,18 @@ pub struct Accept {
     /// If set, the permission ends then.
     #[serde(default)]
     pub until: Option<u64>,
+    /// 0 for no limit.
     pub per_day: usize,
 }
 
-/// What the page suggests. One task may lead to another, so there is always a limit.
+/// What the page suggests. One task may lead to another, so no limit has to be chosen.
 pub const FREE_TASKS_PER_DAY: usize = 20;
 pub const STARTS_PER_DAY: usize = 5;
+
+/// Whether one more is allowed today.
+fn below(limit: usize, count: usize) -> bool {
+    limit == 0 || count < limit
+}
 
 impl TaskSettings {
     /// The agent for the background, unless no tasks are taken.
@@ -373,7 +379,7 @@ fn may_go_alone(settings: &Settings, sent: &[Sent], one: &Sent) -> bool {
             && other.task.written_at <= task.written_at
             && other.task.written_at + DAY > task.written_at
     });
-    earlier.count() < limit
+    below(limit, earlier.count())
 }
 
 /// Sends a draft without a password, if the person allowed that for the receiver.
@@ -794,7 +800,7 @@ fn may_start(settings: &Settings, all: &[Received], one: &Received) -> bool {
             && other.started_at + DAY > now()
             && (other.from, &other.task.project) == (one.from, &one.task.project)
     });
-    accept.until.is_none_or(|until| now() < until) && today.count() < accept.per_day
+    accept.until.is_none_or(|until| now() < until) && below(accept.per_day, today.count())
 }
 
 /// Hands the next task to an open session. Returns how many more there are.

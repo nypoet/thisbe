@@ -165,7 +165,8 @@ Settings, and can stop it there. The other person decides separately for their s
 - Such notes only go to the people you chose, and are marked as not checked by you.
   They don't go into a notes repository.
 - What you approved yourself can still only be changed or removed by you.
-- There are limits of 50 notes a day and, unless you change it, 20 tasks a day.
+- There are limits of 50 notes a day and, unless you change it, 20 tasks a day. For
+  tasks, 0 means no limit.
 
 "Start their tasks without asking me" is a separate choice, with its own daily limit.
 

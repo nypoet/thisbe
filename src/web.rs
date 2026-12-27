@@ -471,9 +471,9 @@ struct Input {
     #[serde(default)]
     accept: bool,
     #[serde(default)]
-    accept_per_day: usize,
+    accept_per_day: Option<usize>,
     #[serde(default)]
-    send_per_day: usize,
+    send_per_day: Option<usize>,
     #[serde(default)]
     ticket: String,
     #[serde(default)]
@@ -738,20 +738,22 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
                 s.projects.iter().any(|p| p.name == input.name),
                 "choose a shared project"
             );
-            ensure!(
-                input.accept_per_day <= 100 && input.send_per_day <= 100,
-                "that is too much"
-            );
-            let accept = Accept {
-                until: None,
-                per_day: input.accept_per_day,
+            // 0 means no limit, so a missing number must not count as 0.
+            let limit = |chosen: bool, number: Option<usize>| -> Result<Option<usize>> {
+                if !chosen {
+                    return Ok(None);
+                }
+                let number = number.context("choose how many tasks a day, or 0 for no limit")?;
+                ensure!(number <= 100, "choose at most 100, or 0 for no limit");
+                Ok(Some(number))
             };
+            let accept = limit(input.accept, input.accept_per_day)?;
             s.tasks.allow(Rule {
                 machine,
                 project: input.name.clone(),
                 share: input.share,
-                accept: (input.accept && input.accept_per_day > 0).then_some(accept),
-                send_per_day: (input.share && input.send_per_day > 0).then_some(input.send_per_day),
+                accept: accept.map(|per_day| Accept { until: None, per_day }),
+                send_per_day: limit(input.share, input.send_per_day)?,
             });
             Ok(())
         })?,

@@ -194,21 +194,26 @@ const FREE = "Your agents’ notes, tasks and reports go to them at once, withou
 const starts = () => (state.tasks.on && state.tasks.background?.limited ? STARTS : "Your agent then gets their tasks as soon as you tell it to work on Thisbe tasks, before you have read them. It still asks you what it always asks you.") + (state.tasks.on ? "" : " This only matters once you take tasks, under Tasks in Settings.");
 const STARTS = "Their agents’ tasks then start in the background and use your agent’s account. They can only read and change files in a separate copy of the project. If someone broke into their computer, they could start such tasks too.";
 
+const rulesFor = (person) => state.tasks.rules.filter((rule) => rule.person === person);
+/** Shared projects that nothing was allowed for yet. */
+const notYetFree = (person) => state.projects.map((project) => project.name).filter((name) => !rulesFor(person).some((rule) => rule.project === name));
+
 function shareFreely(person, rule) {
-  const projects = state.projects.map((project) => project.name);
+  const projects = notYetFree(person);
   confirm(`Share freely with ${person}`, null, "Save", "allow-tasks", { person }, [
     h("label", { for: "free-name" }, "Project"),
     h("select", { id: "free-name", name: "name" }, (rule ? [rule.project] : projects).map((name) => h("option", {}, name))),
     tick("share", "Send without asking me", rule ? rule.share : true), quiet(FREE),
-    number("send_per_day", "Most tasks to send in a day", rule?.send_per_day ?? state.tasks.send_per_day, 100),
+    number("send_per_day", "Most tasks to send in a day (0 = no limit)", rule?.send_per_day ?? state.tasks.send_per_day, 100),
     tick("accept", "Start their tasks without asking me", Boolean(rule?.accept)), quiet(starts()),
-    number("accept_per_day", "Most of their tasks to start in a day", rule?.accept?.per_day ?? state.tasks.accept_per_day, 100)]);
+    number("accept_per_day", "Most of their tasks to start in a day (0 = no limit)", rule?.accept?.per_day ?? state.tasks.accept_per_day, 100),
+    quiet("Without a limit, agents that keep sending each other tasks don’t stop by themselves.")]);
 }
 
 function describeRule({ share, accept, send_per_day: send }) {
   const over = accept?.until && accept.until < state.now;
-  return [share && "Your agents share without asking", send && `up to ${send} tasks a day`,
-    accept && !over && `up to ${accept.per_day} of their tasks a day start alone`, over && "Permission to start tasks is over"].filter(Boolean).join(" · ");
+  return [share && "Your agents share without asking", send !== null && (send ? `up to ${send} tasks a day` : "no limit on tasks"),
+    accept && !over && (accept.per_day ? `up to ${accept.per_day} of their tasks a day start alone` : "all their tasks start alone"), over && "Permission to start tasks is over"].filter(Boolean).join(" · ");
 }
 
 const nothing = (chosen) => quiet(chosen ? "This is no longer here." : "Notes you and others share appear here.");
@@ -378,7 +383,7 @@ function taskPane(id) {
   const task = [...state.tasks.received, ...state.tasks.sent].find((one) => one.id === id);
   if (!task) return null;
   const proof = { id, seal: task.seal };
-  const canSend = !task.from && state.tasks.rules.some((rule) => rule.person === task.to && rule.project === task.project && rule.send_per_day);
+  const canSend = !task.from && state.tasks.rules.some((rule) => rule.person === task.to && rule.project === task.project && rule.send_per_day !== null);
   const end = (label) => button(label, async () => { await act("end-task", { id }).catch(() => {}); refresh(); });
   const forget = (label) => button(label, async () => { await act("forget-task", { id }).catch(() => {}); go("notes"); refresh(); });
   const top = [h("h1", {}, task.title), byline(task.from ? `Task from ${task.from}` : `Task for ${task.to}`, task.project, progressOf(task), ago(task.at)),
@@ -897,8 +902,8 @@ function settingsPage() {
         h("div", { class: "actions" }, button("Use an invite", () => connect(true)), button("Invite someone", () => connect(false)))),
       list(state.people.map((person) => [row("Remove", person.name, quiet("Machine ", h("code", {}, person.machine)),
         "You stop sharing with each other, and what they sent is deleted here. They keep what they already received.", "remove-person",
-        state.projects.length > 0 && button("Share freely", () => shareFreely(person.name))),
-      state.tasks.rules.filter((rule) => rule.person === person.name).map((rule) => h("li", { class: "under" },
+        notYetFree(person.name).length > 0 && button(rulesFor(person.name).length > 0 ? "Share another project" : "Share freely", () => shareFreely(person.name))),
+      rulesFor(person.name).map((rule) => h("li", { class: "under" },
         h("div", { class: "grow" }, h("b", {}, rule.project), quiet(describeRule(rule))),
         button("Change", () => shareFreely(person.name, rule)),
         button("Stop", () => confirm(`Stop sharing freely with ${person.name}?`, "You approve each note and task again. They keep what they already received.", "Stop", "allow-tasks", { person: person.name, name: rule.project }))))]),

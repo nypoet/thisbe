@@ -481,6 +481,16 @@ async fn two_people_connect_in_the_page() {
         (&rules[0]["project"], &rules[0]["share"]),
         (&json!("murmur"), &json!(true))
     );
+    // 0 means no limit, so a missing number is refused.
+    let mut free =
+        json!({"person": "Alex", "name": "murmur", "share": true, "accept": true, "send_per_day": 0});
+    assert_eq!(sam.act("allow-tasks", with(&proof, free.clone())).await.0, 400);
+    free["accept_per_day"] = json!(0);
+    assert_eq!(sam.act("allow-tasks", with(&proof, free)).await.0, 200);
+    let rules = &sam.state().await["tasks"]["rules"];
+    assert_eq!(rules.as_array().unwrap().len(), 1);
+    assert_eq!(rules[0]["send_per_day"], 0);
+    assert_eq!(rules[0]["accept"]["per_day"], 0);
     let stop = json!({"person": "Alex", "name": "murmur"});
     assert_eq!(sam.act("allow-tasks", stop.clone()).await.0, 400);
     assert_eq!(sam.act("allow-tasks", with(&proof, stop)).await.0, 200);
