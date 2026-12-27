@@ -25,6 +25,7 @@ use crate::sessions;
 use crate::settings::{KeyChange, People, Settings};
 use crate::status::{Outcome, OutgoingStatus, prepare};
 use crate::store::Store;
+use crate::version::{self, Version};
 use crate::web;
 
 pub const PROTOCOL: &[u8] = b"thisbe/status/1";
@@ -47,11 +48,15 @@ const REPO_GAP: Duration = Duration::from_secs(5);
 
 #[derive(Serialize)]
 struct Outgoing {
+    version: &'static Version,
     sessions: Vec<OutgoingStatus>,
 }
 
 #[derive(Deserialize)]
 struct IncomingMessage {
+    /// Missing from the first builds.
+    #[serde(default)]
+    version: Option<Version>,
     sessions: Vec<ReceivedStatus>,
 }
 
@@ -312,6 +317,7 @@ async fn send_updates(
             return Ok(());
         }
         let mut message = Outgoing {
+            version: version::this(),
             sessions: now.sessions.clone(),
         };
         while serde_json::to_vec(&message)?.len() > MAX_MESSAGE {
@@ -452,7 +458,7 @@ async fn receive_updates(
             tokio::task::spawn_blocking(move || {
                 // Two connections from one machine must not mix their writes.
                 let _lock = store.lock("inbox")?;
-                inbox::save(&store, &machine, message.sessions)
+                inbox::save(&store, &machine, message.version, message.sessions)
             })
             .await??;
             RECEIVE_GAP

@@ -5,6 +5,7 @@
 //! requests made under another name or from another page are refused. An agent on this computer could read
 //! the key, so everything that needs approval still needs the password.
 
+use std::cmp::Ordering;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,7 +30,7 @@ use crate::notes::{self, Draft, NewDraft};
 use crate::settings::Settings;
 use crate::status::{Outcome, prepare};
 use crate::store::{Store, now};
-use crate::{daemon, inbox, repo, sessions};
+use crate::{daemon, inbox, repo, sessions, version};
 
 const FILE: &str = "web.json";
 const PORT: u16 = 8479;
@@ -240,6 +241,12 @@ fn everything(store: &Store) -> Result<Value> {
             "machine": person.machine.fmt_short().to_string(),
             "last_seen": latest.last_seen,
             "online": now().saturating_sub(latest.last_seen) < inbox::OFFLINE_SECONDS,
+            "version": latest.version.as_ref().map(ToString::to_string),
+            "older": match latest.compared_to_mine() {
+                Some(Ordering::Greater) => Some("you"),
+                Some(Ordering::Less) => Some("them"),
+                _ => None,
+            },
             "sessions": latest.sessions,
         }));
     }
@@ -276,6 +283,7 @@ fn everything(store: &Store) -> Result<Value> {
     Ok(json!({
         "now": now(),
         "person": settings.person,
+        "version": version::text(),
         "people": people,
         "mine": mine,
         "drafts": drafts.collect::<Vec<_>>(),

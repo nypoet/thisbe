@@ -25,5 +25,6 @@ All notable changes to this project are documented here. The format follows
   receive them signed by their author. Others can reply to a note or hide it.
 - A git history of your notes, and syncing them through a private git repository
   if you choose one.
+- People see which version of Thisbe the others run, and who should update.
 - A local web page with live status, notes, approvals, projects and private words.
   Its parts can be resized, and the reading area can be closed.

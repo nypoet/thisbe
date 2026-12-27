@@ -135,7 +135,7 @@ const isOpen = (...entry) => (current?.join("/") === entry.join("/") ? "true" : 
 
 function everyone() {
   const others = state.people.map((person) => ({ ...person, id: person.machine, seen: person.online ? "Online" : person.last_seen ? `Last seen ${ago(person.last_seen)}` : "Nothing received yet" }));
-  return [...others, { id: "you", name: "You", online: true, sessions: state.mine, seen: "" }];
+  return [...others, { id: "you", name: "You", online: true, sessions: state.mine, seen: "", version: state.version }];
 }
 
 function peopleList() {
@@ -177,7 +177,9 @@ function personPane(id) {
   const hooks = you ? state.hooks.filter((hook) => hook.problem) : [];
   return {
     from: [Math.floor(state.now / 60), person, notes, hooks],
-    make: () => [h("h1", {}, person.name), person.seen && quiet(person.seen),
+    make: () => [h("h1", {}, person.name), byline(person.seen, person.version && `Thisbe ${person.version}`),
+      person.older === "you" && h("p", {}, `Your Thisbe is older than ${person.name}’s. Update yours.`),
+      person.older === "them" && h("p", {}, `${person.name}’s Thisbe is older than yours.`),
       you && quiet("This is what the people you are connected with see."),
       hooks.map((hook) => h("p", { class: "error" }, `${hook.agent}’s hooks fail: ${hook.problem}`)),
       person.sessions.length ? person.sessions.map((session) => sessionCard(session, person.online)) : h("p", {}, "No agent is working on a shared project."),

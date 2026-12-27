@@ -27,11 +27,11 @@ Or in a terminal:
 
 ```console
 $ thisbe status
-Sam: online
+Sam: online, Thisbe 0.1.0
   Claude Code on garden-planner (fix/watering-times): working
     Correct watering times after the clocks change
     Files: src/schedule.rs, tests/schedule.rs
-Robin: last seen 3 h ago
+Robin: last seen 3 h ago, Thisbe 0.1.0
   Antigravity on garden-planner (main): waiting
     Add a seed catalogue import
 ```
@@ -69,6 +69,7 @@ roles and central control for a large team.
 | A one-line summary the agent writes for others | Commands and their output |
 | Names of files being changed, inside the project | Full paths and files ignored by git |
 | Working or waiting, and when last seen | Anything about projects you didn't list |
+| Which version of Thisbe you run | |
 
 Notes are the one exception: they contain what you approve, and nothing else.
 

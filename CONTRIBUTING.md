@@ -51,6 +51,7 @@ server.
 | `src/notes.rs` | Drafts, approval, checking and storing notes |
 | `src/repo.rs` | The git history of notes, and syncing through a repository |
 | `src/inbox.rs` | Checks and keeps what others sent |
+| `src/version.rs`, `build.rs` | Which version someone runs |
 | `src/service.rs` | Runs Thisbe in the background |
 | `src/web.rs`, `web/` | The web page |
 | `src/mcp.rs` | The tools agents can use |

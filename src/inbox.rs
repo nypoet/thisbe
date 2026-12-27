@@ -3,6 +3,7 @@
 //! The sender is verified, but the text is still written by someone else's agent. It is checked as
 //! strictly as our own, kept as data, and never acted on.
 
+use std::cmp::Ordering;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::settings::{Person, Settings};
 use crate::status::{Activity, MAX_FILE_NAME, MAX_FILES, MAX_SUMMARY, clean_line, is_hidden, session_label};
 use crate::store::{Store, now};
+use crate::version::{self, Version};
 
 const FOLDER: &str = "inbox";
 pub const KEEP_SECONDS: u64 = 7 * 24 * 60 * 60;
@@ -40,6 +42,9 @@ pub struct ReceivedStatus {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Latest {
     pub last_seen: u64,
+    /// The Thisbe it runs, if it said so.
+    #[serde(default)]
+    pub version: Option<Version>,
     /// Sessions in the last message.
     pub sessions: Vec<ReceivedStatus>,
 }
@@ -48,6 +53,13 @@ pub struct Latest {
 pub struct HistoryEntry {
     pub at: u64,
     pub status: ReceivedStatus,
+}
+
+impl Latest {
+    /// Who should update, if the versions differ: `Less` means the other person.
+    pub fn compared_to_mine(&self) -> Option<Ordering> {
+        self.version.as_ref()?.compare(version::this())
+    }
 }
 
 impl ReceivedStatus {
@@ -82,9 +94,15 @@ impl ReceivedStatus {
 }
 
 /// Checks and saves one message. A message with anything wrong in it is refused as a whole.
-pub fn save(store: &Store, machine: &EndpointId, sessions: Vec<ReceivedStatus>) -> Result<()> {
+pub fn save(
+    store: &Store,
+    machine: &EndpointId,
+    version: Option<Version>,
+    sessions: Vec<ReceivedStatus>,
+) -> Result<()> {
     ensure!(sessions.len() <= MAX_SESSIONS, "too many sessions in one message");
     sessions.iter().try_for_each(ReceivedStatus::check)?;
+    version.iter().try_for_each(Version::check)?;
 
     let before = latest(store, machine)?;
     let news: Vec<_> = sessions
@@ -124,6 +142,7 @@ pub fn save(store: &Store, machine: &EndpointId, sessions: Vec<ReceivedStatus>) 
         &latest_file(machine),
         &Latest {
             last_seen: now(),
+            version,
             sessions,
         },
     )

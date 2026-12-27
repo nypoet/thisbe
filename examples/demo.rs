@@ -13,11 +13,11 @@ use anyhow::{Context, Result, ensure};
 use iroh::SecretKey;
 use serde_json::json;
 use thisbe::approval::{Approver, Owner, Purpose};
-use thisbe::inbox;
 use thisbe::notes::{self, Content, Message, NewDraft, Note};
 use thisbe::sessions::{self, Agent};
 use thisbe::settings::Person;
 use thisbe::store::{Store, now};
+use thisbe::{inbox, version};
 
 const PASSWORD: &str = "demo password";
 
@@ -53,7 +53,12 @@ fn main() -> Result<()> {
     let summary = "Correct watering times after the clocks change";
     let files = ["src/schedule.rs", "tests/schedule.rs"];
     let status = session("Claude Code", "fix/watering-times", "working", summary, &files, 0);
-    inbox::save(&store, &sam.machine, serde_json::from_value(status)?)?;
+    inbox::save(
+        &store,
+        &sam.machine,
+        Some(version::this().clone()),
+        serde_json::from_value(status)?,
+    )?;
     let status = session(
         "Antigravity",
         "main",
@@ -62,7 +67,12 @@ fn main() -> Result<()> {
         &["docs/planting.md"],
         12,
     );
-    inbox::save(&store, &robin.machine, serde_json::from_value(status)?)?;
+    inbox::save(
+        &store,
+        &robin.machine,
+        Some(version::this().clone()),
+        serde_json::from_value(status)?,
+    )?;
     let input = json!({"hook_event_name": "UserPromptSubmit", "session_id": "demo", "cwd": project});
     sessions::hook(&store, Agent::ClaudeCode, &input.to_string())?;
     sessions::set_summary(

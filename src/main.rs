@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,12 +15,12 @@ use thisbe::sessions::{self, Agent};
 use thisbe::settings::Settings;
 use thisbe::status::{Activity, Outcome, Report, prepare};
 use thisbe::store::{Store, now};
-use thisbe::{connect, daemon, inbox, mcp, repo, service, web};
+use thisbe::{connect, daemon, inbox, mcp, repo, service, version, web};
 use zeroize::Zeroizing;
 
 /// Share what your coding agents are working on with people you trust.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = version::text())]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -901,10 +902,20 @@ fn show_status(store: &Store, history: bool) -> Result<()> {
     for person in settings.people.iter() {
         let latest = inbox::latest(store, &person.machine)?;
         let age = now().saturating_sub(latest.last_seen);
-        match latest.last_seen {
-            0 => say!("{}: nothing received yet", person.name),
-            _ if age < inbox::OFFLINE_SECONDS => say!("{}: online", person.name),
-            _ => say!("{}: last seen {}", person.name, ago(age)),
+        let seen = match latest.last_seen {
+            0 => "nothing received yet".into(),
+            _ if age < inbox::OFFLINE_SECONDS => "online".into(),
+            _ => format!("last seen {}", ago(age)),
+        };
+        let version = latest
+            .version
+            .as_ref()
+            .map(|version| format!(", Thisbe {version}"));
+        say!("{}: {seen}{}", person.name, version.unwrap_or_default());
+        match latest.compared_to_mine() {
+            Some(Ordering::Greater) => say!("  Your Thisbe is older ({}). Update it.", version::text()),
+            Some(Ordering::Less) => say!("  Their Thisbe is older than yours ({}).", version::text()),
+            _ => {}
         }
         if history {
             for entry in inbox::history(store, &person.machine)? {
