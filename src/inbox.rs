@@ -12,6 +12,7 @@ use anyhow::{Context, Result, ensure};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
+use crate::models::{Offer, check_offers};
 use crate::settings::{Person, Settings};
 use crate::status::{Activity, MAX_FILE_NAME, MAX_FILES, MAX_SUMMARY, clean_line, is_hidden, session_label};
 use crate::store::{Store, now};
@@ -47,6 +48,9 @@ pub struct Latest {
     pub version: Option<Version>,
     /// Sessions in the last message.
     pub sessions: Vec<ReceivedStatus>,
+    /// Their models that may be used here.
+    #[serde(default)]
+    pub models: Vec<Offer>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,10 +103,12 @@ pub fn save(
     machine: &EndpointId,
     version: Option<Version>,
     sessions: Vec<ReceivedStatus>,
+    models: Vec<Offer>,
 ) -> Result<()> {
     ensure!(sessions.len() <= MAX_SESSIONS, "too many sessions in one message");
     sessions.iter().try_for_each(ReceivedStatus::check)?;
     version.iter().try_for_each(Version::check)?;
+    check_offers(&models)?;
 
     let before = latest(store, machine)?;
     let news: Vec<_> = sessions
@@ -144,6 +150,7 @@ pub fn save(
             last_seen: now(),
             version,
             sessions,
+            models,
         },
     )
 }

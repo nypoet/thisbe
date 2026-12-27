@@ -7,6 +7,7 @@
 //! that the person unlocked.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::future::IntoFuture;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::approval::{Approver, Owner, to_hex};
+use crate::models::{self, Lend};
 use crate::network::Network;
 use crate::notes::{self, Draft, NewDraft};
 use crate::pairing::Invite;
@@ -361,6 +363,7 @@ fn everything(store: &Store) -> Result<Value> {
             json!({"id": p.id, "name": p.name, "added_at": p.added_at})
         }).collect::<Vec<_>>(),
         "tasks": all_tasks(store, &settings)?,
+        "models": shared_models(store, &settings)?,
         "agents": agents(),
         "mcp_command": std::env::current_exe().ok().map(|program| format!("{} mcp", program.display())),
         "suggestion": suggestion(store, &settings),
@@ -440,6 +443,49 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
     }))
 }
 
+/// Which models people may use of each other, and how often they did today.
+fn shared_models(store: &Store, settings: &Settings) -> Result<Value> {
+    let name = |machine: EndpointId| settings.people.with_machine(&machine).map(|p| p.name.as_str());
+    let used = models::used_today(store)?;
+    let today = |lent: bool, machine: EndpointId, project: &str| -> usize {
+        let same = used
+            .iter()
+            .filter(|one| one.lent == lent && one.machine == machine && one.project == project);
+        same.map(|one| one.requests).sum()
+    };
+    let lend = settings.models.lend.iter().map(|one| {
+        json!({"person": name(one.machine), "project": one.project, "models": one.models, "per_day": one.per_day,
+            "hours": one.hours, "today": today(true, one.machine, &one.project)})
+    });
+    let borrow = settings.models.borrow.iter().map(|one| {
+        json!({"person": name(one.machine), "project": one.project, "auto": one.auto,
+            "today": today(false, one.machine, &one.project)})
+    });
+    let mut offers = Vec::new();
+    for person in settings.people.iter() {
+        for offer in inbox::latest(store, &person.machine)?.models {
+            // Nothing can be allowed for a project that isn't shared here.
+            if settings
+                .projects
+                .iter()
+                .any(|project| project.name == offer.project)
+            {
+                offers.push(
+                    json!({"person": person.name, "project": offer.project, "model": offer.model,
+                    "state": offer.state}),
+                );
+            }
+        }
+    }
+    Ok(json!({
+        "paused": models::is_paused(store),
+        "per_day": models::REQUESTS_PER_DAY,
+        "lend": lend.collect::<Vec<_>>(),
+        "borrow": borrow.collect::<Vec<_>>(),
+        "offers": offers,
+    }))
+}
+
 /// Identifies exactly what the person was shown, so nothing else can be approved.
 fn seal(id: &str, draft: &Draft) -> String {
     let text = serde_json::to_vec(&(id, draft)).expect("a draft is plain data");
@@ -474,6 +520,13 @@ struct Input {
     accept_per_day: Option<usize>,
     #[serde(default)]
     send_per_day: Option<usize>,
+    #[serde(default)]
+    models: BTreeSet<String>,
+    #[serde(default)]
+    per_day: Option<usize>,
+    /// The first and last hour, if not the whole day.
+    #[serde(default)]
+    hours: Option<(u8, u8)>,
     #[serde(default)]
     ticket: String,
     #[serde(default)]
@@ -732,12 +785,8 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             })?;
         }
         "allow-tasks" => change(&|s| {
-            let person = s.people.iter().find(|p| p.name == input.person);
-            let machine = person.context("choose a person")?.machine;
-            ensure!(
-                s.projects.iter().any(|p| p.name == input.name),
-                "choose a shared project"
-            );
+            let machine = find_person(s, &input.person)?;
+            check_project(s, &input.name)?;
             // 0 means no limit, so a missing number must not count as 0.
             let limit = |chosen: bool, number: Option<usize>| -> Result<Option<usize>> {
                 if !chosen {
@@ -755,6 +804,52 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
                 accept: accept.map(|per_day| Accept { until: None, per_day }),
                 send_per_day: limit(input.share, input.send_per_day)?,
             });
+            Ok(())
+        })?,
+        "find-models" => {
+            let port = store.settings()?.models.port();
+            let found = Handle::current().block_on(models::own_models(port))?;
+            return Ok(json!({"models": found}));
+        }
+        "pause-models" => models::pause(store, input.on)?,
+        "lend-models" => {
+            let settings = store.settings()?;
+            let machine = find_person(&settings, &input.person)?;
+            let old = settings.models.lent(&machine, &input.name);
+            let old = old.map(|old| old.models.clone()).unwrap_or_default();
+            if !input.models.is_subset(&old) {
+                // Murmur says which run on the person's own computers. No others may be shared.
+                let own = Handle::current().block_on(models::own_models(settings.models.port()))?;
+                ensure!(
+                    input
+                        .models
+                        .iter()
+                        .all(|model| own.contains(model) || old.contains(model)),
+                    "only models on your own computers can be shared"
+                );
+            }
+            let per_day = match input.models.is_empty() {
+                true => 0,
+                false => input
+                    .per_day
+                    .context("choose how many requests a day, or 0 for no limit")?,
+            };
+            change(&|s| {
+                check_project(s, &input.name)?;
+                s.models.lend(Lend {
+                    machine,
+                    project: input.name.clone(),
+                    models: input.models.clone(),
+                    per_day,
+                    hours: input.hours,
+                })
+            })?;
+        }
+        "borrow-models" => change(&|s| {
+            let machine = find_person(s, &input.person)?;
+            check_project(s, &input.name)?;
+            let auto = input.on.then(|| input.models.clone());
+            s.models.borrow(machine, &input.name, auto);
             Ok(())
         })?,
         "discard" => notes::discard(store, &input.id)?,
@@ -806,6 +901,17 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
         _ => bail!("unknown action"),
     }
     Ok(json!({}))
+}
+
+fn find_person(settings: &Settings, name: &str) -> Result<EndpointId> {
+    let person = settings.people.iter().find(|person| person.name == name);
+    Ok(person.context("choose a person")?.machine)
+}
+
+fn check_project(settings: &Settings, name: &str) -> Result<()> {
+    let known = settings.projects.iter().any(|project| project.name == name);
+    ensure!(known, "choose a shared project");
+    Ok(())
 }
 
 /// Lets the tab that asked approve things for a while.

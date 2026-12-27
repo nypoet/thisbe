@@ -5,6 +5,7 @@ use iroh::{EndpointId, RelayUrl};
 use serde::{Deserialize, Serialize};
 
 use crate::approval::{Owner, Purpose, Signed};
+use crate::models::{self, ModelSettings};
 use crate::projects::Projects;
 use crate::scan::{Allowed, PrivateWords};
 use crate::status::clean_line;
@@ -25,6 +26,8 @@ pub struct Settings {
     pub notes_repo: Option<String>,
     #[serde(default)]
     pub tasks: TaskSettings,
+    #[serde(default)]
+    pub models: ModelSettings,
     /// Proof, for people who know an older approval key, of which key replaced it.
     pub key_changes: Vec<KeyChange>,
 }
@@ -47,6 +50,7 @@ impl Settings {
             relay: None,
             notes_repo: None,
             tasks: TaskSettings::default(),
+            models: ModelSettings::default(),
             key_changes: Vec::new(),
         })
     }
@@ -55,6 +59,7 @@ impl Settings {
     pub fn remove_person(&mut self, name: &str) -> Result<()> {
         let person = self.people.remove(name)?;
         self.tasks.rules.retain(|rule| rule.machine != person.machine);
+        models::forget(self, |machine, _| *machine == person.machine);
         Ok(())
     }
 
@@ -62,6 +67,7 @@ impl Settings {
     pub fn remove_project(&mut self, name: &str) -> Result<()> {
         self.projects.remove(name)?;
         self.tasks.rules.retain(|rule| rule.project != name);
+        models::forget(self, |_, project| project == name);
         Ok(())
     }
 

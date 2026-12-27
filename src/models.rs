@@ -1,0 +1,462 @@
+//! Using the models on each other's computers.
+//!
+//! A request goes from an agent's [Murmur](https://github.com/mariobx/Murmur) to the Thisbe beside it,
+//! over the encrypted connection to the other person's Thisbe, and from there to their Murmur. It takes
+//! two permissions, both signed with an approval password and both off at first: the owner lends certain
+//! models for a project ([`Lend`]), and the asker lets that project use them ([`Borrow`]).
+//!
+//! Only counts are kept. The text of requests and answers is never saved or printed here, and the owner's
+//! Murmur gets none unless it says that it doesn't save it either.
+
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, ensure};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Bytes, Incoming};
+use hyper::client::conn::http1;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
+use iroh::EndpointId;
+use jiff::ZonedDateTime;
+use jiff::civil::date;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+use crate::settings::{Person, Settings};
+use crate::status::clean_line;
+use crate::store::Store;
+
+pub mod borrow;
+pub(crate) mod lend;
+mod request;
+
+const LOCK: &str = "models";
+const USED: &str = "models/used.json";
+const PAUSED: &str = "models/paused";
+const MURMUR_PORT: u16 = 11435;
+const KEEP_DAYS: i64 = 30;
+pub const REQUESTS_PER_DAY: usize = 200;
+const MAX_MODELS: usize = 50;
+const MAX_OFFERS: usize = 200;
+const MAX_NAME: usize = 120;
+/// Of one request, which can have many files in it.
+const MAX_REQUEST: usize = 4 * 1024 * 1024;
+const MAX_ANSWER: usize = 16 * 1024 * 1024;
+
+// Settings
+
+/// Part of the approved settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSettings {
+    #[serde(default)]
+    pub lend: Vec<Lend>,
+    #[serde(default)]
+    pub borrow: Vec<Borrow>,
+    /// Where this computer's own Murmur listens, if not at the usual port.
+    #[serde(default)]
+    pub murmur_port: Option<u16>,
+}
+
+/// Someone may use these models of this computer's owner, for one project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lend {
+    pub machine: EndpointId,
+    pub project: String,
+    pub models: BTreeSet<String>,
+    /// 0 for no limit.
+    pub per_day: usize,
+    /// Only between these full hours, by this computer's clock. From 22 to 7 is overnight.
+    pub hours: Option<(u8, u8)>,
+}
+
+/// This project may use what someone lends, so its text may go to their computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Borrow {
+    pub machine: EndpointId,
+    pub project: String,
+    /// Murmur may choose these by itself. Any others have to be named.
+    pub auto: BTreeSet<String>,
+}
+
+impl ModelSettings {
+    pub fn lent(&self, machine: &EndpointId, project: &str) -> Option<&Lend> {
+        let mut all = self.lend.iter();
+        all.find(|one| one.machine == *machine && one.project == project)
+    }
+
+    pub fn borrowed(&self, machine: &EndpointId, project: &str) -> Option<&Borrow> {
+        let mut all = self.borrow.iter();
+        all.find(|one| one.machine == *machine && one.project == project)
+    }
+
+    /// Replaces what this person may use for this project. Without models, that is nothing.
+    pub fn lend(&mut self, new: Lend) -> Result<()> {
+        ensure!(
+            new.models.len() <= MAX_MODELS,
+            "choose at most {MAX_MODELS} models"
+        );
+        for model in &new.models {
+            check_name(model)?;
+        }
+        if let Some((from, to)) = new.hours {
+            ensure!(
+                from < 24 && to < 24 && from != to,
+                "choose two different hours from 0 to 23"
+            );
+        }
+        self.lend
+            .retain(|old| old.machine != new.machine || old.project != new.project);
+        if !new.models.is_empty() {
+            self.lend.push(new);
+        }
+        Ok(())
+    }
+
+    /// Replaces what this project may use from this person.
+    pub fn borrow(&mut self, machine: EndpointId, project: &str, auto: Option<BTreeSet<String>>) {
+        self.borrow
+            .retain(|old| old.machine != machine || old.project != project);
+        self.borrow.extend(auto.map(|auto| Borrow {
+            machine,
+            project: project.to_owned(),
+            auto,
+        }));
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.murmur_port.unwrap_or(MURMUR_PORT)
+    }
+}
+
+impl Lend {
+    fn is_open_at(&self, hour: i8) -> bool {
+        self.hours.is_none_or(|(from, to)| {
+            let hour = hour.unsigned_abs();
+            match from < to {
+                true => (from..to).contains(&hour),
+                false => hour >= from || hour < to,
+            }
+        })
+    }
+
+    fn is_open(&self) -> bool {
+        self.is_open_at(ZonedDateTime::now().hour())
+    }
+}
+
+fn check_name(model: &str) -> Result<()> {
+    ensure!(
+        clean_line("a model's name", model, MAX_NAME)? == model,
+        "a model's name has extra spaces"
+    );
+    Ok(())
+}
+
+/// A pause ends every use of this computer's models at once. It only takes away, so it needs no password.
+/// Ending it gives back nothing but what the person approved before.
+pub fn pause(store: &Store, on: bool) -> Result<()> {
+    if on {
+        return store.write(Path::new(PAUSED), &true);
+    }
+    match std::fs::remove_file(store.path(PAUSED)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+pub fn is_paused(store: &Store) -> bool {
+    // If it can't be known, it counts as paused.
+    store.path(PAUSED).try_exists().unwrap_or(true)
+}
+
+// What others are told
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Ready,
+    Paused,
+    /// Their Murmur or the computer with the model is off.
+    Unavailable,
+}
+
+/// One model that someone may use for one project. This is all they learn about the owner's computers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offer {
+    pub project: String,
+    pub model: String,
+    pub state: State,
+}
+
+/// What this machine may use, given the models that work at the moment.
+pub(crate) fn offers(
+    settings: &ModelSettings,
+    machine: &EndpointId,
+    paused: bool,
+    working: &BTreeSet<String>,
+) -> Vec<Offer> {
+    let lent = settings.lend.iter().filter(|one| one.machine == *machine);
+    let all = lent.flat_map(|one| one.models.iter().map(|model| (one.project.clone(), model)));
+    all.take(MAX_OFFERS)
+        .map(|(project, model)| Offer {
+            project,
+            model: model.clone(),
+            state: match () {
+                () if paused => State::Paused,
+                () if working.contains(model) => State::Ready,
+                () => State::Unavailable,
+            },
+        })
+        .collect()
+}
+
+/// Checks what another machine says it offers.
+pub(crate) fn check_offers(offers: &[Offer]) -> Result<()> {
+    ensure!(offers.len() <= MAX_OFFERS, "too many models in one message");
+    for offer in offers {
+        ensure!(
+            clean_line("project", &offer.project, 40)? == offer.project,
+            "project has extra spaces"
+        );
+        check_name(&offer.model)?;
+    }
+    Ok(())
+}
+
+// Between machines
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Ask {
+    project: String,
+    body: Map<String, Value>,
+}
+
+/// Comes before the answer itself, which is passed on as it is until the stream ends.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Reply {
+    Refused(Refusal),
+    Answer { stream: bool },
+}
+
+/// Why there is no answer. Fixed texts only, because an error message could say something about a machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    NotSupported,
+    ProjectUnknown,
+    ProjectOff,
+    ModelOff,
+    SecretFound,
+    OwnerBusy,
+    LimitReached,
+    OutsideHours,
+    Offline,
+    Paused,
+    Unavailable,
+}
+
+impl Refusal {
+    pub fn status(self) -> u16 {
+        match self {
+            Refusal::NotSupported => 400,
+            Refusal::ProjectUnknown | Refusal::ProjectOff | Refusal::ModelOff | Refusal::SecretFound => 403,
+            Refusal::OwnerBusy | Refusal::LimitReached | Refusal::OutsideHours => 429,
+            Refusal::Offline | Refusal::Paused | Refusal::Unavailable => 503,
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Refusal::NotSupported => "Shared models only take chat requests with text.",
+            Refusal::ProjectUnknown => {
+                "Thisbe doesn't know which shared project this is for, so nothing was sent."
+            }
+            Refusal::ProjectOff => "This project may not use this person's models, so nothing was sent.",
+            Refusal::ModelOff => "This model is not shared for this project.",
+            Refusal::SecretFound => {
+                "This looks like it has a password, a key or a private word in it, so nothing was sent."
+            }
+            Refusal::OwnerBusy => "The owner is using their computer for their own work.",
+            Refusal::LimitReached => "Today's limit is reached.",
+            Refusal::OutsideHours => "The owner doesn't share this model at this hour.",
+            Refusal::Offline => "The other computer can't be reached.",
+            Refusal::Paused => "The owner has paused sharing their models.",
+            Refusal::Unavailable => "The model is not available now.",
+        }
+    }
+}
+
+// Counting
+
+/// How often a model was used on one day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Used {
+    day: i64,
+    /// Whether someone else used this computer's model, and not the other way around.
+    pub lent: bool,
+    pub machine: EndpointId,
+    pub project: String,
+    pub model: String,
+    pub requests: usize,
+}
+
+/// The number of today's date, by this computer's clock.
+fn today() -> i64 {
+    let since = ZonedDateTime::now().date().duration_since(date(2000, 1, 1));
+    since.as_hours() / 24
+}
+
+/// Everything used today.
+pub fn used_today(store: &Store) -> Result<Vec<Used>> {
+    let mut all: Vec<Used> = store.read(Path::new(USED))?.unwrap_or_default();
+    all.retain(|one| one.day == today());
+    Ok(all)
+}
+
+/// Adds one request, or returns false if `limit` was already reached for this person and project.
+fn count(store: &Store, lent: bool, person: &Person, ask: &Ask, limit: usize) -> Result<bool> {
+    let _lock = store.lock(LOCK)?;
+    let day = today();
+    let mut all: Vec<Used> = store.read(Path::new(USED))?.unwrap_or_default();
+    all.retain(|one| one.day <= day && one.day > day - KEEP_DAYS);
+    let same = |one: &Used| {
+        one.day == day && one.lent == lent && one.machine == person.machine && one.project == ask.project
+    };
+    let sum: usize = all.iter().filter(|one| same(one)).map(|one| one.requests).sum();
+    if limit > 0 && sum >= limit {
+        return Ok(false);
+    }
+    let model = ask.model();
+    match all.iter_mut().find(|one| same(one) && one.model == model) {
+        Some(one) => one.requests += 1,
+        None => all.push(Used {
+            day,
+            lent,
+            machine: person.machine,
+            project: ask.project.clone(),
+            model: model.to_owned(),
+            requests: 1,
+        }),
+    }
+    store.write(Path::new(USED), &all)?;
+    Ok(true)
+}
+
+/// Takes one request back that the model never answered.
+fn uncount(store: &Store, person: &Person, ask: &Ask) -> Result<()> {
+    let _lock = store.lock(LOCK)?;
+    let mut all: Vec<Used> = store.read(Path::new(USED))?.unwrap_or_default();
+    let found = all.iter_mut().find(|one| {
+        one.lent
+            && one.day == today()
+            && one.machine == person.machine
+            && one.project == ask.project
+            && one.model == ask.model()
+    });
+    if let Some(one) = found {
+        one.requests = one.requests.saturating_sub(1);
+    }
+    store.write(Path::new(USED), &all)
+}
+
+impl Ask {
+    fn model(&self) -> &str {
+        self.body.get("model").and_then(Value::as_str).unwrap_or_default()
+    }
+
+    fn stream(&self) -> bool {
+        self.body.get("stream").is_some_and(|stream| *stream == true)
+    }
+}
+
+// This computer's Murmur
+
+/// Sends one request to a program on this computer. Dropping the answer cancels it.
+async fn ask_murmur(port: u16, path: &str, body: Option<(Vec<u8>, &str)>) -> Result<Response<Incoming>> {
+    let connect = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+    let stream = timeout(Duration::from_secs(3), connect).await?;
+    let stream = stream.context("Murmur is not running on this computer")?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+    // Ends by itself as soon as the answer is read or dropped.
+    tokio::spawn(connection);
+    let request = Request::builder()
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"));
+    let request = match body {
+        None => request.body(Full::default()),
+        Some((body, person)) => request
+            .method("POST")
+            .header("content-type", "application/json")
+            .header("x-murmur-private", "1")
+            .header("x-murmur-peer", person)
+            .body(Full::new(Bytes::from(body))),
+    };
+    Ok(sender.send_request(request?).await?)
+}
+
+/// The models on this person's own computers that work now. A Murmur that might save what others ask, or
+/// doesn't say where a model runs, offers none.
+pub async fn own_models(port: u16) -> Result<BTreeSet<String>> {
+    let get = async |path: &str| -> Result<Value> {
+        let answer = ask_murmur(port, path, None).await?;
+        ensure!(answer.status().is_success(), "Murmur did not answer as expected");
+        let body = Limited::new(answer, MAX_REQUEST).collect().await;
+        let body = body.map_err(|_| anyhow!("Murmur did not answer as expected"))?;
+        serde_json::from_slice(&body.to_bytes()).context("Murmur did not answer as expected")
+    };
+    let both = async {
+        let health = get("/health").await?;
+        ensure!(
+            health["private_requests"]
+                .as_u64()
+                .is_some_and(|version| version >= 1),
+            "this Murmur can't keep other people's requests private yet; update it first"
+        );
+        get("/v1/models").await
+    };
+    let models = timeout(Duration::from_secs(10), both).await;
+    let models = models.context("Murmur takes too long to answer")??;
+    let models = models["data"].as_array().context("Murmur listed no models")?;
+    let own = models.iter().filter(|model| model["place"] == "own");
+    let names = own.filter_map(|model| model["id"].as_str());
+    Ok(names
+        .filter(|name| check_name(name).is_ok())
+        .map(Into::into)
+        .collect())
+}
+
+/// Forgets everything about a person or project that is removed, so that it can't come back by itself.
+pub(crate) fn forget(settings: &mut Settings, gone: impl Fn(&EndpointId, &str) -> bool) {
+    let models = &mut settings.models;
+    models.lend.retain(|one| !gone(&one.machine, &one.project));
+    models.borrow.retain(|one| !gone(&one.machine, &one.project));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hours_can_go_past_midnight() {
+        let machine = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let mut lend = Lend {
+            machine,
+            project: "p".into(),
+            models: BTreeSet::new(),
+            per_day: 0,
+            hours: None,
+        };
+        assert!((0..24).all(|hour| lend.is_open_at(hour)));
+        lend.hours = Some((9, 17));
+        let open = |lend: &Lend| (0..24).filter(|hour| lend.is_open_at(*hour)).collect::<Vec<_>>();
+        assert_eq!(open(&lend), (9..17).collect::<Vec<_>>());
+        lend.hours = Some((22, 2));
+        assert_eq!(open(&lend), [0, 1, 22, 23]);
+    }
+}

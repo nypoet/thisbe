@@ -915,3 +915,18 @@ fn status_says_when_a_shared_folder_is_gone() {
     fs::rename(&s.project, s.temp.path().join("moved")).unwrap();
     assert!(status().contains("is gone"));
 }
+
+#[test]
+fn a_commit_is_no_secret_but_a_key_of_the_same_form_is() {
+    let allowed = Allowed::new().unwrap();
+    let commit = "9a3f0c71d2be48856f07c1a94e5d3b2860f7e1c4";
+    assert_eq!(scan(&format!("fixed in {commit}"), &allowed), []);
+    assert_eq!(scan(&format!("token={commit}"), &allowed).len(), 1);
+    for other in [
+        commit.to_uppercase(),
+        format!("{commit}00f1"),
+        format!("{commit}{}", &commit[..24]),
+    ] {
+        assert_eq!(scan(&other, &allowed).len(), 1, "{other}");
+    }
+}

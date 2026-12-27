@@ -7,6 +7,7 @@ pub mod connect;
 pub mod daemon;
 pub mod inbox;
 pub mod mcp;
+pub mod models;
 pub mod network;
 pub mod notes;
 pub mod pairing;
