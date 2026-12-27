@@ -16,6 +16,7 @@ const $ = (id) => document.getElementById(id);
 const problem = $("problem");
 const dialog = $("dialog");
 const KEY = "thisbe-key";
+const CLOSED = "thisbe-closed";
 let state = null;
 /** What is open beside the list, such as ["note", "4f…"]. */
 let current = null;
@@ -88,19 +89,30 @@ function render() {
 
   const asked = location.hash.slice(1).split("/");
   const chosen = asked.length === 2;
+  // Closing the reading area lasts until something is opened again.
+  if (chosen) localStorage.removeItem(CLOSED);
+  const closed = localStorage.getItem(CLOSED) !== null;
   if (chosen) current = asked;
+  else if (closed) current = null;
   else if (!current || !panes[current[0]](current[1])) current = first();
   // On a narrow screen, what was chosen covers the list.
   $("home").classList.toggle("chosen", chosen);
+  $("home").classList.toggle("closed", closed);
   const pane = current && panes[current[0]](current[1]);
   draw("people", [minute, current, state.people, state.mine, state.hooks], peopleList);
   draw("list", [minute, current, state.drafts, state.notes, state.refused_notes, state.last_sync, state.notes_repo], noteList);
-  draw("pane", [current, pane ? pane.from : null], () => [back(), pane ? pane.make() : nothing(chosen)]);
+  draw("pane", [current, pane ? pane.from : null], () => [back(), closeButton(), pane ? pane.make() : nothing(chosen)]);
 }
 
 const first = () => (state.drafts.length ? ["draft", state.drafts[0].id] : state.notes.length ? ["note", state.notes[0].id] : null);
 const go = (...to) => { location.hash = to.join("/"); };
 const back = () => h("a", { class: "back", href: "#notes" }, "‹ All notes");
+const closeButton = () => h("button", { type: "button", class: "close", "aria-label": "Close", title: "Close", onclick: () => {
+  localStorage.setItem(CLOSED, "");
+  if (location.hash === "#notes") render();
+  else go("notes");
+  $("list").focus({ preventScroll: true });
+} }, "×");
 const nothing = (chosen) => quiet(chosen ? "This is no longer here." : "Notes you and others share appear here.");
 
 function ago(time) {
@@ -362,6 +374,49 @@ function confirm(title, text, label, action, input, fields = []) {
 dialog.setAttribute("aria-labelledby", "dialog-title");
 // Nothing typed there is kept.
 dialog.addEventListener("close", () => dialog.replaceChildren());
+
+// Dividers
+
+/** Lets a part of the page be made wider or narrower, by dragging or with the arrow keys. */
+function divider(name, usual, least, most) {
+  const line = $(`${name}-divider`);
+  const saved = `thisbe-width-${name}`;
+  const set = (width) => {
+    const fits = Math.round(Math.min(most, Math.max(least, width)));
+    $("home").style.setProperty(`--${name}`, `${fits}px`);
+    line.setAttribute("aria-valuenow", fits);
+    return fits;
+  };
+  const keep = (width) => localStorage.setItem(saved, set(width));
+  const now = () => $(name).getBoundingClientRect().width;
+  line.setAttribute("aria-valuemin", least);
+  line.setAttribute("aria-valuemax", most);
+  set(Number(localStorage.getItem(saved)) || usual);
+
+  line.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    line.setPointerCapture(event.pointerId);
+    const offset = now() - event.clientX;
+    const move = (to) => set(to.clientX + offset);
+    line.classList.add("moving");
+    line.addEventListener("pointermove", move);
+    line.addEventListener("lostpointercapture", () => {
+      line.classList.remove("moving");
+      line.removeEventListener("pointermove", move);
+      keep(now());
+    }, { once: true });
+  });
+  line.addEventListener("dblclick", () => keep(usual));
+  line.addEventListener("keydown", (event) => {
+    const step = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    keep(now() + step);
+  });
+}
+divider("people", 225, 130, 420);
+divider("list", 315, 200, 720);
 
 // Settings
 

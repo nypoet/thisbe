@@ -18,7 +18,9 @@
   <p id="problem" role="alert" hidden></p>
   <main id="home" hidden>
     <section id="people" aria-label="People"></section>
-    <section id="list" aria-label="Notes"></section>
+    <div class="divider" id="people-divider" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="people" aria-label="Width of the people list"></div>
+    <section id="list" aria-label="Notes" tabindex="-1"></section>
+    <div class="divider" id="list-divider" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="list" aria-label="Width of the notes list"></div>
     <article id="pane" tabindex="-1"></article>
   </main>
   <main id="settings" tabindex="-1" hidden></main>

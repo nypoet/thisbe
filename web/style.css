@@ -19,7 +19,7 @@
 [hidden] { display: none !important; }
 body { display: flex; flex-direction: column; height: 100dvh; margin: 0; background: var(--page); color: var(--text); overflow-wrap: anywhere; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-main:focus, #pane:focus { outline: none; }
+main:focus, #pane:focus, #list:focus { outline: none; }
 
 header { display: flex; align-items: center; gap: 1rem; padding: 0 1.25rem; background: var(--card); border-bottom: 1px solid var(--line); }
 .name { display: flex; align-items: center; gap: .6rem; padding: .7rem 0; color: inherit; font-weight: 650; font-size: 1.07rem; text-decoration: none; }
@@ -41,13 +41,20 @@ b { font-weight: 600; }
 .working { color: var(--accent); }
 code, .files { font: .84rem ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 
-#home { flex: 1; min-height: 0; display: grid; grid-template-columns: 15rem 21rem 1fr; }
+#home { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, var(--people, 225px)) 1px minmax(0, var(--list, 315px)) 1px minmax(20rem, 1fr); }
+#home.closed { grid-template-columns: minmax(0, var(--people, 225px)) 1px minmax(20rem, 1fr); }
+#home.closed #list-divider, #home.closed #pane { display: none; }
 #home > * { overflow-y: auto; padding: 1.1rem; }
-#people, #list { border-right: 1px solid var(--line); }
+#home > .divider { position: relative; z-index: 1; overflow: visible; padding: 0; background: var(--line); cursor: col-resize; touch-action: none; }
+/* Easier to grab than the line looks. */
+.divider::after { content: ""; position: absolute; inset: 0 -5px; }
+#home > .divider:hover, #home > .divider.moving, #home > .divider:focus-visible { background: var(--accent); outline: 1px solid var(--accent); outline-offset: 0; }
 #pane { padding: 1.5rem 2rem 3rem; background: var(--card); }
 #pane > * { max-width: 44rem; }
 #pane h2 { margin-top: 1.75rem; }
 .back { display: none; }
+.close { float: right; margin: -.5rem -.9rem 0 1rem; padding: 0 .55rem; border: 0; border-radius: 7px; background: none; color: var(--quiet); font-size: 1.5rem; line-height: 1.4; cursor: pointer; }
+.close:hover { background: var(--soft); color: var(--text); }
 
 #people li + li { margin-top: .15rem; }
 #people li a { display: grid; grid-template-columns: .55rem 1fr; gap: 0 .65rem; margin: 0 -.5rem; padding: .45rem .5rem; border-radius: 7px; color: inherit; text-decoration: none; }
@@ -96,13 +103,14 @@ dialog { width: min(32rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem);
 dialog h2 { font-size: 1.15rem; color: inherit; }
 dialog::backdrop { background: rgb(10 11 14 / .5); }
 
-@media (max-width: 70rem) { #home { grid-template-columns: 13rem 17rem 1fr; } #pane { padding-inline: 1.4rem; } }
+@media (max-width: 70rem) { #pane { padding-inline: 1.4rem; } }
 
 @media (max-width: 52rem) {
   /* The whole page scrolls, and people become a row at the top. */
   body { height: auto; min-height: 100dvh; }
   #home { display: block; }
-  #home > * { padding: 1rem; border: 0; }
+  #home > * { padding: 1rem; }
+  #home > .divider, .close { display: none; }
   #people { padding-bottom: 0; }
   #people h2, #people .what { display: none; }
   #people ul { display: flex; gap: .5rem; overflow-x: auto; padding: 2px 2px .4rem; }

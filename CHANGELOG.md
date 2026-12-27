@@ -26,3 +26,4 @@ All notable changes to this project are documented here. The format follows
 - A git history of your notes, and syncing them through a private git repository
   if you choose one.
 - A local web page with live status, notes, approvals, projects and private words.
+  Its parts can be resized, and the reading area can be closed.
