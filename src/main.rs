@@ -193,6 +193,14 @@ enum PeopleCommand {
     List,
     /// Connect the computers that people you know, or you, have added
     Accept,
+    /// Change what this computer, or another one of yours, is called here
+    Rename {
+        /// The new name
+        name: String,
+        /// The name of another computer of yours, instead of this one
+        #[arg(long)]
+        of: Option<String>,
+    },
     /// Stop sharing with someone, and delete what they sent
     Remove {
         name: String,
@@ -343,6 +351,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 computers::accept(&store, s, &machines)
             })?;
             say!("Connected here. They have to accept this computer too.");
+        }
+        Commands::People(PeopleCommand::Rename { name, of }) => {
+            let which = of
+                .as_ref()
+                .map_or("this computer".into(), |of| format!("your computer {of:?}"));
+            change(&store, &format!("Call {which} {name:?}?"), |s| {
+                computers::rename(s, of.as_deref(), &name)
+            })?;
+            say!("Renamed here. Computers that are connected already keep the name they know.");
         }
         Commands::People(PeopleCommand::Remove { name }) => {
             change(&store, &format!("Stop sharing with {name:?}?"), |s| {

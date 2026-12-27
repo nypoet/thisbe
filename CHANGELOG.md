@@ -23,6 +23,7 @@ All notable changes to this project are documented here. The format follows
   a separate copy of the project.
 - Several computers for one person. People who are connected approve a new one once,
   without another invite, and removing it on one computer disconnects it everywhere.
+  Your own computers can be renamed.
 - Using the models on each other's own computers through Murmur. Off by default, and
   allowed by both people for each project.
 - Sharing freely: for a person and project you choose, your agents' notes, tasks and

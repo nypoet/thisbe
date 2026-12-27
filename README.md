@@ -171,6 +171,8 @@ invites are needed.
   They have to be online to learn about it.
 - **Who learns what.** People you are connected with learn the names of your computers.
   Only your own computers learn who else you are connected with.
+- **Renaming.** You can change a computer's name under Settings. Computers that are
+  connected already keep the name they know, so rename it there too if you like.
 
 ### Sharing freely
 
@@ -304,6 +306,7 @@ because open ones keep using the old version's tools.
 | `thisbe stop` | Stops sharing until you run `thisbe start` |
 | `thisbe people remove "Sam"` | Stops sharing with someone |
 | `thisbe invite --own "laptop"` | Adds another computer of yours; the name is for this one |
+| `thisbe people rename "desktop"` | Changes what this computer is called; `--of "laptop"` renames another one of yours here |
 | `thisbe people accept` | Connects computers that you or others added |
 | `thisbe relay https://relay.example.com` | Uses your own iroh relay |
 | `thisbe password` | Changes your approval password |

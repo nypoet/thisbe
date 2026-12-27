@@ -922,6 +922,10 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
         "add-word" => change(&|s| s.private_words.add(&input.name))?,
         "remove-word" => change(&|s| s.private_words.remove(&input.name))?,
         "accept-computers" => change(&|s| computers::accept(store, s, &input.free))?,
+        "rename-computer" => change(&|s| {
+            let other = Some(input.person.as_str()).filter(|name| !name.is_empty());
+            computers::rename(s, other, &input.name)
+        })?,
         "remove-person" => {
             change(&|s| s.remove_person(&input.name))?;
             daemon::tidy_all(store, &store.settings()?)?;

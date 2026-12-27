@@ -305,6 +305,32 @@ pub fn add_own(settings: &mut Settings, this_computer: &str, other: Person) -> R
     settings.people.add(other)
 }
 
+/// Changes what one of the person's own computers is called here: the connected one with this name, or this
+/// computer. Computers that are connected already keep the name they know.
+pub fn rename(settings: &mut Settings, computer: Option<&str>, name: &str) -> Result<()> {
+    let name = clean_name(name)?;
+    let same = |other: &str| other.to_lowercase() == name.to_lowercase();
+    let Some(computer) = computer else {
+        ensure!(
+            !settings.people.iter().any(|p| p.mine && same(&p.name)),
+            "another computer of yours is already called {name:?}"
+        );
+        settings.computer = Some(name);
+        return Ok(());
+    };
+    ensure!(
+        !settings.computer.as_deref().is_some_and(same),
+        "this computer is already called {name:?}"
+    );
+    let mut people = settings.people.iter();
+    let machine = people
+        .find(|person| person.mine && person.name == computer)
+        .with_context(|| format!("no other computer of yours is called {computer:?}"))?
+        .machine;
+    drop(people);
+    settings.people.rename(&machine, name)
+}
+
 pub fn clean_name(name: &str) -> Result<String> {
     clean_line("the computer's name", name, MAX_NAME)
 }

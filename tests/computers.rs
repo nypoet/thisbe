@@ -290,6 +290,49 @@ fn only_a_new_list_that_its_person_approved_counts() {
 }
 
 #[test]
+fn a_renamed_computer_stays_connected_with_what_was_allowed() {
+    let (laptop, desktop, sam) = (Machine::new("Alex"), Machine::new("Alex"), Machine::new("Sam"));
+    // Both got the same name by mistake.
+    join_own(&laptop, "desktop", &desktop, "desktop");
+    laptop.approve(|s| s.people.add(sam.person("Sam")).map(drop).unwrap());
+    laptop.approve(|s| s.tasks.allow(Rule::free(desktop.id(), "murmur".into(), true)));
+    let before = laptop.settings();
+    let rename = |of: Option<&str>, name: &str| laptop.try_approve(|s| computers::rename(s, of, name));
+
+    // A name must be clear, and other people are not renamed.
+    for (of, name) in [
+        (None, "Desktop"),
+        (None, " "),
+        (Some("desktop"), "sam"),
+        (Some("desktop"), "You"),
+        (Some("desktop"), "DESKTOP"),
+        (Some("Sam"), "Kim"),
+        (Some("nobody"), "Kim"),
+    ] {
+        assert!(rename(of, name).is_err(), "{of:?} became {name:?}");
+    }
+    assert_eq!(laptop.settings().people, before.people);
+
+    rename(None, "laptop").unwrap();
+    rename(Some("desktop"), "tower").unwrap();
+    // Only the capitals change.
+    rename(Some("tower"), "Tower").unwrap();
+    let after = laptop.settings();
+    assert_eq!(after.computer.as_deref(), Some("laptop"));
+    assert_eq!(laptop.names(), ["Tower", "Sam"]);
+    let renamed = after.people.with_machine(&desktop.id()).unwrap();
+    assert!(renamed.mine);
+    assert_eq!(after.tasks.rules, before.tasks.rules);
+
+    // Nobody disconnects it, and people who connect later get the new name.
+    desktop.hear(&laptop).unwrap();
+    assert_eq!(desktop.names(), ["desktop"]);
+    sam.approve(|s| s.people.add(laptop.person("Alex")).map(drop).unwrap());
+    sam.hear(&laptop).unwrap();
+    assert_eq!(sam.suggested(), ["Alex (Tower)"]);
+}
+
+#[test]
 fn a_changed_password_keeps_the_computers() {
     let (laptop, desktop, sam) = (Machine::new("Alex"), Machine::new("Alex"), Machine::new("Sam"));
     meet(&laptop, "Alex", &sam, "Sam");

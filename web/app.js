@@ -927,8 +927,8 @@ async function lendModels(person, rule) {
   const all = [...new Set([...(rule?.models ?? []), ...models])].sort();
   const taken = byProject(person, state.models.lend);
   const projects = rule ? [rule.project] : state.projects.map((project) => project.name).filter((name) => !taken.has(name));
-  if (all.length === 0) return show(title, h("p", {}, reason ? sentence(reason) : "Murmur found no models on your own computers."), h("div", { class: "actions" }, cancel()));
-  confirm(title, "Their agents’ requests for this project then run on your computers without asking you. Your own work always goes first.", "Save", "lend-models", { person }, [
+  if (all.length === 0) return show(title, h("p", {}, reason ? sentence(reason) : "Murmur found no models on this computer. Only models that run on the same computer as Thisbe can be shared. For models on another computer of yours, set up Murmur and Thisbe there."), h("div", { class: "actions" }, cancel()));
+  confirm(title, "Their agents’ requests for this project then run on this computer without asking you. Your own work always goes first.", "Save", "lend-models", { person }, [
     h("label", { for: "lend-name" }, "Project"),
     h("select", { id: "lend-name", name: "name" }, projects.map((name) => h("option", {}, name))),
     h("fieldset", {}, h("legend", {}, "Models"), all.map((model) => tick("models", model, rule?.models.includes(model), model))),
@@ -937,7 +937,7 @@ async function lendModels(person, rule) {
     h("div", { class: "pair" }, ["from", "to"].map((name, index) => h("div", {}, field(name, index ? "Until hour" : "Only from hour",
       { type: "number", min: 0, max: 23, required: false, value: rule?.hours?.[index] ?? undefined, placeholder: "any" })))),
     quiet("For example from 22 until 7. Leave both empty for the whole day."),
-    quiet(`Only models on your own computers are listed. ${person} sees their names. Your Murmur doesn’t save what is asked, but while a model works on it, someone with your computer could read it.`)]);
+    quiet(`Only models on this computer are listed. ${person} sees their names. Your Murmur doesn’t save what is asked, but while a model works on it, someone with this computer could read it.`)]);
 }
 
 function borrowModels(person, project, offers, rule) {
@@ -989,6 +989,10 @@ function settingsPage() {
     h("div", { class: "grow" }, h("b", {}, rule.project), quiet(describeRule(rule))),
     button("Change", () => shareFreely(person.name, rule)),
     button("Stop", () => confirm(`Stop sharing freely with ${person.name}?`, "You approve each note and task again. They keep what they already received.", "Stop", "allow-tasks", { person: person.name, name: rule.project }))));
+  /** Without a person it is this computer. */
+  const rename = (person, name) => button("Rename", () => confirm(`Rename “${name}”`,
+    "This changes the name on this computer. Computers that are connected already keep the name they know, and what you allowed stays the same.",
+    "Rename", "rename-computer", { person }, field("name", "New name", { value: name, maxlength: 30 })));
   /** A person's other computers come right after the first one. */
   const people = (mine) => state.people.filter((person) => person.mine === mine).sort((a, b) => a.name.localeCompare(b.name));
   const waiting = (mine) => {
@@ -1020,10 +1024,12 @@ function settingsPage() {
     h("section", {},
       h("div", { class: "heading" }, h("h2", {}, "Your computers"),
         h("div", { class: "actions" }, button("Use an invite", () => connectOwn(true)), button("Add a computer", () => connectOwn(false)))),
-      list(people(true).map((person) => [row("Remove", person.name, quiet("Machine ", h("code", {}, person.machine)),
+      list([state.computer && h("li", {}, h("div", { class: "grow" }, h("b", {}, state.computer), quiet("This computer")), rename("", state.computer)),
+        ...people(true).map((person) => [row("Remove", person.name, quiet("Machine ", h("code", {}, person.machine)),
         "Your computers and the people you are connected with stop sharing with it. They keep what they already received.", "remove-person",
-        notYetFree(person.name).length > 0 && button(rulesFor(person.name).length > 0 ? "Share another project" : "Share freely", () => shareFreely(person.name))),
-      freely(person)]), state.computer ? `This one is called ${state.computer}. No other computer of yours is connected.` : "Only this one."),
+        [rename(person.name, person.name),
+          notYetFree(person.name).length > 0 && button(rulesFor(person.name).length > 0 ? "Share another project" : "Share freely", () => shareFreely(person.name))]),
+      freely(person)])].filter(Boolean), "Only this one."),
       waiting(true)),
     h("section", {},
       h("div", { class: "heading" }, h("h2", {}, "Private words"), button("Add a word", () => confirm("Add a private word",

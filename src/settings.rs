@@ -170,6 +170,19 @@ impl People {
         Ok(self.0.last().expect("just added").name.clone())
     }
 
+    /// Changes what a machine is called here. What is allowed for it stays the same.
+    pub(crate) fn rename(&mut self, machine: &EndpointId, name: String) -> Result<()> {
+        let lower = name.to_lowercase();
+        ensure!(
+            !RESERVED.contains(&lower.as_str())
+                && (self.0.iter()).all(|p| p.machine == *machine || p.name.to_lowercase() != lower),
+            "the name {name:?} is already taken"
+        );
+        let person = self.0.iter_mut().find(|p| p.machine == *machine);
+        person.context("that machine is not connected")?.name = name;
+        Ok(())
+    }
+
     pub fn remove(&mut self, name: &str) -> Result<Person> {
         let index = self.0.iter().position(|p| p.name == name);
         Ok(self

@@ -153,3 +153,8 @@ legend { padding: 0 .3rem; font-weight: 600; }
 ul.rows > li.under { padding-left: 2rem; }
 .waiting { display: flex; align-items: center; gap: .8rem; margin-top: .6rem; }
 .waiting p { flex: 1; margin: 0; }
+@media (max-width: 36rem) {
+  /* Several buttons go below the name instead of squeezing it. */
+  #settings .rows > li { flex-wrap: wrap; gap: .5rem .8rem; }
+  #settings .rows > li:has(> .button + .button) > .grow { flex-basis: 100%; }
+}

@@ -594,6 +594,21 @@ async fn an_own_computer_is_added_and_others_accept_it_in_the_page() {
         (&json!("laptop"), &json!(true), &json!("desktop"))
     );
 
+    let rename = async |person: &str, name: &str| {
+        let input = json!({"person": person, "name": name});
+        desktop.act("rename-computer", with(&proof, input)).await.0
+    };
+    let unapproved = json!({"person": "", "name": "tower"});
+    assert_eq!(desktop.act("rename-computer", unapproved).await.0, 400);
+    assert_eq!(rename("", "laptop").await, 400);
+    assert_eq!(rename("", "tower").await, 200);
+    assert_eq!(rename("laptop", "travel").await, 200);
+    let state = desktop.state().await;
+    assert_eq!(
+        (&state["people"][0]["name"], &state["computer"]),
+        (&json!("travel"), &json!("tower"))
+    );
+
     let mut suggested = json!([]);
     for _ in 0..200 {
         suggested = sam.state().await["suggested"].clone();
