@@ -9,7 +9,8 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - Live status between connected machines over iroh: agent, project, branch,
-  one-line summary, files being changed, and working, waiting or last seen.
+  one-line summary, files being changed, and working, waiting or last seen. A
+  session that has been quiet for 30 minutes no longer counts as working.
 - Pairing with a one-time invite and four words that both people compare.
 - A project list, private words and a scan for passwords and keys, all checked
   before anything is sent.

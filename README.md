@@ -135,8 +135,9 @@ this computer can reach it, and the link signs you in, so keep it to yourself.
 Anything that needs approval still asks for your password. `thisbe web --off`
 turns it off.
 
-If Thisbe runs on a computer you reach over SSH, forward the port first:
-`ssh -N -L 8479:127.0.0.1:8479 that-computer`.
+If Thisbe runs on a computer you reach over SSH, `thisbe web` also shows the
+command that makes the page reachable from the computer in front of you. That
+command shows nothing while it works; leave it running.
 
 ### Notes
 

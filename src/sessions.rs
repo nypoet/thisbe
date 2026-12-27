@@ -23,6 +23,8 @@ const HEALTH: &str = "hooks.json";
 const FILE_SECONDS: u64 = 2 * 60 * 60;
 /// A session that ended without saying so is dropped after this long.
 const IDLE_SECONDS: u64 = 12 * 60 * 60;
+/// A session that hasn't reported anything for this long no longer counts as working.
+const QUIET_SECONDS: u64 = 30 * 60;
 const MAX_REMEMBERED_FILES: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,11 +343,16 @@ fn file(label: &str) -> PathBuf {
 
 fn report(label: String, session: Session) -> Report {
     let recent = now().saturating_sub(FILE_SECONDS);
+    let quiet = session.updated_at < now().saturating_sub(QUIET_SECONDS);
     Report {
         session: label,
         folder: session.folder,
         agent: session.agent,
-        activity: session.activity,
+        activity: if quiet {
+            Activity::Waiting
+        } else {
+            session.activity
+        },
         summary: session.summary,
         files: session
             .files

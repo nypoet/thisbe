@@ -571,6 +571,26 @@ fn hooks_report_activity_and_never_keep_prompts_or_contents() {
 }
 
 #[test]
+fn a_quiet_session_stops_counting_as_working() {
+    let s = setup();
+    let summary = "Fix the login page";
+    let label = sessions::set_summary(&s.store, None, "Agent", &s.project, summary)
+        .unwrap()
+        .session;
+    let file = s.temp.path().join("home/sessions").join(format!("{label}.json"));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let time = saved["updated_at"].as_u64().unwrap();
+    for (minutes, activity) in [(25, Activity::Working), (31, Activity::Waiting)] {
+        let mut older = saved.clone();
+        older["updated_at"] = (time - minutes * 60).into();
+        std::fs::write(&file, older.to_string()).unwrap();
+        let reports = sessions::reports(&s.store).unwrap();
+        assert_eq!(reports[0].activity, activity, "after {minutes} minutes");
+        assert_eq!(reports[0].updated_at, time - minutes * 60);
+    }
+}
+
+#[test]
 fn hooks_write_nothing_about_unshared_projects() {
     let s = setup();
     let private = s.temp.path().join("private-client");

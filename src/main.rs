@@ -524,6 +524,27 @@ fn pair(store: &Store, invite: Option<Invite>) -> Result<()> {
     Ok(())
 }
 
+/// How to reach this computer again, from what SSH says about the current connection.
+fn ssh_address() -> String {
+    let connection = std::env::var("SSH_CONNECTION").unwrap_or_default();
+    let mut parts = connection.split(' ').skip(2);
+    let address: Option<std::net::IpAddr> = parts.next().and_then(|a| a.parse().ok());
+    let port: Option<u16> = parts.next().and_then(|p| p.parse().ok());
+    let user = std::env::var("USER").ok().filter(|user| {
+        !user.is_empty()
+            && user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    });
+    let (Some(address), Some(user)) = (address, user) else {
+        return "YOU@THIS-COMPUTER".into();
+    };
+    match port {
+        Some(port) if port != 22 => format!("-p {port} {user}@{address}"),
+        _ => format!("{user}@{address}"),
+    }
+}
+
 fn open_web_page(store: &Store, port: Option<u16>) -> Result<()> {
     store.settings()?;
     ensure!(
@@ -550,7 +571,8 @@ fn open_web_page(store: &Store, port: Option<u16>) -> Result<()> {
         say!(
             "\nYou are connected over SSH. To open it on the computer in front of you, run this there first:"
         );
-        say!("\n    ssh -N -L {port}:127.0.0.1:{port} THIS-COMPUTER");
+        say!("\n    ssh -N -L {port}:127.0.0.1:{port} {}\n", ssh_address());
+        say!("It shows nothing while it works. Leave it running, and open the link in your browser.");
         return Ok(());
     }
     let opened = if cfg!(target_os = "macos") {
