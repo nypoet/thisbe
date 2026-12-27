@@ -52,6 +52,8 @@ server.
 | `src/repo.rs` | The git history of notes, and syncing through a repository |
 | `src/inbox.rs` | Checks and keeps what others sent |
 | `src/version.rs`, `build.rs` | Which version someone runs |
+| `src/tasks.rs` | Tasks: what is sent, approved and allowed in advance |
+| `src/runner.rs` | Runs received tasks with an agent in a copy of the project |
 | `src/service.rs` | Runs Thisbe in the background |
 | `src/web.rs`, `src/web/`, `web/` | The web page |
 | `src/passkeys.rs` | Approving with a fingerprint or security key |

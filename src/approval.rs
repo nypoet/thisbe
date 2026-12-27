@@ -48,6 +48,12 @@ pub enum Purpose {
     KeyChange,
     /// A note to share, or its removal.
     Note,
+    /// A task for someone else's agent.
+    Task,
+    /// Letting this machine's agent work on one task.
+    TaskStart,
+    /// What the agent wrote when it was done.
+    TaskReport,
 }
 
 impl Purpose {
@@ -57,6 +63,9 @@ impl Purpose {
             Purpose::Machine => "thisbe/v1/machine",
             Purpose::KeyChange => "thisbe/v1/key-change",
             Purpose::Note => "thisbe/v1/note",
+            Purpose::Task => "thisbe/v1/task",
+            Purpose::TaskStart => "thisbe/v1/task-start",
+            Purpose::TaskReport => "thisbe/v1/task-report",
         }
     }
 }

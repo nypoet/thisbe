@@ -91,7 +91,7 @@ function render() {
   }
   $("lock").hidden = !unlocked;
   if (unlocked) $("lock").textContent = `Lock (${Math.ceil((unlocked.until - performance.now()) / 60000)} min)`;
-  document.title = state.drafts.length ? `(${state.drafts.length}) Thisbe` : "Thisbe";
+  document.title = waiting() ? `(${waiting()}) Thisbe` : "Thisbe";
   if (settings) return draw("settings", rest, settingsPage);
 
   const asked = location.hash.slice(1).split("/");
@@ -107,7 +107,7 @@ function render() {
   $("home").classList.toggle("closed", closed);
   const pane = current && panes[current[0]](current[1]);
   draw("people", [minute, current, state.people, state.mine, state.hooks], peopleList);
-  draw("list", [minute, current, state.drafts, state.notes, state.refused_notes, state.last_sync, state.notes_repo], noteList);
+  draw("list", [minute, current, state.drafts, state.notes, state.tasks, state.refused_notes, state.last_sync, state.notes_repo], noteList);
   draw("pane", [current, pane ? pane.from : null], () => [back(), closeButton(), pane ? pane.make() : nothing(chosen)]);
 }
 
@@ -158,7 +158,7 @@ function peopleList() {
           held ? h("span", { class: "error" }, "Problem") : working && h("span", { class: "working" }, "Working")),
         h("span", { class: "quiet what" }, text)));
     })),
-    state.people.length === 0 && quiet("Run “thisbe invite” to connect with someone.")];
+    state.people.length === 0 && quiet("Connect with someone in Settings.")];
 }
 
 function sessionCard(session, online) {
@@ -197,9 +197,10 @@ function personPane(id) {
 // Notes
 
 function noteList() {
+  const { sent, received } = state.tasks;
   return [
-    state.drafts.length > 0 && [h("h2", {}, "Waiting for your approval"),
-      h("ul", { class: "rows waiting" }, state.drafts.map((item) => h("li", {},
+    waiting() > 0 && [h("h2", {}, "Waiting for your approval"),
+      h("ul", { class: "rows waiting" }, [...received, ...sent].filter(needsYou).map(taskRow), state.drafts.map((item) => h("li", {},
         h("a", { href: `#draft/${item.id}`, id: `draft-${item.id}`, "aria-current": isOpen("draft", item.id) },
           h("b", {}, item.draft.content.title), byline(`Draft by ${item.draft.agent}`, ago(item.draft.written_at))))))],
     h("div", { class: "heading" }, h("h2", {}, "Notes"), h("a", { class: "button", href: "#write/new" }, "Write a note")),
@@ -208,6 +209,7 @@ function noteList() {
       : quiet("There are no shared notes yet. Write one, or ask your agent to draft one."),
     state.refused_notes > 0 && quiet(`${state.refused_notes} not shown, because the author’s signature does not match.`),
     state.last_sync?.problem && state.notes_repo && h("p", { class: "error" }, `The notes repository could not be synced: ${state.last_sync.problem}`),
+    taskList(),
   ];
 }
 
@@ -224,6 +226,120 @@ function answerTo(content) {
   if (!content.reply_to) return null;
   const answered = findNote(content.reply_to);
   return h("p", { class: "quiet" }, "Reply to ", answered ? h("a", { href: `#note/${answered.id}` }, answered.content.title) : "a note that is not here");
+}
+
+// Tasks
+
+const isWaiting = (task) => task.progress?.state === "waiting";
+/** Whether the person still has to decide something about it. */
+const needsYou = (task) => (task.from ? isWaiting(task) || (task.report && !task.report_shared && task.progress.state === "finished") : !task.sent);
+const waiting = () => state.drafts.length + [...state.tasks.sent, ...state.tasks.received].filter(needsYou).length;
+
+const reasons = {
+  not_taken: "Doesn’t take tasks", declined: "Declined", expired: "Nobody started it in 7 days", stopped: "Stopped",
+  too_long: "Took too long", failed: "Failed",
+};
+
+function progressOf(task) {
+  const { progress } = task;
+  if (!task.from && !task.sent) return "Draft";
+  if (!progress) return "On its way";
+  return { waiting: task.from ? "Waiting for you" : "Waiting for their approval", working: task.stopping ? "Stopping" : "Working", finished: "Finished", ended: reasons[progress.reason] }[progress.state];
+}
+
+const writerOf = (task) => (task.from
+  ? task.approved ? `Approved by ${task.from}` : `Sent by ${task.from}’s agent alone`
+  : task.agent === "you" ? "Written by you" : `Written by ${task.agent}`);
+
+const taskRow = (task) => h("li", {}, h("a", { href: `#task/${task.id}`, "aria-current": isOpen("task", task.id) },
+  h("b", {}, task.title),
+  byline(task.from ? `Task from ${task.from}` : `Task for ${task.to}`,
+    task.from && task.progress.state === "finished" && !task.report_shared && task.report ? "report to approve" : progressOf(task), ago(task.at))));
+
+function taskList() {
+  const others = [...state.tasks.received, ...state.tasks.sent].filter((task) => !needsYou(task)).sort((a, b) => b.at - a.at);
+  return [h("div", { class: "heading later" }, h("h2", {}, "Tasks"),
+    state.people.length > 0 && h("a", { class: "button", href: "#send/new" }, "Send a task")),
+  others.length ? h("ul", { class: "rows" }, others.map(taskRow)) : quiet("Ask someone’s agent to do something in a project you share.")];
+}
+
+/** What tasks changed, once it has been asked for. */
+const diffs = {};
+
+function changesOf(task) {
+  const shown = diffs[task.id];
+  return [h("h2", {}, task.files.length === 1 ? "1 changed file" : `${task.files.length} changed files`),
+    h("ul", { class: "files" }, task.files.map((file) => h("li", {}, file))),
+    quiet("In the branch ", h("code", {}, task.branch), ". Nothing else in your project was touched. Read the changes before you run or merge them."),
+    shown ? h("pre", { class: "diff", tabindex: 0 }, shown.split("\n").map((line) =>
+      h("span", { class: /^\+(?!\+\+)/.test(line) ? "added" : /^-(?!--)/.test(line) ? "removed" : "" }, `${line}\n`)))
+      : h("div", { class: "actions" }, button("Show the changes", async () => {
+        diffs[task.id] = await act("task-diff", { id: task.id }).then(({ diff }) => diff, (error) => error.message);
+        render();
+      }))];
+}
+
+function taskPane(id) {
+  const task = [...state.tasks.received, ...state.tasks.sent].find((one) => one.id === id);
+  if (!task) return null;
+  const proof = { id, seal: task.seal };
+  const end = (label) => button(label, async () => { await act("end-task", { id }).catch(() => {}); refresh(); });
+  const forget = (label) => button(label, async () => { await act("forget-task", { id }).catch(() => {}); go("notes"); refresh(); });
+  const top = [h("h1", {}, task.title), byline(task.from ? `Task from ${task.from}` : `Task for ${task.to}`, task.project, progressOf(task), ago(task.at)),
+    byline(writerOf(task), task.in_advance && "started because you allowed it in advance"),
+    h("div", { class: "text exact" }, task.body), task.problem && h("p", { class: "error" }, sentence(task.problem))];
+  const level = (name, value, title, text) => h("label", { class: "choice" }, h("input", { type: "radio", name, value, checked: !value }), h("span", {}, h("b", {}, title), h("br"), text));
+
+  const make = () => {
+    if (!task.from) {
+      if (!task.sent) {
+        return [top, h("p", {}, `Send exactly this to ${task.to}?`), quiet("Their agent, and the company that runs it, reads it. They decide whether it runs."),
+          form([approval()], "Approve and send", async (given) => { await act("approve-task", { ...proof, ...given }); return undefined; }, forget("Delete draft"))];
+      }
+      const over = ["finished", "ended"].includes(task.progress?.state);
+      return [top, task.report && [h("h2", {}, `Report from ${task.to}’s agent`), h("div", { class: "text" }, task.report)],
+        task.progress?.state === "finished" && quiet(`The changes are in a branch on ${task.to}’s machine.`, !task.report && ` Their agent’s report comes once ${task.to} approves it.`),
+        over && h("div", { class: "actions" }, forget("Delete"))];
+    }
+    if (isWaiting(task)) {
+      return [top, form([h("h2", {}, "What may your agent do for this?"),
+        level("full", "", "Read and change files", "Only in a separate copy of the project. No commands and no internet."),
+        level("full", "yes", "Everything your own agent may do", "Only if you understand every part of the task. It could reach your other files."),
+        quiet(`It starts Claude Code with your subscription, for at most ${state.tasks.minutes} minutes. ${task.from} sees that it started and ended.`),
+        approval()], "Start it", async ({ full, ...given }) => { await act("accept-task", { ...proof, ...given, full: full === "yes" }); return undefined; }, end("Decline"))];
+    }
+    return [top, task.progress.state === "working" && h("div", { class: "actions" }, end("Stop it")),
+      task.branch && changesOf(task),
+      task.report && [h("h2", {}, "What your agent reported"), h("div", { class: "text exact" }, task.report),
+        task.report_shared ? quiet(`${task.from} can read this.`)
+          : task.report_blocked.length > 0 ? h("p", { class: "error" }, `This can’t be sent: ${task.report_blocked.join("; ")}`)
+            : [quiet(`Only you can see it. You can also leave it at that: ${task.from} already knows how it ended.`),
+              form([approval()], `Send the report to ${task.from}`, async (given) => { await act("approve-report", { ...proof, ...given }); return undefined; })]]];
+  };
+  return { from: [Math.floor(state.now / 60), task, state.tasks.minutes, diffs[id]], make };
+}
+
+function sendPane() {
+  const values = unsaved["send/new"] ?? {};
+  const choose = (name, label, options) => [h("label", { for: `field-${name}` }, label),
+    h("select", { id: `field-${name}`, name }, options.map((option) => h("option", { selected: option === values[name] }, option)))];
+  const people = state.people.map((person) => person.name);
+  const projects = state.projects.map((project) => project.name);
+  return {
+    from: [people, projects],
+    make: () => people.length === 0 || projects.length === 0
+      ? [h("h1", {}, "Send a task"), h("p", {}, "Connect with someone and share a project first, in ", h("a", { href: "#settings" }, "Settings"), ".")]
+      : [h("h1", {}, "Send a task"), form([
+        choose("person", "To", people), choose("name", "Project", projects),
+        ...field("title", "Title", { maxlength: 100, value: values.title }),
+        h("label", { for: "field-text" }, "What should their agent do?"),
+        h("textarea", { id: "field-text", name: "text", required: true, maxlength: 8000 }, values.text),
+        quiet("It starts from their latest commit and can’t see your copy, so say everything it needs to know. Leave out private names, passwords and keys."),
+      ], "Continue", async (written) => {
+        const { id } = await act("draft-task", written);
+        return () => { delete unsaved["send/new"]; go("task", id); };
+      }, button("Cancel", () => { delete unsaved["send/new"]; go("notes"); }))],
+  };
 }
 
 function notePane(id) {
@@ -328,13 +444,13 @@ function writePane(kind, id) {
 }
 
 const panes = {
-  person: personPane, note: notePane, draft: draftPane, history: historyPane,
+  task: taskPane, send: sendPane, person: personPane, note: notePane, draft: draftPane, history: historyPane,
   write: (id) => writePane("write", id), reply: (id) => writePane("reply", id), change: (id) => writePane("change", id),
 };
 
 $("pane").addEventListener("input", (event) => {
   const written = event.target.form?.elements;
-  if (written?.text && current) unsaved[current.join("/")] = { name: written.name.value, title: written.title.value, text: written.text.value };
+  if (written?.text && current) unsaved[current.join("/")] = { name: written.name.value, person: written.person?.value, title: written.title.value, text: written.text.value };
 });
 
 // Approving
@@ -452,6 +568,7 @@ function form(fields, label, submit, ...others) {
       error.textContent = "";
       try {
         const values = Object.fromEntries(new FormData(event.target));
+        for (const input of event.target.querySelectorAll("input[type=number]")) values[input.name] = input.valueAsNumber;
         if (proof) delete values.password;
         const next = await submit({ ...values, ...(await proof?.prove()) });
         if (elements.password) elements.password.value = "";
@@ -605,6 +722,38 @@ divider("list", 315, 200, 720);
 
 // Settings
 
+const number = (name, label, value, max) => field(name, label, { type: "number", min: 0, max, value });
+
+function taskSettings() {
+  const { on, program, minutes, rules } = state.tasks;
+  const people = state.people.map((person) => person.name);
+  const turnOn = () => confirm(on ? "Change how tasks run" : "Take tasks from others",
+    "People you are connected with can then send tasks for your agent. Each one waits for your approval, unless you allow someone in advance.",
+    "Save", "set-tasks", {}, [
+      ...field("name", "Claude Code’s program on this computer", { value: program ?? "", placeholder: "/home/you/.local/bin/claude" }),
+      ...number("minutes", "Minutes that one task may take", minutes, 480)]);
+  const allow = (rule) => confirm("Allow tasks in advance",
+    "Tasks they send then start without asking you, and may only read and change files in their own copy. If someone broke into their machine, they could use this too. Put 0 for what you don’t want to allow.",
+    "Allow", "allow-tasks", {}, [
+      ["person", "Person", people, rule?.person], ["name", "Project", state.projects.map((project) => project.name), rule?.project],
+    ].map(([name, label, options, now]) => [h("label", { for: `allow-${name}` }, label), h("select", { id: `allow-${name}`, name }, options.map((option) => h("option", { selected: option === now }, option)))]).concat([
+      number("accept_per_day", "Their tasks that may start each day", rule?.accept?.per_day ?? 3, 100),
+      number("accept_days", "For how many days from now", rule && !rule.accept ? 0 : 7, 365),
+      number("send_per_day", "Tasks that your agents may send them each day without asking you", rule?.send_per_day ?? 0, 100)]));
+  const days = (until) => Math.ceil((until - state.now) / 86400);
+  const allowed = ({ accept, send_per_day: send }) => [
+    accept && (days(accept.until) > 0 ? `${accept.per_day} of their tasks a day start alone, for ${days(accept.until)} more ${days(accept.until) === 1 ? "day" : "days"}` : "Permission to start tasks is over"),
+    send && `your agents may send ${send} a day`].filter(Boolean).join(" · ");
+  return [h("div", { class: "heading" }, h("h2", {}, "Tasks"), h("div", { class: "actions" },
+    people.length > 0 && state.projects.length > 0 && button("Allow in advance", () => allow()), !on && button("Take tasks", turnOn))),
+  h("ul", { class: "rows" }, h("li", {}, h("div", { class: "grow" }, h("b", {}, on ? "Taking tasks" : "Not taking tasks"),
+    quiet(...(on ? ["With ", h("code", {}, program), `, up to ${minutes} minutes each.`] : ["Tasks from others are refused. You can still send some."]))),
+  on && [button("Change", turnOn), button("Turn off", () => confirm("Stop taking tasks?", "A task that is running stops.", "Turn off", "set-tasks", { name: "" }))]),
+  rules.filter((rule) => rule.person).map((rule) => h("li", {}, h("div", { class: "grow" }, h("b", {}, `${rule.person}, ${rule.project}`), quiet(allowed(rule))),
+    button("Change", () => allow(rule)),
+    button("Remove", () => confirm(`Stop allowing this for ${rule.person}?`, "Every task needs an approval again.", "Remove", "allow-tasks", { person: rule.person, name: rule.project })))))];
+}
+
 function settingsPage() {
   const list = (items, empty) => (items.length ? h("ul", { class: "rows" }, items) : quiet(empty));
   const row = (label, name, details, text, action) => h("li", {},
@@ -638,6 +787,7 @@ function settingsPage() {
         "A status or note that contains it is never sent.", "Add", "add-word", {}, field("name", "Word or name", { maxlength: 60 })))),
       list(state.words.map((word) => row("Remove", word, null, "It can be sent again.", "remove-word")),
         "Add names that should never be sent, such as clients or private projects.")),
+    h("section", {}, taskSettings()),
     h("section", {},
       h("div", { class: "heading" }, h("h2", {}, "Approving"), h("div", { class: "actions" },
         canUsePasskeys() && button("Add a fingerprint or security key", () => show("Add a fingerprint or security key",

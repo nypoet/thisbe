@@ -20,7 +20,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use iroh::RelayUrl;
+use iroh::{EndpointId, RelayUrl};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -36,7 +36,8 @@ use crate::pairing::Invite;
 use crate::settings::Settings;
 use crate::status::{Outcome, prepare};
 use crate::store::{Store, now};
-use crate::{daemon, inbox, passkeys, repo, sessions, version};
+use crate::tasks::{self, Accept, Level, NewTask, Progress, Reason, Rule};
+use crate::{daemon, inbox, passkeys, repo, runner, sessions, version};
 
 mod meeting;
 use meeting::Meeting;
@@ -352,11 +353,55 @@ fn everything(store: &Store) -> Result<Value> {
         "passkeys": passkeys::all(store)?.iter().map(|p| {
             json!({"id": p.id, "name": p.name, "added_at": p.added_at})
         }).collect::<Vec<_>>(),
+        "tasks": all_tasks(store, &settings)?,
         "relay": settings.relay.as_ref().map(ToString::to_string),
         "words": settings.private_words.iter().collect::<Vec<_>>(),
         "hooks": sessions::hook_health(store)?,
         "notes_repo": settings.notes_repo,
         "last_sync": repo::last_sync(store)?,
+    }))
+}
+
+fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
+    let name = |machine: EndpointId| settings.people.with_machine(&machine).map(|p| p.name.as_str());
+    let sent = tasks::all_sent(store)?.into_iter().map(|one| {
+        json!({
+            "id": one.task.id, "seal": one.seal(), "to": name(one.task.to), "agent": one.agent,
+            "project": one.task.project, "title": one.task.title, "body": one.task.body,
+            "at": one.task.written_at.min(now()), "sent": one.send, "alone": one.approval.is_none(),
+            "progress": one.progress, "report": one.report,
+        })
+    });
+    let not_taken = Progress::Ended {
+        reason: Reason::NotTaken,
+    };
+    let received = tasks::all_received(store)?.into_iter();
+    let received = received
+        .filter(|one| one.progress != not_taken)
+        .filter_map(|one| {
+            let person = settings.people.with_machine(&one.from)?;
+            Some(json!({
+                "id": one.task.id, "seal": one.seal(), "from": person.name, "agent": one.agent,
+                "project": one.task.project, "title": one.task.title, "body": one.task.body,
+                "at": one.received_at, "approved": tasks::is_approved(store, person, &one),
+                "progress": one.progress, "in_advance": one.in_advance, "stopping": one.stop,
+                "report": one.report, "report_shared": one.report_shared(),
+                "report_blocked": one.report.is_some().then(|| runner::report_blocked(settings, &one)),
+                "branch": one.branch, "files": one.files, "problem": one.problem,
+            }))
+        });
+    let rules = settings.tasks.rules.iter().map(|rule| {
+        json!({"machine": rule.machine, "person": name(rule.machine), "project": rule.project,
+            "accept": rule.accept, "send_per_day": rule.send_per_day})
+    });
+    let on = settings.tasks.program.is_some();
+    Ok(json!({
+        "on": on,
+        "program": settings.tasks.program.clone().or_else(runner::find_program),
+        "minutes": if on { settings.tasks.minutes } else { runner::DEFAULT_MINUTES },
+        "sent": sent.collect::<Vec<_>>(),
+        "received": received.collect::<Vec<_>>(),
+        "rules": rules.collect::<Vec<_>>(),
     }))
 }
 
@@ -375,6 +420,19 @@ struct Input {
     passkey: Option<String>,
     secret: Option<Zeroizing<String>>,
     new_password: Option<Zeroizing<String>>,
+    /// The other person's name.
+    #[serde(default)]
+    person: String,
+    #[serde(default)]
+    full: bool,
+    #[serde(default)]
+    minutes: u64,
+    #[serde(default)]
+    accept_days: u64,
+    #[serde(default)]
+    accept_per_day: usize,
+    #[serde(default)]
+    send_per_day: usize,
     #[serde(default)]
     ticket: String,
     #[serde(default)]
@@ -563,6 +621,76 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
                 _ => *meeting = None,
             }
         }
+        "draft-task" => {
+            let settings = store.settings()?;
+            let project = settings.projects.iter().find(|p| p.name == input.name);
+            let new = NewTask {
+                agent: "you",
+                to: &input.person,
+                title: &input.title,
+                body: &input.text,
+            };
+            let folder = &project.context("choose a shared project")?.root;
+            let (id, _) = tasks::draft(store, folder, new, false)?;
+            return Ok(json!({"id": id}));
+        }
+        "approve-task" => {
+            let (_, approver) = unlock()?;
+            tasks::approve(store, &approver, &input.id, &input.seal)?;
+        }
+        "forget-task" => tasks::forget(store, &input.id)?,
+        "accept-task" => {
+            let level = if input.full { Level::Full } else { Level::Edit };
+            let (_, approver) = unlock()?;
+            tasks::accept(store, &approver, &input.id, &input.seal, level)?;
+        }
+        "end-task" => tasks::end(store, &input.id)?,
+        "approve-report" => {
+            let (_, approver) = unlock()?;
+            tasks::approve_report(store, &approver, &input.id, &input.seal)?;
+        }
+        "task-diff" => {
+            let all = tasks::all_received(store)?;
+            let one = all.iter().find(|one| one.task.id == input.id);
+            let diff = runner::diff(&store.settings()?, one.context("that task is gone")?)?;
+            return Ok(json!({"diff": diff}));
+        }
+        "set-tasks" => {
+            let program = match input.name.trim() {
+                "" => None,
+                path => Some(runner::check_program(Path::new(path))?),
+            };
+            change(&|s| match &program {
+                Some(program) => s.tasks.turn_on(program.clone(), input.minutes),
+                None => {
+                    s.tasks.program = None;
+                    Ok(())
+                }
+            })?;
+        }
+        "allow-tasks" => change(&|s| {
+            let person = s.people.iter().find(|p| p.name == input.person);
+            let machine = person.context("choose a person")?.machine;
+            ensure!(
+                s.projects.iter().any(|p| p.name == input.name),
+                "choose a shared project"
+            );
+            ensure!(
+                input.accept_days <= 365 && input.accept_per_day <= 100 && input.send_per_day <= 100,
+                "that is too much"
+            );
+            let accept = Accept {
+                until: now() + input.accept_days * 24 * 60 * 60,
+                per_day: input.accept_per_day,
+            };
+            s.tasks.allow(Rule {
+                machine,
+                project: input.name.clone(),
+                accept: (input.accept_days > 0 && input.accept_per_day > 0).then_some(accept),
+                send_per_day: (input.send_per_day > 0).then_some(input.send_per_day),
+            });
+            Ok(())
+        })?,
         "discard" => notes::discard(store, &input.id)?,
         "approve" => {
             let (id, draft) = notes::find_draft(store, &input.id)?;

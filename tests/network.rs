@@ -449,7 +449,9 @@ fn agents_get_other_peoples_text_only_as_labelled_data() {
             "set_summary",
             "list_notes",
             "read_note",
-            "draft_note"
+            "draft_note",
+            "send_task",
+            "list_tasks"
         ]
     );
 

@@ -27,9 +27,12 @@ otherwise.
 | Someone reads or replaces an invite on its way | Both people compare four words. Each side is committed to its part before the words are known |
 | A connected person's machine sends harmful data | Messages are limited in size and rate, each machine gets one connection of each kind, and every field is checked again on arrival |
 | A connected person tries to pass for you or someone else | Names come from pairing and can't be the same as another or mean "you". A note that copies another note's id is not shown |
-| A connected person's agent sends text that tries to give instructions | Agents see it only on request, labelled as data, and Thisbe never acts on it |
+| A connected person's agent sends text that tries to give instructions | Agents see it only on request, labelled as data. Only a task can start an agent |
 | Someone changes a note or invents one in another person's name | Notes are signed by their author and checked on arrival and whenever they are read |
 | Another website open in your browser tries to use Thisbe's page | The page is off by default, listens on this computer only, checks the address and origin of each request, and needs a key that only the sign-in link has |
+| A connected person, or someone who broke into their machine, sends a harmful task | Tasks are refused until you turn them on. Each one needs your signed approval, unless you allowed that person in advance for a project, a number per day and a limited time. Then the agent can only read and change files in a copy, without commands or internet |
+| A task leaves something behind that harms you later | The changes are committed to their own branch without running hooks, and the copy is deleted. Nothing is merged |
+| Agents keep each other busy | An agent can't send tasks alone unless you allowed it, there are daily limits, and nothing is sent alone while a received task runs |
 | Someone watches the network or runs a relay | Contents are encrypted end to end |
 
 ## What it does not protect against
@@ -37,6 +40,13 @@ otherwise.
 - **Malicious software running as you.** It could replace Thisbe's files or
   record your password as you type it. If it kept a copy of older settings you
   approved, it could also put those back.
+- **What you approve or merge.** A task with "everything your own agent may do"
+  can reach whatever your agent can. Read the changes from any task before you run
+  or merge them: tests, build files and agent settings can contain commands.
+- **Mistakes in Claude Code's own limits.** Thisbe starts it in its restricted
+  mode and relies on that to keep it inside the copy.
+- **An agent that changes Thisbe's files.** It could reset the count behind a
+  daily limit, though not the limit itself or who is allowed.
 - **An agent that controls your browser.** While a tab of the web page is
   unlocked, an agent that can click in that browser can approve things there.
   Lock it first, or use a fingerprint, which needs your touch every time.

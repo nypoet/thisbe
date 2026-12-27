@@ -8,6 +8,7 @@ use crate::approval::{Owner, Purpose, Signed};
 use crate::projects::Projects;
 use crate::scan::{Allowed, PrivateWords};
 use crate::status::clean_line;
+use crate::tasks::TaskSettings;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -22,6 +23,8 @@ pub struct Settings {
     /// A private git repository to sync notes through as well.
     #[serde(default)]
     pub notes_repo: Option<String>,
+    #[serde(default)]
+    pub tasks: TaskSettings,
     /// Proof, for people who know an older approval key, of which key replaced it.
     pub key_changes: Vec<KeyChange>,
 }
@@ -43,6 +46,7 @@ impl Settings {
             people: People::default(),
             relay: None,
             notes_repo: None,
+            tasks: TaskSettings::default(),
             key_changes: Vec::new(),
         })
     }

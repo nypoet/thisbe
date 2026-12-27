@@ -70,7 +70,17 @@ impl Note {
 }
 
 impl Content {
-    fn check(&self) -> Result<()> {
+    /// Text for others that isn't a note, under the same rules.
+    pub(crate) fn new(project: String, title: &str, body: &str) -> Result<Self> {
+        Ok(Content {
+            project,
+            title: clean_line("the title", title, MAX_TITLE)?,
+            body: clean_body(body)?,
+            reply_to: None,
+        })
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             clean_line("the project", &self.project, 40)? == self.project,
             "extra spaces"
@@ -120,19 +130,19 @@ impl Content {
 fn clean_body(text: &str) -> Result<String> {
     let text = text.replace("\r\n", "\n");
     let text = text.trim_matches('\n').trim_end();
-    ensure!(!text.trim().is_empty(), "the note is empty");
+    ensure!(!text.trim().is_empty(), "the text is empty");
     ensure!(
         text.chars().count() <= MAX_BODY,
-        "the note is longer than {MAX_BODY} characters"
+        "the text is longer than {MAX_BODY} characters"
     );
     ensure!(
         !text.chars().any(|c| is_hidden(c) && !matches!(c, '\n' | '\t')),
-        "the note contains hidden characters"
+        "the text contains hidden characters"
     );
     Ok(text.to_owned())
 }
 
-fn new_id() -> Result<String> {
+pub(crate) fn new_id() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).context("could not get random data from the system")?;
     Ok(to_hex(&bytes))
@@ -447,6 +457,14 @@ fn is_taken(store: &Store, id: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// The person's approval keys, from when we paired until today.
+pub(crate) fn keys_of(store: &Store, person: &Person) -> Result<Vec<String>> {
+    let file = received_folder(&person.machine).join(KEYS);
+    let changes: Vec<KeyChange> = store.read(&file)?.unwrap_or_default();
+    let known = |count| current_key(person, &changes[..count]);
+    (0..=changes.len()).map(known).collect()
+}
+
 /// The person's approval key today, starting from the one they had when we paired.
 fn current_key(person: &Person, changes: &[KeyChange]) -> Result<String> {
     ensure!(changes.len() <= MAX_KEY_CHANGES, "too many key changes");
@@ -600,7 +618,7 @@ fn read_folder(store: &Store, folder: &Path, key: &str) -> Result<Stored> {
     Ok(stored)
 }
 
-fn ids(store: &Store, folder: impl AsRef<Path>) -> Result<Vec<String>> {
+pub(crate) fn ids(store: &Store, folder: impl AsRef<Path>) -> Result<Vec<String>> {
     let entries = match fs::read_dir(store.path(folder)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

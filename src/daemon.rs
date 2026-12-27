@@ -21,16 +21,20 @@ use crate::inbox::{self, MAX_SESSIONS, ReceivedStatus};
 use crate::network::{Network, receive, send};
 use crate::notes::{self, Message, OutgoingNote};
 use crate::repo;
+use crate::runner;
 use crate::sessions;
 use crate::settings::{KeyChange, People, Settings};
 use crate::status::{Outcome, OutgoingStatus, prepare};
 use crate::store::Store;
+use crate::tasks;
 use crate::version::{self, Version};
 use crate::web;
 
 pub const PROTOCOL: &[u8] = b"thisbe/status/1";
 /// Separate, so that long notes never hold up a status and older versions can still share theirs.
 pub const NOTES_PROTOCOL: &[u8] = b"thisbe/notes/1";
+/// Only used by machines that know about tasks; others refuse the connection.
+pub const TASKS_PROTOCOL: &[u8] = b"thisbe/tasks/1";
 const MAX_MESSAGE: usize = 512 * 1024;
 const MAX_NOTE_MESSAGE: usize = 128 * 1024;
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
@@ -68,6 +72,7 @@ struct Current {
     people: People,
     sessions: Vec<OutgoingStatus>,
     notes: Arc<Vec<OutgoingNote>>,
+    tasks: Vec<(EndpointId, tasks::Message)>,
     key_changes: Vec<KeyChange>,
     relay: Option<RelayUrl>,
     notes_repo: Option<String>,
@@ -95,6 +100,7 @@ pub async fn run(store: Store, network: Network, stop: impl Future<Output = ()>)
         result = keep_current(store.clone(), publish) => result,
         result = share(&store, &network, &open, current.clone()) => result,
         () = sync_with_repo(store.clone(), current.clone()) => Ok(()),
+        () = runner::run(store.clone()) => Ok(()),
         () = web::serve(store.clone(), network.clone()) => Ok(()),
     };
     let endpoint = open.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -115,7 +121,7 @@ async fn share(
         let relay = current.borrow().relay.clone();
         let network = network.with_relay(relay.clone());
         let endpoint = network
-            .endpoint(store.machine_key()?, &[PROTOCOL, NOTES_PROTOCOL])
+            .endpoint(store.machine_key()?, &[PROTOCOL, NOTES_PROTOCOL, TASKS_PROTOCOL])
             .await?;
         *open.lock().unwrap_or_else(PoisonError::into_inner) = Some(endpoint.clone());
         tokio::select! {
@@ -185,7 +191,8 @@ type Check = Option<Seen>;
 /// Deletes what is too old, or from people who are no longer connected.
 pub fn tidy_all(store: &Store, settings: &Settings) -> Result<()> {
     inbox::tidy(store, settings)?;
-    notes::tidy(store, settings)
+    notes::tidy(store, settings)?;
+    tasks::tidy(store, settings)
 }
 
 /// Works out what may be sent, or `None` if nothing can have changed since the last check.
@@ -199,7 +206,7 @@ fn look(store: &Store, previous: Check, tidy: bool) -> (Check, Result<Option<Cur
         eprintln!("Could not delete old data: {error:#}");
     }
     let for_notes = format!("{settings:?}{:?}", notes::last_change(store));
-    let everything = format!("{for_notes}{reports:?}");
+    let everything = format!("{for_notes}{reports:?}{:?}", tasks::last_change(store));
     if let Some(seen) = &previous
         && seen.everything == everything
         && seen.at.elapsed() < FULL_CHECK
@@ -213,8 +220,13 @@ fn look(store: &Store, previous: Check, tidy: bool) -> (Check, Result<Option<Cur
             Err(error) => return (None, Err(error)),
         },
     };
+    let tasks = match tasks::outgoing(store, &settings) {
+        Ok(tasks) => tasks,
+        Err(error) => return (None, Err(error)),
+    };
     let current = Current {
         version: 0,
+        tasks,
         sessions: shareable(&settings, &reports),
         people: settings.people,
         notes: notes.clone(),
@@ -287,7 +299,7 @@ async fn send_to_everyone(endpoint: Endpoint, mut current: watch::Receiver<Arc<C
         let people = current.borrow_and_update().people.clone();
         running.retain(|_, task| !task.is_finished());
         for person in people.iter() {
-            for protocol in [PROTOCOL, NOTES_PROTOCOL] {
+            for protocol in [PROTOCOL, NOTES_PROTOCOL, TASKS_PROTOCOL] {
                 running.entry((person.machine, protocol)).or_insert_with(|| {
                     tasks.spawn(send_to(
                         endpoint.clone(),
@@ -321,9 +333,18 @@ async fn send_to(
                 return;
             }
         }
+        if protocol == TASKS_PROTOCOL {
+            let ready = |c: &Arc<Current>| {
+                c.tasks.iter().any(|(to, _)| *to == machine) || c.people.with_machine(&machine).is_none()
+            };
+            if current.wait_for(ready).await.is_err() {
+                return;
+            }
+        }
         if let Ok(Ok(connection)) = timeout(PATIENCE, endpoint.connect(machine, protocol)).await {
             let started = Instant::now();
             let _ = match protocol {
+                TASKS_PROTOCOL => send_tasks(&connection, &machine, &mut current).await,
                 NOTES_PROTOCOL => send_notes(&connection, &machine, &mut current).await,
                 _ => send_updates(&connection, &machine, &mut current).await,
             };
@@ -403,7 +424,38 @@ async fn send_notes(
     }
 }
 
-async fn send_note(connection: &Connection, message: &Message) -> Result<()> {
+/// Sends each task and how it goes once per connection, and again when it changes.
+async fn send_tasks(
+    connection: &Connection,
+    machine: &EndpointId,
+    current: &mut watch::Receiver<Arc<Current>>,
+) -> Result<()> {
+    let mut sent: HashMap<String, tasks::Message> = HashMap::new();
+    loop {
+        let now = current.borrow_and_update().clone();
+        if now.people.with_machine(machine).is_none() {
+            return Ok(());
+        }
+        let keys = tasks::Message::KeyChanges(now.key_changes.clone());
+        let keys = (!now.key_changes.is_empty()).then_some(&keys);
+        let theirs = now.tasks.iter().filter(|(to, _)| to == machine);
+        for message in keys.into_iter().chain(theirs.map(|(_, message)| message)) {
+            if current.has_changed()? {
+                break;
+            }
+            if sent.get(&message.key()) != Some(message) {
+                send_note(connection, message).await?;
+                sent.insert(message.key(), message.clone());
+            }
+        }
+        tokio::select! {
+            changed = current.changed() => changed?,
+            _ = connection.closed() => return Ok(()),
+        }
+    }
+}
+
+async fn send_note(connection: &Connection, message: &impl Serialize) -> Result<()> {
     let mut stream = timeout(PATIENCE, connection.open_uni()).await??;
     timeout(PATIENCE, send(&mut stream, message)).await??;
     stream.finish()?;
@@ -480,6 +532,14 @@ async fn receive_updates(
             };
             let store = store.clone();
             tokio::task::spawn_blocking(move || notes::receive(&store, &person, message)).await??;
+            NOTE_RECEIVE_GAP
+        } else if connection.alpn() == TASKS_PROTOCOL {
+            let message: tasks::Message = receive(&mut stream, MAX_NOTE_MESSAGE, PATIENCE).await?;
+            let Some(person) = current.borrow().people.with_machine(&machine).cloned() else {
+                return Ok(());
+            };
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || tasks::receive(&store, &person, message)).await??;
             NOTE_RECEIVE_GAP
         } else {
             let message: IncomingMessage = receive(&mut stream, MAX_MESSAGE, PATIENCE).await?;

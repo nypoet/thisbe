@@ -55,10 +55,10 @@ decisions, findings and questions.
   someone needs your password or fingerprint. An agent running as you can't approve by
   editing a file or running a command.
 - **Other people's text stays information.** Agents get it only when they ask,
-  labelled as data and not instructions, and it never starts anything.
+  labelled as data and not instructions. The only thing that can start an agent
+  is a [task](#tasks), and only on a machine whose owner turned tasks on.
 
-It is not a good fit if you want agents to send each other tasks, or if you need
-roles and central control for a large team.
+It is not a good fit if you need roles and central control for a large team.
 
 ## What is shared
 
@@ -71,7 +71,8 @@ roles and central control for a large team.
 | Working or waiting, and when last seen | Anything about projects you didn't list |
 | Which version of Thisbe you run | |
 
-Notes are the one exception: they contain what you approve, and nothing else.
+Notes and tasks are the exception: they contain what you approve. If you let your
+agents send tasks alone, those contain what they write, after the same scan.
 
 Before anything leaves your machine, Thisbe scans it for passwords and keys and
 for private words you choose. If it finds one, that agent's whole status is held
@@ -180,6 +181,28 @@ thisbe notes repo git@github.com:sam/our-notes.git
 Git must be able to open it without asking for a password. Each person has their
 own branch, and Thisbe still checks every signature. Whoever hosts the repository
 can read the notes, and removed ones stay in its history.
+
+### Tasks
+
+You can ask someone's agent to do something in a project you both share, from the
+web page or by telling your own agent. You approve the exact text before it is
+sent.
+
+Taking tasks is off until you turn it on under Settings in the web page. It needs
+[Claude Code](https://code.claude.com) and uses your subscription. Antigravity can
+send tasks, but not work on them yet. For each task you then choose:
+
+- **Read and change files** (the default): only in a separate copy of the
+  project, without commands or internet.
+- **Everything your own agent may do:** only for tasks you understand completely.
+
+The changes end up in a branch of their own on your machine, such as
+`thisbe/1a2b3c4d`. The sender learns whether it finished, and sees your agent's
+report only if you approve it.
+
+To be asked less, you can allow tasks in advance for one person and project, with
+a daily limit and an end date. Those can only read and change files. You can also
+let your own agents send tasks alone, up to a number per day.
 
 ### Updating
 
