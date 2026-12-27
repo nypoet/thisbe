@@ -14,13 +14,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use chrono::{Datelike, Local, Timelike};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http1;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use iroh::EndpointId;
+use jiff::Zoned;
+use jiff::civil::date;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::net::TcpStream;
@@ -38,7 +39,7 @@ const LOCK: &str = "models";
 const USED: &str = "models/used.json";
 const PAUSED: &str = "models/paused";
 const MURMUR_PORT: u16 = 11435;
-const KEEP_DAYS: i32 = 30;
+const KEEP_DAYS: i64 = 30;
 pub const REQUESTS_PER_DAY: usize = 200;
 const MAX_MODELS: usize = 50;
 const MAX_OFFERS: usize = 200;
@@ -133,9 +134,9 @@ impl ModelSettings {
 }
 
 impl Lend {
-    fn is_open_at(&self, hour: u32) -> bool {
+    fn is_open_at(&self, hour: i8) -> bool {
         self.hours.is_none_or(|(from, to)| {
-            let (from, to) = (u32::from(from), u32::from(to));
+            let hour = hour.unsigned_abs();
             match from < to {
                 true => (from..to).contains(&hour),
                 false => hour >= from || hour < to,
@@ -144,7 +145,7 @@ impl Lend {
     }
 
     fn is_open(&self) -> bool {
-        self.is_open_at(Local::now().hour())
+        self.is_open_at(Zoned::now().hour())
     }
 }
 
@@ -296,7 +297,7 @@ impl Refusal {
 /// How often a model was used on one day.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Used {
-    day: i32,
+    day: i64,
     /// Whether someone else used this computer's model, and not the other way around.
     pub lent: bool,
     pub machine: EndpointId,
@@ -305,8 +306,10 @@ pub struct Used {
     pub requests: usize,
 }
 
-fn today() -> i32 {
-    Local::now().num_days_from_ce()
+/// The number of today's date, by this computer's clock.
+fn today() -> i64 {
+    let since = Zoned::now().date().duration_since(date(2000, 1, 1));
+    since.as_hours() / 24
 }
 
 /// Everything used today.
