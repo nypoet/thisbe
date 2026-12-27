@@ -9,16 +9,19 @@
 </head>
 <body>
   <header>
-    <img src="/logo.svg" alt="" width="34" height="34">
-    <span class="name">Thisbe</span>
+    <a class="name" href="#notes"><img src="/logo.svg" alt="" width="26" height="26">Thisbe</a>
     <nav aria-label="Main">
-      <a href="#now">Now</a>
-      <a href="#notes">Notes <span id="waiting" class="count" hidden></span></a>
-      <a href="#sharing">Sharing</a>
+      <a href="#notes">Notes</a>
+      <a href="#settings">Settings</a>
     </nav>
   </header>
   <p id="problem" role="alert" hidden></p>
-  <main id="main" tabindex="-1"><p class="quiet">Loading…</p></main>
+  <main id="home" hidden>
+    <section id="people" aria-label="People"></section>
+    <section id="list" aria-label="Notes"></section>
+    <article id="pane" tabindex="-1"></article>
+  </main>
+  <main id="settings" tabindex="-1" hidden></main>
   <noscript><p>This page needs JavaScript. Everything here also works with the <code>thisbe</code> command.</p></noscript>
   <dialog id="dialog"></dialog>
   <script src="/app.js"></script>

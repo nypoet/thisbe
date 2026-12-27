@@ -20,7 +20,7 @@ short, live status between people who trust each other, without a server or an
 account:
 
 <p align="center">
-  <img src="assets/page.png" width="820" alt="The Thisbe page: your agent on one side of a brick wall, Sam's and Robin's agents on the other, each with their project, summary and files">
+  <img src="assets/page.png" width="820" alt="The Thisbe page: people and what their agents are doing on the left, notes in the middle, and a draft waiting for approval on the right">
 </p>
 
 Or in a terminal:
