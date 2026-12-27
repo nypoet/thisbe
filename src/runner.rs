@@ -10,7 +10,6 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::time::{Instant, sleep};
 
@@ -20,6 +19,7 @@ use crate::settings::Settings;
 use crate::status::is_hidden;
 use crate::store::Store;
 use crate::tasks::{self, Level, Progress, Reason, Received, TaskSettings};
+use crate::workers::Worker;
 
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// Set for the agent, so that Thisbe's own tools refuse to pass work on.
@@ -135,13 +135,13 @@ async fn agent(
     level: Level,
     copy: &Copy,
 ) -> Result<Outcome> {
-    let program = settings.tasks.program.as_ref().context("tasks were turned off")?;
+    let worker = settings.tasks.worker().context("tasks were turned off")?;
     let output = tempfile::NamedTempFile::new()?;
-    let mut command = Command::new(program);
+    let (mut command, input) = worker.start(level, &prompt(settings, one))?;
     command
-        .args(arguments(level))
         .current_dir(&copy.folder)
         .env(TASK_VARIABLE, "1")
+        .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(output.reopen()?)
         .stderr(Stdio::null());
@@ -150,11 +150,11 @@ async fn agent(
     let mut child = tokio::process::Command::from(command)
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("could not start {}", program.display()))?;
+        .with_context(|| format!("could not start {}", worker.name()))?;
     let _group = Group(child.id());
-    if let Some(mut input) = child.stdin.take() {
+    if let Some(mut stdin) = child.stdin.take() {
         // If it ends early, the exit says more than this.
-        let _ = input.write_all(prompt(settings, one).as_bytes()).await;
+        let _ = stdin.write_all(input.as_bytes()).await;
     }
 
     let limit = Duration::from_secs(settings.tasks.minutes.max(1) * 60);
@@ -172,12 +172,10 @@ async fn agent(
             return Ok(Outcome::ended(Reason::Stopped, "you stopped it"));
         }
     };
-    let answer: Value = serde_json::from_slice(&std::fs::read(output.path())?).unwrap_or_default();
-    let report = answer["result"]
-        .as_str()
-        .map(readable)
-        .filter(|text| !text.is_empty());
-    if !status.success() || answer["is_error"] != false {
+    let answer = worker.read(&std::fs::read(output.path())?);
+    let failed = answer.is_err() || !status.success();
+    let report = Some(readable(&answer.unwrap_or_else(|reason| reason))).filter(|text| !text.is_empty());
+    if failed {
         let said = report.unwrap_or_else(|| "it gave no reason".into());
         return Ok(Outcome::ended(
             Reason::Failed,
@@ -189,29 +187,6 @@ async fn agent(
         report,
         problem: None,
     })
-}
-
-/// Claude Code without a person to ask, so whatever is not allowed here is refused.
-fn arguments(level: Level) -> Vec<OsString> {
-    let edit = [
-        // Ignores the person's settings, hooks and tools, and keeps to the copy.
-        "--restricted",
-        "--strict-mcp-config",
-        "--permission-mode",
-        "acceptEdits",
-        "--no-session-persistence",
-        "--tools",
-        "Read,Edit,Write,Glob,Grep",
-    ];
-    let own: &[&str] = match level {
-        Level::Edit => &edit,
-        Level::Full | Level::Session => &[],
-    };
-    ["--print", "--output-format", "json"]
-        .iter()
-        .chain(own)
-        .map(OsString::from)
-        .collect()
 }
 
 fn prompt(settings: &Settings, one: &Received) -> String {
@@ -488,33 +463,6 @@ fn text(command: &mut Command) -> Result<String> {
 
 // Settings
 
-/// Turns tasks on with this program, after checking that it can be limited.
-pub fn check_program(program: &Path) -> Result<PathBuf> {
-    ensure!(program.is_absolute(), "give the full path of the program");
-    let program = dunce::simplified(program).to_owned();
-    let output = Command::new(&program)
-        .arg("--help")
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("could not run {}", program.display()))?;
-    let help = String::from_utf8_lossy(&output.stdout);
-    ensure!(
-        output.status.success() && help.contains("--restricted") && help.contains("--strict-mcp-config"),
-        "that is not Claude Code, or too old to limit what a task may do; update it first"
-    );
-    Ok(program)
-}
-
-/// Where Claude Code probably is, to suggest it.
-pub fn find_program() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "claude.exe" } else { "claude" };
-    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".local/bin"));
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let usual = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
-    let mut folders = home.into_iter().chain(std::env::split_paths(&path)).chain(usual);
-    folders.find_map(|folder| Some(folder.join(name)).filter(|file| file.is_absolute() && file.is_file()))
-}
-
 /// Whether what is kept as a report could be sent, for the page.
 pub fn report_blocked(settings: &Settings, one: &Received) -> Vec<String> {
     let text = one.report.as_deref().unwrap_or_default();
@@ -525,9 +473,9 @@ pub fn report_blocked(settings: &Settings, one: &Received) -> Vec<String> {
 }
 
 impl TaskSettings {
-    pub fn turn_on(&mut self, program: PathBuf, minutes: u64) -> Result<()> {
+    pub fn work_in_background(&mut self, worker: Worker, minutes: u64) -> Result<()> {
         ensure!((1..=480).contains(&minutes), "choose between 1 and 480 minutes");
-        self.program = Some(program);
+        self.background = Some(worker);
         self.minutes = minutes;
         Ok(())
     }

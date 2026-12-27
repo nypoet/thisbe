@@ -20,6 +20,7 @@ use crate::notes::{self, Content, full_id, new_id};
 use crate::settings::{KeyChange, Person, Settings};
 use crate::status::clean_line;
 use crate::store::{Store, now};
+use crate::workers::Worker;
 
 const LOCK: &str = "tasks";
 const SENT: &str = "tasks/sent";
@@ -36,12 +37,13 @@ const MAX_WAITING_PER_PERSON: usize = 20;
 /// Part of the approved settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSettings {
-    /// Whether this machine takes tasks that the person's agent works on in an open session.
+    /// Whether this machine takes tasks. An agent in an open session can then work on them.
+    #[serde(default, alias = "in_session")]
+    pub take: bool,
+    /// An agent that Thisbe may also start itself, without the person watching.
     #[serde(default)]
-    pub in_session: bool,
-    /// Claude Code's program, for working on tasks in the background.
-    pub program: Option<PathBuf>,
-    /// How long one task may run.
+    pub background: Option<Worker>,
+    /// How long one task may run in the background.
     pub minutes: u64,
     pub rules: Vec<Rule>,
 }
@@ -90,8 +92,14 @@ pub const FREE_TASKS_PER_DAY: usize = 20;
 pub const STARTS_PER_DAY: usize = 5;
 
 impl TaskSettings {
-    pub fn are_taken(&self) -> bool {
-        self.in_session || self.program.is_some()
+    /// The agent for the background, unless no tasks are taken.
+    pub fn worker(&self) -> Option<&Worker> {
+        self.background.as_ref().filter(|_| self.take)
+    }
+
+    /// Whether tasks that were allowed in advance start in the background.
+    pub fn starts_alone(&self) -> bool {
+        self.worker().is_some_and(Worker::can_be_limited)
     }
 
     fn rule(&self, machine: &EndpointId, project: &str) -> Option<&Rule> {
@@ -526,7 +534,7 @@ fn receive_task(
         return Ok(());
     }
     let settings = store.settings()?;
-    let taken = settings.tasks.are_taken() && settings.projects.iter().any(|p| p.name == task.project);
+    let taken = settings.tasks.take && settings.projects.iter().any(|p| p.name == task.project);
     let progress = if taken {
         Progress::Waiting
     } else {
@@ -649,9 +657,9 @@ pub fn for_session(store: &Store, folder: &Path) -> Result<Vec<Received>> {
             return one.progress == Progress::Working
                 && start.is_ok_and(|start| start.level == Level::Session && start.task == seal(&one.task));
         }
-        // Allowed in advance. If Thisbe may work in the background, that is where these run.
-        settings.tasks.in_session
-            && settings.tasks.program.is_none()
+        // Allowed in advance. If they can start in the background, that is where they run.
+        settings.tasks.take
+            && !settings.tasks.starts_alone()
             && match one.progress {
                 Progress::Working => one.in_advance && one.in_session,
                 Progress::Waiting => may_start(&settings, &all, one),
@@ -772,7 +780,7 @@ pub(crate) fn must_stop(store: &Store, id: &str) -> Result<bool> {
     let settings = store.settings()?;
     let one: Received = find(store, RECEIVED, id)?;
     let connected = settings.people.with_machine(&one.from).is_some();
-    Ok(one.stop || !connected || settings.tasks.program.is_none())
+    Ok(one.stop || !connected || settings.tasks.worker().is_none())
 }
 
 /// Whether the person allowed the sender's tasks in advance, and today's limit is not reached.
@@ -814,7 +822,7 @@ pub(crate) fn start_next(store: &Store) -> Result<Option<(Received, Level)>> {
         return Ok(None);
     }
     let settings = store.settings()?;
-    if settings.tasks.program.is_none() {
+    if settings.tasks.worker().is_none() {
         return Ok(None);
     }
     let owner = store.owner()?;
@@ -828,7 +836,7 @@ pub(crate) fn start_next(store: &Store) -> Result<Option<(Received, Level)>> {
             let ours = start.level != Level::Session && start.task == seal(&one.task);
             return ours.then_some((start.level, false));
         }
-        may_start(&settings, &all, one).then_some((Level::Edit, true))
+        (settings.tasks.starts_alone() && may_start(&settings, &all, one)).then_some((Level::Edit, true))
     };
     let next = all.iter().find_map(|one| {
         let ready = one.progress == Progress::Waiting && one.received_at + WAIT_SECONDS > now();

@@ -55,6 +55,8 @@ decisions, findings and questions.
   your password or fingerprint. So does each note, unless you chose to
   [share freely](#sharing-freely) with someone. An agent running as you can't
   give that permission by editing a file or running a command.
+- **Works with any agent.** Notes and tasks work with every agent that supports MCP,
+  and you and the others can each use a different one.
 - **Other people's text stays information.** Agents get it only when they ask,
   labelled as data and not instructions. The only thing that can start an agent
   is a [task](#tasks), and only on a machine whose owner turned tasks on.
@@ -101,9 +103,9 @@ page in your browser. The page takes you through the rest:
 
 1. Choose your name and a password.
 2. Choose the project to share. Give it the same name as the others do.
-3. Add Thisbe to [Claude Code](https://code.claude.com) or
-   [Antigravity](https://antigravity.google), and start a new session. Other
-   agents that support MCP can run `thisbe mcp`.
+3. Add Thisbe to your agent, and start a new session. For
+   [some agents](#agents) the page does it for you. For others, it shows the MCP
+   server to add.
 4. Connect with someone. One of you makes an invite and sends it, and the other
    one uses it. Compare the four words by phone or in person before you both
    say that they are the same.
@@ -122,7 +124,7 @@ someone's own computer.
 ```sh
 thisbe setup "Sam"
 thisbe project add garden-planner ~/code/garden-planner
-thisbe connect claude-code --install   # or: antigravity
+thisbe connect antigravity --install   # or: claude-code
 thisbe start
 thisbe invite                          # the other person: thisbe join ...
 ```
@@ -210,17 +212,33 @@ choose how your agent works on it:
 - **While you watch.** Open any agent that Thisbe was added to and tell it "Work on
   the next Thisbe task". It works in your own copy of the project and asks you what
   it always asks. This works with every agent that supports MCP.
-- **In the background, reading and changing files.** Thisbe starts Claude Code in a
-  separate copy of the project, without commands or internet.
+- **In the background, reading and changing files.** Thisbe starts your agent in a
+  separate copy of the project, without commands or internet. This is only offered
+  for agents whose limits were [tried and hold](#agents).
 - **In the background, with everything your own agent may do.** Only for tasks you
   understand completely.
 
-Working in the background needs Claude Code and uses your subscription. The changes
+Working in the background is off until you choose an agent for it under Settings.
+You can choose one that was found, or enter the command of any other. The changes
 end up in a branch of their own on your machine, such as `thisbe/1a2b3c4d`.
 
 The sender learns whether it finished. They see your agent's report once you approve
 it, or at once if you share freely with them. A report from an agent that worked in
 the background with everything allowed always waits for you.
+
+### Agents
+
+Thisbe doesn't depend on one vendor. These parts differ between agents:
+
+| | Any agent with MCP | [Antigravity](https://antigravity.google) | [Claude Code](https://code.claude.com) |
+|---|---|---|---|
+| Reads status, notes and tasks, and writes them | Yes | Yes | Yes |
+| Works on tasks while you watch | Yes | Yes | Yes |
+| Status without the agent's help, through hooks | No, it sets its own summary | Yes | Yes |
+| Works in the background, approved one by one | Yes, with a command you enter | Yes, not tried yet | Yes |
+| Works in the background within limits | Not yet | Not yet | Yes |
+
+To add an agent, see [CONTRIBUTING.md](CONTRIBUTING.md#adding-an-agent).
 
 ### Updating
 

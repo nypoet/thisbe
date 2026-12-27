@@ -88,7 +88,7 @@ enum Commands {
         /// Folder the agent is working in
         #[arg(long, default_value = ".")]
         folder: PathBuf,
-        #[arg(long, default_value = "Claude Code")]
+        #[arg(long, default_value = "Agent")]
         agent: String,
         #[arg(long, value_enum, default_value = "working")]
         activity: Activity,

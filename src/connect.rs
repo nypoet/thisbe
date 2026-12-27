@@ -8,9 +8,9 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 
-use crate::runner::find_program;
 use crate::sessions::Agent;
 use crate::store::now;
+use crate::workers::find;
 
 const CLAUDE_EVENTS: [&str; 6] = [
     "SessionStart",
@@ -43,7 +43,7 @@ pub fn look(agent: Agent) -> Result<(bool, bool)> {
     let hooks = fs::read_to_string(folder.join(hooks)).unwrap_or_default();
     let added = hooks.contains("thisbe") && hooks.contains(agent.id());
     Ok((
-        folder.exists() || (agent == Agent::ClaudeCode && find_program().is_some()),
+        folder.exists() || (agent == Agent::ClaudeCode && find("claude").is_some()),
         added,
     ))
 }
@@ -56,7 +56,7 @@ pub fn install(agent: Agent, program: &str) -> Result<Vec<String>> {
     }
     let mut changes = install_claude_hooks(&folder, program)?;
     // Claude Code changes the file with its tools often, so it has to do this itself.
-    let own = find_program().unwrap_or_else(|| "claude".into());
+    let own = find("claude").unwrap_or_else(|| "claude".into());
     let claude = |arguments: &[&str]| {
         let output = Command::new(&own).args(arguments).stdin(Stdio::null()).output();
         output.is_ok_and(|o| o.status.success())

@@ -24,3 +24,4 @@ pub mod tasks;
 pub mod version;
 pub mod web;
 mod words;
+pub mod workers;

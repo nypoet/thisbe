@@ -38,14 +38,15 @@ use crate::settings::Settings;
 use crate::status::{Outcome, prepare};
 use crate::store::{Store, now};
 use crate::tasks::{self, Accept, Level, NewTask, Progress, Reason, Rule};
-use crate::{connect, daemon, inbox, passkeys, repo, runner, sessions, version};
+use crate::workers::Worker;
+use crate::{connect, daemon, inbox, passkeys, repo, runner, sessions, version, workers};
 
 mod meeting;
 use meeting::{Free, Meeting};
 
 const FILE: &str = "web.json";
 const SUGGESTION: &str = "suggestion.json";
-const AGENTS: [Agent; 2] = [Agent::ClaudeCode, Agent::Antigravity];
+const AGENTS: [Agent; 2] = [Agent::Antigravity, Agent::ClaudeCode];
 const PORT: u16 = 8479;
 const MAX_REQUEST: usize = 128 * 1024;
 const UNLOCK_TIME: Duration = Duration::from_secs(15 * 60);
@@ -361,6 +362,7 @@ fn everything(store: &Store) -> Result<Value> {
         }).collect::<Vec<_>>(),
         "tasks": all_tasks(store, &settings)?,
         "agents": agents(),
+        "mcp_command": std::env::current_exe().ok().map(|program| format!("{} mcp", program.display())),
         "suggestion": suggestion(store, &settings),
         "relay": settings.relay.as_ref().map(ToString::to_string),
         "words": settings.private_words.iter().collect::<Vec<_>>(),
@@ -419,14 +421,19 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
         json!({"machine": rule.machine, "person": name(rule.machine), "project": rule.project,
             "share": rule.share, "accept": rule.accept, "send_per_day": rule.send_per_day})
     });
-    let background = settings.tasks.program.is_some();
+    let background = settings.tasks.background.as_ref().map(|worker| {
+        json!({"id": worker.known.as_deref().unwrap_or("other"), "name": worker.name(),
+            "command": worker.command.join(" "), "limited": worker.can_be_limited()})
+    });
+    let workers = workers::found().into_iter();
+    let workers = workers.map(|(id, name, _)| json!({"id": id, "name": name}));
     Ok(json!({
-        "on": settings.tasks.are_taken(),
+        "on": settings.tasks.take,
         "background": background,
-        "program": settings.tasks.program.clone().or_else(runner::find_program),
+        "workers": workers.collect::<Vec<_>>(),
         "send_per_day": tasks::FREE_TASKS_PER_DAY,
         "accept_per_day": tasks::STARTS_PER_DAY,
-        "minutes": if background { settings.tasks.minutes } else { runner::DEFAULT_MINUTES },
+        "minutes": if settings.tasks.minutes > 0 { settings.tasks.minutes } else { runner::DEFAULT_MINUTES },
         "sent": sent.collect::<Vec<_>>(),
         "received": received.collect::<Vec<_>>(),
         "rules": rules.collect::<Vec<_>>(),
@@ -682,10 +689,15 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
         "send-task" => tasks::send_freely(store, &input.id, &input.seal)?,
         "forget-task" => tasks::forget(store, &input.id)?,
         "accept-task" => {
+            let tasks = store.settings()?.tasks;
             let level = input.level.context("choose what your agent may do")?;
             ensure!(
-                level == Level::Session || store.settings()?.tasks.program.is_some(),
-                "working in the background is turned off"
+                match level {
+                    Level::Session => tasks.take,
+                    Level::Edit => tasks.starts_alone(),
+                    Level::Full => tasks.worker().is_some(),
+                },
+                "your settings don't allow that"
             );
             let (_, approver) = unlock()?;
             tasks::accept(store, &approver, &input.id, &input.seal, level)?;
@@ -701,17 +713,21 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             let diff = runner::diff(&store.settings()?, one.context("that task is gone")?)?;
             return Ok(json!({"diff": diff}));
         }
-        "set-tasks" => {
-            let program = match input.name.trim() {
+        "set-tasks" => change(&|s| {
+            s.tasks.take = input.on;
+            Ok(())
+        })?,
+        "set-background" => {
+            let worker = match input.id.as_str() {
                 "" => None,
-                path => Some(runner::check_program(Path::new(path))?),
+                "other" => Some(Worker::other(&input.name)?),
+                known => Some(Worker::known(known)?),
             };
-            change(&|s| {
-                s.tasks.in_session = input.on;
-                s.tasks.program = None;
-                match &program {
-                    Some(program) if input.on => s.tasks.turn_on(program.clone(), input.minutes),
-                    _ => Ok(()),
+            change(&|s| match &worker {
+                Some(worker) => s.tasks.work_in_background(worker.clone(), input.minutes),
+                None => {
+                    s.tasks.background = None;
+                    Ok(())
                 }
             })?;
         }

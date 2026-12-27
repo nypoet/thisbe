@@ -16,12 +16,14 @@ use thisbe::notes::{self, Message, NewDraft};
 use thisbe::settings::{Person, Settings};
 use thisbe::store::{Store, now};
 use thisbe::tasks::{self, Accept, Level, NewTask, Progress, Reason, Received, Rule, Sent};
+use thisbe::workers::Worker;
 use thisbe::{daemon, mcp, runner};
 
 const PASSWORD: &str = "correct horse battery";
 
 /// Does what the real one could do to its copy, and writes down how it was started.
 const AGENT: &str = r#"#!/bin/sh
+[ "$1" = --help ] && { echo "--restricted --strict-mcp-config"; exit; }
 here=$(dirname "$0")
 echo "$@" > "$here/arguments"
 echo "$THISBE_TASK" > "$here/variable"
@@ -128,7 +130,11 @@ impl Machine {
         let program = self.file("agent");
         fs::write(&program, AGENT).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-        self.change(|s| s.tasks.turn_on(program, 1).unwrap());
+        let worker = Worker::known_at("claude-code", &program).unwrap();
+        self.change(|s| {
+            s.tasks.take = true;
+            s.tasks.work_in_background(worker, 1).unwrap();
+        });
     }
 
     fn draft(&self, title: &str, body: &str, alone: bool) -> (String, bool) {
@@ -557,7 +563,7 @@ async fn with_free_sharing_tasks_and_reports_need_no_approval() {
 async fn an_open_session_of_any_agent_can_work_on_an_approved_task() {
     let (alex, sam, network) = two();
     // Nothing is ever started here.
-    sam.change(|s| s.tasks.in_session = true);
+    sam.change(|s| s.tasks.take = true);
     let running = [alex.run(&network), sam.run(&network)];
     let id = alex.send("Fix the readme", "Please add a line.");
     let other = alex.send("Not approved", "text");
@@ -634,5 +640,45 @@ async fn an_open_session_of_any_agent_can_work_on_an_approved_task() {
     let id = alex.send("Too many", "text");
     sam.gets(&id, "the fifth task", |_| true).await;
     assert!(tasks::take_next(&sam.store, &sam.project).unwrap().is_none());
+    running.iter().for_each(tokio::task::JoinHandle::abort);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn any_program_can_work_in_the_background_but_only_on_approved_tasks() {
+    let (alex, sam, network) = two();
+    let program = sam.file("some agent");
+    let script = "#!/bin/sh\necho \"$2\" > prompt.txt\necho All done.\n";
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let worker = Worker::other(&format!("'{}' --work {{task}}", program.display())).unwrap();
+    sam.change(|s| {
+        s.tasks.take = true;
+        s.tasks.work_in_background(worker, 1).unwrap();
+        s.tasks.allow(free(&alex, true));
+    });
+    let running = [alex.run(&network), sam.run(&network)];
+    let id = alex.send("Say hello", "It's \"quoted\"; $(x)");
+    let waiting = sam.gets(&id, "the task", |_| true).await;
+    tokio::time::sleep(PAUSE).await;
+    // Thisbe can't limit it, so being allowed in advance is not enough.
+    assert_eq!(sam.received(&id).unwrap().progress, Progress::Waiting);
+    sam.accept(&id, Level::Edit);
+    sam.gets(&id, "the refusal", |one| {
+        one.progress
+            == Progress::Ended {
+                reason: Reason::Failed,
+            }
+    })
+    .await;
+
+    let id = alex.send("Say hello", &waiting.task.body);
+    sam.gets(&id, "the second task", |_| true).await;
+    sam.accept(&id, Level::Full);
+    let done = sam
+        .gets(&id, "the end", |one| one.progress == Progress::Finished)
+        .await;
+    assert_eq!(done.report.as_deref(), Some("All done."));
+    let prompt = sam.git(&["show", &format!("{}:prompt.txt", done.branch.unwrap())]);
+    assert!(prompt.contains(&waiting.task.body));
     running.iter().for_each(tokio::task::JoinHandle::abort);
 }

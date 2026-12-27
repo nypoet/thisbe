@@ -19,8 +19,8 @@ All notable changes to this project are documented here. The format follows
   `set_summary`.
 - Tasks for each other's agents. Taking them is off by default, and each one needs
   approval unless someone was allowed in advance. Any agent with Thisbe's tools can
-  work on them in an open session, and Claude Code also in the background, in a
-  separate copy of the project.
+  work on them in an open session, and one that you choose also in the background, in
+  a separate copy of the project.
 - Sharing freely: for a person and project you choose, your agents' notes, tasks and
   reports are sent without asking each time.
 - `thisbe` without a command starts everything and opens the page, which guides

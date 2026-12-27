@@ -54,6 +54,7 @@ server.
 | `src/version.rs`, `build.rs` | Which version someone runs |
 | `src/tasks.rs` | Tasks: what is sent, approved and allowed in advance |
 | `src/runner.rs` | Runs received tasks with an agent in a copy of the project |
+| `src/workers.rs` | Which agents can work in the background, and how to start and limit them |
 | `src/service.rs` | Runs Thisbe in the background |
 | `src/web.rs`, `src/web/`, `web/` | The web page |
 | `src/passkeys.rs` | Approving with a fingerprint or security key |
@@ -92,3 +93,15 @@ server.
 
 By contributing, you agree that your contributions are licensed under the
 Apache License 2.0.
+
+## Adding an agent
+
+Thisbe should work the same with every vendor's agent. Anything that needs to know
+the vendor belongs in one of these places, and nowhere else:
+
+- **Hooks**, for status without the agent's help: `src/connect.rs` and
+  `src/sessions.rs`.
+- **Background work:** one entry in `KNOWN` in `src/workers.rs`. Leave `limits` empty
+  unless you tried to break them: reading and writing outside the folder, also
+  through links, running commands, opening web pages, and changing the agent's own
+  settings from inside the project. `scripts/try-antigravity.sh` shows how.

@@ -157,7 +157,7 @@ const added = {};
 function startPane() {
   if (isReady()) return null;
   const step = (done, title, text, ...actions) => h("li", { class: done ? "done" : "" }, h("b", {}, title), done && h("span", { class: "working" }, "Done"),
-    quiet(text), actions.length > 0 && h("div", { class: "actions" }, actions));
+    quiet(...[text].flat()), actions.length > 0 && h("div", { class: "actions" }, actions));
   const { projects, agents, people } = state;
   return {
     from: [projects, agents, people.length, state.suggestion, added],
@@ -170,7 +170,7 @@ function startPane() {
           added[agent.id] = await act("connect-agent", { id: agent.id }).then(({ changes }) => changes.filter((text) => text.startsWith("Could not")).join(" ") || undefined, (error) => error.message);
           refresh();
         }))),
-      agents.length === 0 && step(false, "Connect an agent", "Neither Claude Code nor Antigravity was found on this computer. Install one of them first."),
+      step(false, agents.length ? "Or use another agent" : "Add Thisbe to your agent", ["Any agent that supports MCP works. Add this as an MCP server in its settings: ", h("code", {}, state.mcp_command)]),
       step(people.length > 0, "Connect with someone", people.length ? people.map((person) => person.name).join(", ") : "One of you makes an invite and sends it. The other one uses it.",
         button("Invite someone", () => connect(false), projects.length ? "main" : ""), button("Use an invite", () => connect(true))))],
   };
@@ -191,8 +191,8 @@ function shareProject() {
 const freeFor = (project) => state.tasks.rules.filter((rule) => rule.share && rule.person && rule.project === project).map((rule) => rule.person);
 const tick = (name, label, checked, value) => h("label", { class: "check" }, h("input", { type: "checkbox", name, checked, value }), label);
 const FREE = "Your agents’ notes, tasks and reports go to them at once, without you reading them first. Passwords, keys and your private words are still held back, but other private things could slip through.";
-const starts = () => (state.tasks.background ? STARTS : "Your agent then gets their tasks as soon as you tell it to work on Thisbe tasks, before you have read them. It still asks you what it always asks you.") + (state.tasks.on ? "" : " This only matters once you take tasks, under Tasks in Settings.");
-const STARTS = "Their agents’ tasks then use your subscription. They can only read and change files in a separate copy of the project. If someone broke into their computer, they could start such tasks too.";
+const starts = () => (state.tasks.on && state.tasks.background?.limited ? STARTS : "Your agent then gets their tasks as soon as you tell it to work on Thisbe tasks, before you have read them. It still asks you what it always asks you.") + (state.tasks.on ? "" : " This only matters once you take tasks, under Tasks in Settings.");
+const STARTS = "Their agents’ tasks then start in the background and use your agent’s account. They can only read and change files in a separate copy of the project. If someone broke into their computer, they could start such tasks too.";
 
 function shareFreely(person, rule) {
   const projects = state.projects.map((project) => project.name);
@@ -399,13 +399,16 @@ function taskPane(id) {
         over && h("div", { class: "actions" }, forget("Delete"))];
     }
     if (isWaiting(task)) {
-      const allowed = state.tasks.on && !state.tasks.background && state.tasks.rules.some((rule) => rule.person === task.from && rule.project === task.project && rule.accept);
+      const { background } = state.tasks;
+      const limited = background?.limited;
+      const allowed = state.tasks.on && !limited && state.tasks.rules.some((rule) => rule.person === task.from && rule.project === task.project && rule.accept);
       if (allowed) return [top, tellAgent("You allowed this in advance, up to a number each day."), h("div", { class: "actions" }, end("Decline"))];
+      if (!state.tasks.on) return [top, h("p", {}, "Turn on taking tasks in ", h("a", { href: "#settings" }, "Settings"), " to start it."), h("div", { class: "actions" }, end("Decline"))];
       return [top, form([h("h2", {}, "What may your agent do for this?"),
-        level("session", "Work on it while I watch", "In a session you have open, with any agent that Thisbe is added to. It asks you what it always asks you.", !state.tasks.background),
-        state.tasks.background && [level("edit", "Read and change files in the background", "Only in a separate copy of the project. No commands and no internet.", true),
-          level("full", "Everything my own agent may do, in the background", "Only if you understand every part of the task. It could reach your other files."),
-          quiet(`In the background, it starts Claude Code with your subscription, for at most ${state.tasks.minutes} minutes.`)],
+        level("session", "Work on it while I watch", "In a session you have open, with any agent that Thisbe is added to. It asks you what it always asks you.", !limited),
+        limited && level("edit", `Let ${background.name} read and change files in the background`, "Only in a separate copy of the project. No commands and no internet.", true),
+        background && level("full", `Let ${background.name} do everything it may do, in the background`, "Only if you understand every part of the task. It could reach your other files."),
+        background && quiet(`In the background, it takes at most ${state.tasks.minutes} minutes.`),
         quiet(`${task.from} sees when it started and ended.`),
         approval()], "Start it", async (given) => { await act("accept-task", { ...proof, ...given }); return undefined; }, end("Decline"))];
     }
@@ -844,17 +847,33 @@ divider("list", 315, 200, 720);
 const number = (name, label, value, max) => field(name, label, { type: "number", min: 0, max, value });
 
 function taskSettings() {
-  const { on, background, program, minutes } = state.tasks;
-  const turnOn = () => confirm(on ? "Change how tasks run" : "Take tasks from others",
-    "People you are connected with can then send tasks for your agent. Each one waits for your approval, unless you chose otherwise for someone. An agent you have open can then work on it.",
-    "Save", "set-tasks", { on: true }, [
-      quiet("If you use Claude Code, Thisbe can also start it in the background. Leave this empty if you don’t want that, or use another agent."),
-      ...field("name", "Claude Code’s program", { required: false, value: background || !on ? program ?? "" : "", placeholder: "/home/you/.local/bin/claude" }),
-      ...number("minutes", "Minutes that one task may take in the background", minutes, 480)]);
-  return [h("div", { class: "heading" }, h("h2", {}, "Tasks"), !on && button("Take tasks", turnOn)),
-  h("ul", { class: "rows" }, h("li", {}, h("div", { class: "grow" }, h("b", {}, on ? "Taking tasks" : "Not taking tasks"),
-    quiet(...(background ? ["In a session you have open, or in the background with ", h("code", {}, program), `, up to ${minutes} minutes each.`] : on ? ["In a session you have open."] : ["Tasks from others are refused. You can still send some."]))),
-  on && [button("Change", turnOn), button("Turn off", () => confirm("Stop taking tasks?", "A task that is running stops.", "Turn off", "set-tasks", { on: false }))]))];
+  const { on, background, minutes, workers } = state.tasks;
+  const take = () => confirm("Take tasks from others?",
+    "People you are connected with can then send tasks for your agent. Each one waits for your approval, unless you chose otherwise for someone. Any agent that Thisbe is added to can work on them in a session you have open.",
+    "Take tasks", "set-tasks", { on: true });
+  const choose = () => {
+    const command = h("div", {}, field("name", "Its command", { value: background?.id === "other" ? background.command : "", placeholder: "some-agent --print {task}" }),
+      quiet("As you would type it to give the agent one task without questions. {task} is where the task goes. Without it, the agent gets the task as standard input."));
+    const select = h("select", { id: "worker", name: "id", onchange: () => fit() },
+      [...workers, { id: "other", name: "Another agent" }].map(({ id, name }) => h("option", { value: id, selected: background?.id === id }, name)));
+    const fit = () => {
+      command.hidden = select.value !== "other";
+      command.querySelector("input").disabled = command.hidden;
+    };
+    fit();
+    confirm("Work in the background", "Thisbe then starts this agent for a task when you say so, in a separate copy of the project, and you don’t have to watch.",
+      "Save", "set-background", {}, [h("label", { for: "worker" }, "Agent"), select, command,
+        number("minutes", "Most minutes for one task", minutes, 480)]);
+  };
+  const limits = background && (background.limited ? "Can be kept to reading and changing files." : "Thisbe can’t limit it, so it only works on tasks that you approve one by one.");
+  return [h("h2", {}, "Tasks"), h("ul", { class: "rows" },
+    h("li", {}, h("div", { class: "grow" }, h("b", {}, on ? "Taking tasks" : "Not taking tasks"),
+      quiet(on ? "Any agent you have open can work on them." : "Tasks from others are refused. You can still send some.")),
+    on ? button("Turn off", () => confirm("Stop taking tasks?", "A task that is running stops.", "Turn off", "set-tasks", { on: false })) : button("Take tasks", take)),
+    on && h("li", {}, h("div", { class: "grow" }, h("b", {}, "In the background"),
+      quiet(background ? `${background.name}, up to ${minutes} minutes for each task. ${limits}` : "Off. Thisbe can also start an agent for you, so that you don’t have to watch.")),
+    button(background ? "Change" : "Choose an agent", choose),
+    background && button("Turn off", () => confirm("Stop working in the background?", "A task that is running stops.", "Turn off", "set-background", { id: "" }))))];
 }
 
 function settingsPage() {

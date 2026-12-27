@@ -46,8 +46,9 @@ otherwise.
 - **What you approve or merge.** A task with "everything your own agent may do"
   can reach whatever your agent can. Read the changes from any task before you run
   or merge them: tests, build files and agent settings can contain commands.
-- **Mistakes in Claude Code's own limits.** Thisbe starts it in its restricted
-  mode and relies on that to keep it inside the copy.
+- **Mistakes in an agent's own limits.** For background work within limits, Thisbe
+  relies on the agent's own restricted mode to keep it inside the copy. It only offers
+  this for agents where those limits were tried.
 - **An agent that changes Thisbe's files.** It could reset the count behind a
   daily limit, though not the limit itself or who is allowed.
 - **An agent that controls your browser.** While a tab of the web page is
