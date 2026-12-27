@@ -12,7 +12,9 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::sync::{Semaphore, watch};
 use tokio::time::{sleep, timeout};
 
-use super::{Ask, MAX_REQUEST, Refusal, Reply, ask_murmur, count, own_models, request, uncount};
+use super::{
+    Ask, Lend, MAX_REQUEST, PrivateRequest, Refusal, Reply, ask_murmur, count, own_models, request, uncount,
+};
 use crate::daemon::Current;
 use crate::network::{receive, send};
 use crate::settings::Person;
@@ -52,21 +54,27 @@ pub(crate) async fn keep_working(working: Working, mut current: watch::Receiver<
     }
 }
 
-/// Why this machine may not use a model now, if so. Asked again all the time while it is used.
-fn refusal(now: &Current, machine: &EndpointId, ask: &Ask) -> Option<Refusal> {
-    let Some(lent) = now.models.lent(machine, &ask.project) else {
-        return Some(Refusal::ProjectOff);
-    };
-    if now.people.with_machine(machine).is_none() || !now.projects.contains(&ask.project) {
-        Some(Refusal::ProjectOff)
+/// Checked again while the request is running and just before it goes to Murmur.
+fn permission<'a>(
+    now: &'a Current,
+    machine: &EndpointId,
+    ask: &Ask,
+) -> Result<(&'a Person, &'a Lend), Refusal> {
+    let person = now.people.with_machine(machine).ok_or(Refusal::ProjectOff)?;
+    let lent = now
+        .models
+        .lent(machine, &ask.project)
+        .ok_or(Refusal::ProjectOff)?;
+    if !now.projects.contains(&ask.project) {
+        Err(Refusal::ProjectOff)
     } else if !lent.models.contains(ask.model()) {
-        Some(Refusal::ModelOff)
+        Err(Refusal::ModelOff)
     } else if now.paused {
-        Some(Refusal::Paused)
+        Err(Refusal::Paused)
     } else if !lent.is_open() {
-        Some(Refusal::OutsideHours)
+        Err(Refusal::OutsideHours)
     } else {
-        None
+        Ok((person, lent))
     }
 }
 
@@ -88,17 +96,15 @@ impl Lender {
         let machine = connection.remote_id();
         let mut current = self.current.clone();
 
-        let refused = refusal(&current.borrow(), &machine, &ask);
-        let person = current.borrow().people.with_machine(&machine).cloned();
-        let result = match (refused, person) {
-            (Some(refusal), _) => Err(refusal),
-            (None, None) => Err(Refusal::ProjectOff),
-            (None, Some(person)) => match request::clean(std::mem::take(&mut ask.body)) {
+        let refused = permission(&current.borrow(), &machine, &ask).err();
+        let result = match refused {
+            Some(refusal) => Err(refusal),
+            None => match request::clean(std::mem::take(&mut ask.body)) {
                 Err(refusal) => Err(refusal),
                 Ok(body) => {
                     ask.body = body;
                     let taken_back = async {
-                        while refusal(&current.borrow_and_update(), &machine, &ask).is_none() {
+                        while permission(&current.borrow_and_update(), &machine, &ask).is_ok() {
                             // Also without news, because of the hours.
                             if let Ok(Err(_)) = timeout(PATIENCE, current.changed()).await {
                                 return;
@@ -106,7 +112,7 @@ impl Lender {
                         }
                     };
                     tokio::select! {
-                        result = self.pass_on(&person, &ask, &mut answer) => result?,
+                        result = self.pass_on(&machine, &ask, &mut answer) => result?,
                         _ = connection.closed() => return Ok(()),
                         // Without an ending, so that a part never looks like the whole answer.
                         () = taken_back => return Ok(()),
@@ -126,28 +132,35 @@ impl Lender {
 
     async fn pass_on(
         &self,
-        person: &Person,
+        machine: &EndpointId,
         ask: &Ask,
         answer: &mut SendStream,
     ) -> Result<Result<(), Refusal>> {
         let Ok(_permit) = self.running.try_acquire() else {
             return Ok(Err(Refusal::OwnerBusy));
         };
-        let models = self.current.borrow().models.clone();
         // Asked right before, because another version may have been started since.
-        let port = models.port();
-        if !own_models(port).await.is_ok_and(|own| own.contains(ask.model())) {
+        let port = self.current.borrow().models.port();
+        let Ok(own) = own_models(port).await else {
+            return Ok(Err(Refusal::Unavailable));
+        };
+        let now = self.current.borrow().clone();
+        let (person, lent) = match permission(&now, machine, ask) {
+            Ok(allowed) => allowed,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if now.models.port() != port || !own.contains(ask.model()) {
             return Ok(Err(Refusal::Unavailable));
         }
-        let limit = models
-            .lent(&person.machine, &ask.project)
-            .map_or(1, |lent| lent.per_day);
-        if !count(&self.store, true, person, ask, limit)? {
+        if !count(&self.store, true, person, ask, lent.per_day)? {
             return Ok(Err(Refusal::LimitReached));
         }
-        let name = utf8_percent_encode(&person.name, NON_ALPHANUMERIC).to_string();
-        let body = serde_json::to_vec(&ask.body)?;
-        let sent = ask_murmur(port, "/v1/chat/completions", Some((body, &name))).await;
+        let chat = PrivateRequest {
+            person: utf8_percent_encode(&person.name, NON_ALPHANUMERIC).to_string(),
+            body: serde_json::to_vec(&ask.body)?,
+            available: lent.models.intersection(&own).count(),
+        };
+        let sent = ask_murmur(port, "/v1/chat/completions", Some(chat)).await;
         let mut given = match sent {
             Ok(given) if given.status().is_success() => given,
             other => {

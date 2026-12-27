@@ -326,6 +326,8 @@ async fn a_lent_model_answers_and_only_what_is_needed_is_sent() {
     let (headers, body) = pair.murmur.asked.lock().unwrap().pop().unwrap();
     assert_eq!(headers["x-murmur-private"], "1");
     assert_eq!(headers["x-murmur-peer"], "Alex");
+    assert_eq!(headers["x-murmur-peer-nodes"], "1");
+    assert_eq!(headers["x-murmur-peer-models"], "4");
     let expected = json!({"model": "gpu/fast", "stream": true,
         "messages": [{"role": "user", "content": "a question"}]});
     assert_eq!(body, expected);
@@ -344,6 +346,57 @@ async fn a_lent_model_answers_and_only_what_is_needed_is_sent() {
             assert!(found.stdout.is_empty(), "{found:?}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_counts_only_working_models_lent_to_this_machine_for_this_project() {
+    let pair = Pair::new().await;
+    let alex = pair.asker.id();
+    let other = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    pair.owner.approve(|s| {
+        let private = pair.owner.project.with_file_name("private");
+        s.projects.add("other", &private).unwrap();
+        s.people
+            .add(Person::new("Alex".into(), other, String::new()))
+            .unwrap();
+        for (machine, project, model) in [(other, "murmur", "gpu/busy"), (alex, "other", "gpu/broken")] {
+            s.models
+                .lend(Lend {
+                    machine,
+                    project: project.into(),
+                    models: BTreeSet::from([model.into()]),
+                    per_day: 0,
+                    hours: None,
+                })
+                .unwrap();
+        }
+    });
+    pair.owner
+        .lend(&pair.asker, &["gpu/fast", "gpu/slow", "gpu/gone"], 0);
+    pair.asker.borrow(&pair.owner, true);
+    pair.wait("two working models", async || {
+        pair.models()
+            .await
+            .iter()
+            .filter(|m| m["available"] == true)
+            .count()
+            == 2
+    })
+    .await;
+    let check = async |count: &str| {
+        let answer = pair.ask("gpu/fast", "hi").await;
+        assert_eq!(answer.status(), 200);
+        assert!(!answer.headers().contains_key("x-murmur-peer-models"));
+        assert_eq!(answer.text().await.unwrap(), PARTS.concat());
+        let (headers, _) = pair.murmur.asked.lock().unwrap().pop().unwrap();
+        assert_eq!(headers["x-murmur-peer-nodes"], "1");
+        assert_eq!(headers["x-murmur-peer-models"], count);
+    };
+    check("2").await;
+    pair.owner.lend(&pair.asker, &["gpu/fast"], 0);
+    pair.wait("a smaller grant", async || pair.models().await.len() == 1)
+        .await;
+    check("1").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
