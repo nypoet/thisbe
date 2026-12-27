@@ -227,6 +227,26 @@ The sender learns whether it finished. They see your agent's report once you app
 it, or at once if you share freely with them. A report from an agent that worked in
 the background with everything allowed always waits for you.
 
+### Models
+
+People can use the models on each other's own computers through
+[Murmur](https://github.com/mariobx/Murmur), which has to support it. Everything is
+off until both of you allow it under Settings, for each project:
+
+- **The owner** ticks which models someone may use, with a daily limit and, if you
+  like, certain hours. Their own work goes first, and "Pause sharing" or
+  `thisbe models pause` ends every use at once.
+- **The asker** lets a project use them, and ticks which ones Murmur may choose by
+  itself. The others have to be named. Text and code from that project may then go to
+  the owner's computer.
+
+Requests with a password, key or private word in them are not sent. Neither side's
+Thisbe saves the text, only daily counts, and the owner's Murmur gets nothing unless
+it says that it doesn't save it either. Only models on your own computers can be
+shared: Thisbe never offers hosted ones, subscriptions or keys.
+
+Programs on this computer find the service through `models.json` in Thisbe's folder.
+
 ### Agents
 
 Thisbe doesn't depend on one vendor. These parts differ between agents:

@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result, ensure};
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -109,10 +109,13 @@ impl PrivateWords {
             let wanted = squash(private);
             (0..parts.len()).any(|start| {
                 let mut joined = String::new();
-                parts[start..].iter().any(|part| {
+                for part in &parts[start..] {
                     joined.push_str(part);
-                    joined == wanted
-                })
+                    if joined.len() >= wanted.len() {
+                        break;
+                    }
+                }
+                joined == wanted
             })
         })
     }
@@ -191,12 +194,48 @@ static LONG_WORD: LazyLock<Regex> =
 
 /// Everything in `text` that looks like a secret and has not been marked as a false alarm.
 pub fn scan(text: &str, allowed: &Allowed) -> Vec<Finding> {
-    let mut findings = find(text);
+    let mut findings = find(text, is_worth_reporting);
     findings.retain(|f| !allowed.contains(f));
     findings
 }
 
-fn find(text: &str) -> Vec<Finding> {
+/// Like [`scan`], for text that is mostly code, where `token = next_token()` is no secret.
+pub(crate) fn scan_code(text: &str, allowed: &Allowed) -> Vec<Finding> {
+    let mut findings = find(text, |c| is_worth_reporting(c) && is_written_out(c));
+    findings.retain(|f| !allowed.contains(f));
+    findings
+}
+
+/// Whether the value itself is there, and not a name or call that stands for it.
+fn is_written_out(assignment: &Captures) -> bool {
+    let Some(value) = assignment.get(4) else {
+        return true;
+    };
+    let value = value.as_str();
+    if value.contains(['(', ')', '[', ']', '{', '}', '<', '>', '&', '$']) || value.contains("::") {
+        return false;
+    }
+    // As in a settings file: `DB_PASSWORD=swordfish`.
+    let name = assignment[0].split(['=', ':', ' ']).next().unwrap_or_default();
+    let constant = &assignment[1] == "=" && !name.chars().any(char::is_lowercase);
+    constant || (value.contains(|c: char| c.is_ascii_digit()) && value.contains(char::is_alphabetic))
+}
+
+fn is_worth_reporting(assignment: &Captures) -> bool {
+    let value = assignment.get(2).or_else(|| assignment.get(3));
+    let value = value
+        .or_else(|| assignment.get(4))
+        .expect("one alternative matched");
+    // "token: expired" is ordinary writing, so without `=` or quotes the value must look odd.
+    let certain = assignment[1].contains('=') || assignment.get(4).is_none();
+    let odd = value
+        .as_str()
+        .chars()
+        .any(|ch| !ch.is_alphabetic() && !".-_)/".contains(ch));
+    (certain || odd) && !PLACEHOLDER.is_match(value.as_str())
+}
+
+fn find(text: &str, counts: impl Fn(&Captures) -> bool) -> Vec<Finding> {
     let mut found: Vec<Finding> = Vec::new();
     let mut add = |kind, m: regex::Match| {
         // Rules overlap; the first and most specific one names the finding.
@@ -216,21 +255,9 @@ fn find(text: &str) -> Vec<Finding> {
             add(rule.kind, c.get(1).or_else(|| c.get(0)).expect("whole match"));
         }
     }
-    for c in ASSIGNMENT.captures_iter(text) {
-        let value = c
-            .get(2)
-            .or_else(|| c.get(3))
-            .or_else(|| c.get(4))
-            .expect("one alternative matched");
-        // "token: expired" is ordinary writing, so without `=` or quotes the value must look odd.
-        let certain = c[1].contains('=') || c.get(4).is_none();
-        let odd = value
-            .as_str()
-            .chars()
-            .any(|ch| !ch.is_alphabetic() && !".-_)/".contains(ch));
-        if (certain || odd) && !PLACEHOLDER.is_match(value.as_str()) {
-            add("password or key", value);
-        }
+    for c in ASSIGNMENT.captures_iter(text).filter(counts) {
+        let value = c.get(2).or_else(|| c.get(3)).or_else(|| c.get(4));
+        add("password or key", value.expect("one alternative matched"));
     }
     for m in LONG_WORD.find_iter(text) {
         if looks_random(m.as_str()) {
@@ -248,7 +275,9 @@ fn looks_random(word: &str) -> bool {
         return false;
     }
     if word.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return word.len() >= 32 && entropy(word) >= 3.0;
+        // A git commit. A password of this form is still found if its name is beside it.
+        let commit = word.len() == 40 && !word.contains(|c: char| c.is_ascii_uppercase());
+        return !commit && word.len() >= 32 && entropy(word) >= 3.0;
     }
     entropy(word) >= 3.5
 }

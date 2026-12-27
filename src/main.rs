@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use iroh::RelayUrl;
 use thisbe::approval::{Approver, MIN_PASSWORD_CHARS, Owner};
+use thisbe::models::{self, State};
 use thisbe::network::Network;
 use thisbe::notes::{self, Content, Listed, NewDraft};
 use thisbe::pairing::{self, Invite, Me, Meet};
@@ -73,6 +74,11 @@ enum Commands {
     Join {
         /// The invite, starting with "thisbe1"
         invite: String,
+    },
+    /// See which models are shared, or pause sharing yours
+    Models {
+        #[command(subcommand)]
+        command: Option<ModelsCommand>,
     },
     /// See or remove connected people
     #[command(subcommand)]
@@ -164,6 +170,14 @@ enum NotesCommand {
     Hide { id: String },
     /// Let your agents see a hidden note again
     Unhide { id: String },
+}
+
+#[derive(Subcommand)]
+enum ModelsCommand {
+    /// Let nobody else use your models for now, and end requests that are running
+    Pause,
+    /// End the pause
+    Resume,
 }
 
 #[derive(Subcommand)]
@@ -277,6 +291,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Notes { command } => manage_notes(&store, command.unwrap_or(NotesCommand::List))?,
         Commands::Invite => pair(&store, None)?,
         Commands::Join { invite } => pair(&store, Some(Invite::parse(&invite)?))?,
+        Commands::Models { command: None } => show_models(&store)?,
+        Commands::Models {
+            command: Some(command),
+        } => {
+            store.owner()?;
+            let pause = matches!(command, ModelsCommand::Pause);
+            models::pause(&store, pause)?;
+            match pause {
+                true => say!("Paused. Nobody else can use your models until you run `thisbe models resume`."),
+                false => say!("People can use the models that you allowed again."),
+            }
+        }
         Commands::People(PeopleCommand::List) => {
             let settings = store.settings()?;
             for person in settings.people.iter() {
@@ -1027,6 +1053,52 @@ fn ago(seconds: u64) -> String {
         3600..86400 => format!("{} h ago", seconds / 3600),
         _ => format!("{} days ago", seconds / 86400),
     }
+}
+
+fn show_models(store: &Store) -> Result<()> {
+    let settings = store.settings()?;
+    if models::is_paused(store) {
+        say!("Sharing your models is paused. `thisbe models resume` ends that.");
+    }
+    let mut lines = Vec::new();
+    for person in settings.people.iter() {
+        let lent = settings
+            .models
+            .lend
+            .iter()
+            .filter(|one| one.machine == person.machine);
+        for one in lent {
+            let names: Vec<_> = one.models.iter().map(String::as_str).collect();
+            lines.push(format!(
+                "{} may use yours for {}: {}",
+                person.name,
+                one.project,
+                names.join(", ")
+            ));
+        }
+        for offer in inbox::latest(store, &person.machine)?.models {
+            let used = settings
+                .models
+                .borrowed(&person.machine, &offer.project)
+                .is_some();
+            let state = match offer.state {
+                State::Ready => "",
+                State::Paused => " (paused)",
+                State::Unavailable => " (not available now)",
+            };
+            let how = if used { "You use" } else { "You could use" };
+            lines.push(format!(
+                "{how} {}’s {} for {}{state}",
+                person.name, offer.model, offer.project
+            ));
+        }
+    }
+    lines.iter().for_each(|line| say!("{line}"));
+    say_if_empty(
+        lines.iter(),
+        "No models are shared. Choose some under Settings in `thisbe web`.",
+    );
+    Ok(())
 }
 
 fn say_if_empty<T>(mut items: impl Iterator<Item = T>, text: &str) {

@@ -4,7 +4,7 @@
 //! again every second, so removing a person or project takes effect without a restart. If they can't be
 //! read or were changed without approval, everything stops.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -19,6 +19,8 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::approval::Signed;
 use crate::inbox::{self, MAX_SESSIONS, ReceivedStatus};
+use crate::models::lend::{Lender, Working, keep_working};
+use crate::models::{self, ModelSettings, Offer};
 use crate::network::{Network, receive, send};
 use crate::notes::{self, Message, OutgoingNote};
 use crate::repo;
@@ -37,6 +39,8 @@ pub const PROTOCOL: &[u8] = b"thisbe/status/1";
 pub const NOTES_PROTOCOL: &[u8] = b"thisbe/notes/2";
 /// Only used by machines that know about tasks; others refuse the connection.
 pub const TASKS_PROTOCOL: &[u8] = b"thisbe/tasks/1";
+/// One connection for each request to a shared model.
+pub const MODELS_PROTOCOL: &[u8] = b"thisbe/models/1";
 const MAX_MESSAGE: usize = 512 * 1024;
 const MAX_NOTE_MESSAGE: usize = 128 * 1024;
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
@@ -56,6 +60,8 @@ const REPO_GAP: Duration = Duration::from_secs(5);
 struct Outgoing {
     version: &'static Version,
     sessions: Vec<OutgoingStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    models: Vec<Offer>,
 }
 
 #[derive(Deserialize)]
@@ -64,14 +70,23 @@ struct IncomingMessage {
     #[serde(default)]
     version: Option<Version>,
     sessions: Vec<ReceivedStatus>,
+    #[serde(default)]
+    models: Vec<Offer>,
 }
 
 /// What may be sent right now, and to whom.
 #[derive(Clone, Default)]
-struct Current {
+pub(crate) struct Current {
     /// Goes up when something other than a time changed.
     version: u64,
-    people: People,
+    pub people: People,
+    /// The names of the shared projects.
+    pub projects: Vec<String>,
+    pub models: ModelSettings,
+    /// Whether the use of this computer's models is paused.
+    pub paused: bool,
+    /// The models of this computer's owner that work now.
+    working: BTreeSet<String>,
     sessions: Vec<OutgoingStatus>,
     notes: Arc<Vec<OutgoingNote>>,
     tasks: Vec<(EndpointId, tasks::Message)>,
@@ -112,9 +127,11 @@ pub async fn run(store: Store, network: Network, stop: impl Future<Output = ()>)
     };
     let (publish, current) = watch::channel(Arc::new(first));
     let open = Mutex::new(None);
+    let working = Working::default();
     let result = tokio::select! {
         () = &mut stop => Ok(()),
-        result = keep_current(store.clone(), publish) => result,
+        result = keep_current(store.clone(), publish, working.clone()) => result,
+        () = keep_working(working.clone(), current.clone()) => Ok(()),
         result = share(&store, &network, &open, current.clone()) => result,
         () = sync_with_repo(store.clone(), current.clone()) => Ok(()),
         () = runner::run(store.clone()) => Ok(()),
@@ -138,19 +155,23 @@ async fn share(
         let relay = current.borrow().relay.clone();
         let network = network.with_relay(relay.clone());
         let endpoint = network
-            .endpoint(store.machine_key()?, &[PROTOCOL, NOTES_PROTOCOL, TASKS_PROTOCOL])
+            .endpoint(
+                store.machine_key()?,
+                &[PROTOCOL, NOTES_PROTOCOL, TASKS_PROTOCOL, MODELS_PROTOCOL],
+            )
             .await?;
         *open.lock().unwrap_or_else(PoisonError::into_inner) = Some(endpoint.clone());
         tokio::select! {
             () = send_to_everyone(endpoint.clone(), current.clone()) => return Ok(()),
             () = accept_everyone(store.clone(), endpoint.clone(), current.clone()) => return Ok(()),
+            () = models::borrow::serve(store.clone(), endpoint.clone(), current.clone()) => return Ok(()),
             changed = async { current.wait_for(|c| c.relay != relay).await.map(drop) } => changed?,
         }
         endpoint.close().await;
     }
 }
 
-async fn keep_current(store: Store, publish: watch::Sender<Arc<Current>>) -> Result<()> {
+async fn keep_current(store: Store, publish: watch::Sender<Arc<Current>>, working: Working) -> Result<()> {
     let mut last_check: Check = None;
     let mut last_content = String::new();
     let mut last_error = String::new();
@@ -159,8 +180,10 @@ async fn keep_current(store: Store, publish: watch::Sender<Arc<Current>>) -> Res
         let store = store.clone();
         let previous = last_check.take();
         let tidy = last_tidy.elapsed() > Duration::from_secs(3600);
+        let working = working.lock().unwrap_or_else(PoisonError::into_inner).clone();
         // Reading files and running git would block the network tasks.
-        let (check, result) = tokio::task::spawn_blocking(move || look(&store, previous, tidy)).await?;
+        let (check, result) =
+            tokio::task::spawn_blocking(move || look(&store, previous, tidy, working)).await?;
         last_check = check;
         if tidy {
             last_tidy = Instant::now();
@@ -213,7 +236,12 @@ pub fn tidy_all(store: &Store, settings: &Settings) -> Result<()> {
 }
 
 /// Works out what may be sent, or `None` if nothing can have changed since the last check.
-fn look(store: &Store, previous: Check, tidy: bool) -> (Check, Result<Option<Current>>) {
+fn look(
+    store: &Store,
+    previous: Check,
+    tidy: bool,
+    working: BTreeSet<String>,
+) -> (Check, Result<Option<Current>>) {
     let read = || -> Result<_> { Ok((store.settings()?, sessions::reports(store)?)) };
     let (settings, reports) = match read() {
         Ok(read) => read,
@@ -223,7 +251,11 @@ fn look(store: &Store, previous: Check, tidy: bool) -> (Check, Result<Option<Cur
         eprintln!("Could not delete old data: {error:#}");
     }
     let for_notes = format!("{settings:?}{:?}", notes::last_change(store));
-    let everything = format!("{for_notes}{reports:?}{:?}", tasks::last_change(store));
+    let paused = models::is_paused(store);
+    let everything = format!(
+        "{for_notes}{reports:?}{:?}{paused}{working:?}",
+        tasks::last_change(store)
+    );
     if let Some(seen) = &previous
         && seen.everything == everything
         && seen.at.elapsed() < FULL_CHECK
@@ -246,6 +278,10 @@ fn look(store: &Store, previous: Check, tidy: bool) -> (Check, Result<Option<Cur
         tasks,
         sessions: shareable(&settings, &reports),
         people: settings.people,
+        projects: settings.projects.iter().map(|p| p.name.clone()).collect(),
+        models: settings.models,
+        paused,
+        working,
         notes: notes.clone(),
         key_changes: settings.key_changes,
         relay: settings.relay,
@@ -276,7 +312,10 @@ fn without_times(current: &Current) -> Result<String> {
     for session in value.as_array_mut().into_iter().flatten() {
         session["updated_at"] = 0.into();
     }
-    Ok(format!("{:?}{value}", current.people))
+    Ok(format!(
+        "{:?}{:?}{:?}{}{:?}{value}",
+        current.people, current.projects, current.models, current.paused, current.working
+    ))
 }
 
 /// Syncs notes through the person's git repository, if they chose one.
@@ -391,6 +430,7 @@ async fn send_updates(
         let mut message = Outgoing {
             version: version::this(),
             sessions: now.sessions.clone(),
+            models: models::offers(&now.models, machine, now.paused, &now.working),
         };
         while serde_json::to_vec(&message)?.len() > MAX_MESSAGE {
             message.sessions.pop();
@@ -487,6 +527,7 @@ type Open = Arc<Mutex<HashMap<(EndpointId, Vec<u8>), Connection>>>;
 async fn accept_everyone(store: Store, endpoint: Endpoint, current: watch::Receiver<Arc<Current>>) {
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     let open = Open::default();
+    let lender = Arc::new(Lender::new(store.clone(), current.clone()));
     let mut tasks = JoinSet::new();
     while let Some(incoming) = endpoint.accept().await {
         while tasks.try_join_next().is_some() {}
@@ -495,10 +536,16 @@ async fn accept_everyone(store: Store, endpoint: Endpoint, current: watch::Recei
             continue;
         };
         let (store, current, open) = (store.clone(), current.clone(), open.clone());
+        let lender = lender.clone();
         tasks.spawn(async move {
             let accepted = accept(incoming, &current).await;
             drop(permit);
             if let Ok(connection) = accepted {
+                if connection.alpn() == MODELS_PROTOCOL {
+                    let result = lender.answer(&connection).await;
+                    connection.close(u32::from(result.is_err()).into(), b"");
+                    return;
+                }
                 let key = (connection.remote_id(), connection.alpn().to_vec());
                 let connections = || open.lock().unwrap_or_else(PoisonError::into_inner);
                 // The limits on messages are per connection, so a new one replaces the old one.
@@ -528,8 +575,9 @@ async fn accept(incoming: Incoming, current: &watch::Receiver<Arc<Current>>) -> 
         bail!("unknown machine");
     }
     // One message at a time, and no other kind of stream.
-    connection.set_max_concurrent_uni_streams(1u32.into());
-    connection.set_max_concurrent_bi_streams(0u32.into());
+    let asks = connection.alpn() == MODELS_PROTOCOL;
+    connection.set_max_concurrent_uni_streams(u32::from(!asks).into());
+    connection.set_max_concurrent_bi_streams(u32::from(asks).into());
     Ok(connection)
 }
 
@@ -569,7 +617,13 @@ async fn receive_updates(
             tokio::task::spawn_blocking(move || {
                 // Two connections from one machine must not mix their writes.
                 let _lock = store.lock("inbox")?;
-                inbox::save(&store, &machine, message.version, message.sessions)
+                inbox::save(
+                    &store,
+                    &machine,
+                    message.version,
+                    message.sessions,
+                    message.models,
+                )
             })
             .await??;
             RECEIVE_GAP

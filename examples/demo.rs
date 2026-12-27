@@ -13,6 +13,7 @@ use anyhow::{Context, Result, ensure};
 use iroh::SecretKey;
 use serde_json::json;
 use thisbe::approval::{Approver, Owner, Purpose};
+use thisbe::models::{Offer, State};
 use thisbe::notes::{self, Content, Message, NewDraft, Note};
 use thisbe::sessions::{self, Agent};
 use thisbe::settings::Person;
@@ -53,11 +54,21 @@ fn main() -> Result<()> {
     let summary = "Correct watering times after the clocks change";
     let files = ["src/schedule.rs", "tests/schedule.rs"];
     let status = session("Claude Code", "fix/watering-times", "working", summary, &files, 0);
+    let offer = |model: &str, state| Offer {
+        project: "garden-planner".into(),
+        model: model.into(),
+        state,
+    };
+    let offers = vec![
+        offer("gaming-pc/qwen3:8b", State::Ready),
+        offer("laptop/phi4-mini", State::Unavailable),
+    ];
     inbox::save(
         &store,
         &sam.machine,
         Some(version::this().clone()),
         serde_json::from_value(status)?,
+        offers,
     )?;
     let status = session(
         "Antigravity",
@@ -72,6 +83,7 @@ fn main() -> Result<()> {
         &robin.machine,
         Some(version::this().clone()),
         serde_json::from_value(status)?,
+        Vec::new(),
     )?;
     let input = json!({"hook_event_name": "UserPromptSubmit", "session_id": "demo", "cwd": project});
     sessions::hook(&store, Agent::ClaudeCode, &input.to_string())?;

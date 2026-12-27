@@ -33,6 +33,8 @@ otherwise.
 | A connected person, or someone who broke into their machine, sends a harmful task | Tasks are refused until you turn them on. Each one needs your signed approval, unless you allowed that person in advance for a project and a number per day. Then an agent in the background can only read and change files in a copy, without commands or internet, and one in your open session asks you what it always asks |
 | A task leaves something behind that harms you later | The changes are committed to their own branch without running hooks, and the copy is deleted. Nothing is merged |
 | Agents keep each other busy | An agent can't send notes or tasks alone unless you share freely, there are daily limits unless you turn off the ones for tasks, and nothing is sent alone while a received task runs in the background |
+| Someone uses your models without permission | Each person, project and model needs your signed approval, which is checked for every request and while it runs. Requests are rebuilt from a fixed list of fields, with text only |
+| Your project's text goes to someone's model by mistake | The project has to be allowed first, a request without a known project is refused, and the same scan runs before anything is sent. Thisbe never saves the text |
 | An agent changes or removes a note you approved | Notes that are shared freely are signed with the machine's key, which never replaces your approval |
 | Someone watches the network or runs a relay | Contents are encrypted end to end |
 
@@ -54,6 +56,12 @@ otherwise.
 - **An agent that controls your browser.** While a tab of the web page is
   unlocked, an agent that can click in that browser can approve things there.
   Lock it first, or use a fingerprint, which needs your touch every time.
+- **The owner of a model you use.** They could read the text while their computer
+  works on it. That their Murmur doesn't save it is what it says, not something
+  Thisbe can check.
+- **An agent that names the wrong project.** For shared models, Thisbe believes the
+  folder that a program on your computer gives. One that gives the folder of an allowed
+  project could send text from another.
 - **Secrets the scan doesn't recognise.** The scan catches common mistakes only.
 - **People you connected with.** They can keep, copy or pass on what they
   receive, and their agent may send it to their AI provider.

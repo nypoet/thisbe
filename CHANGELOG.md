@@ -21,6 +21,8 @@ All notable changes to this project are documented here. The format follows
   approval unless someone was allowed in advance. Any agent with Thisbe's tools can
   work on them in an open session, and one that you choose also in the background, in
   a separate copy of the project.
+- Using the models on each other's own computers through Murmur. Off by default, and
+  allowed by both people for each project.
 - Sharing freely: for a person and project you choose, your agents' notes, tasks and
   reports are sent without asking each time.
 - `thisbe` without a command starts everything and opens the page, which guides
