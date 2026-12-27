@@ -20,7 +20,7 @@ use hyper::client::conn::http1;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use iroh::EndpointId;
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use jiff::civil::date;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -145,7 +145,7 @@ impl Lend {
     }
 
     fn is_open(&self) -> bool {
-        self.is_open_at(Zoned::now().hour())
+        self.is_open_at(ZonedDateTime::now().hour())
     }
 }
 
@@ -308,7 +308,7 @@ pub struct Used {
 
 /// The number of today's date, by this computer's clock.
 fn today() -> i64 {
-    let since = Zoned::now().date().duration_since(date(2000, 1, 1));
+    let since = ZonedDateTime::now().date().duration_since(date(2000, 1, 1));
     since.as_hours() / 24
 }
 
