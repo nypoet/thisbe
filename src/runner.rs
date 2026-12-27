@@ -117,7 +117,11 @@ async fn work(store: &Store, one: Received, level: Level) -> Result<()> {
                 }
             }
             Ok(())
-        })
+        })?;
+        match level {
+            Level::Edit => tasks::share_report(store, &id),
+            Level::Full | Level::Session => Ok(()),
+        }
     })
     .await
 }
@@ -201,7 +205,7 @@ fn arguments(level: Level) -> Vec<OsString> {
     ];
     let own: &[&str] = match level {
         Level::Edit => &edit,
-        Level::Full => &[],
+        Level::Full | Level::Session => &[],
     };
     ["--print", "--output-format", "json"]
         .iter()
@@ -434,7 +438,7 @@ fn clean_up(store: &Store) -> Result<()> {
     }
     let settings = store.settings()?;
     for one in tasks::all_received(store)? {
-        if one.progress != Progress::Working {
+        if !tasks::runs_alone(&one) {
             continue;
         }
         tasks::change_received(store, &one.task.id, |one| {

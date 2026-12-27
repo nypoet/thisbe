@@ -10,13 +10,14 @@
 <body>
   <header>
     <a class="name" href="#notes"><img src="/logo.svg" alt="" width="26" height="26">Thisbe</a>
-    <nav aria-label="Main">
+    <nav aria-label="Main" id="nav" hidden>
       <a href="#notes">Notes</a>
       <a href="#settings">Settings</a>
       <button type="button" class="button" id="lock" hidden></button>
     </nav>
   </header>
   <p id="problem" role="alert" hidden></p>
+  <main id="welcome" hidden></main>
   <main id="home" hidden>
     <section id="people" aria-label="People"></section>
     <div class="divider" id="people-divider" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="people" aria-label="Width of the people list"></div>

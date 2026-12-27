@@ -51,6 +51,20 @@ impl Settings {
         })
     }
 
+    /// Disconnects someone. What was allowed for them must not come back if they are connected again.
+    pub fn remove_person(&mut self, name: &str) -> Result<()> {
+        let person = self.people.remove(name)?;
+        self.tasks.rules.retain(|rule| rule.machine != person.machine);
+        Ok(())
+    }
+
+    /// Stops sharing a project. The same name could mean something else later.
+    pub fn remove_project(&mut self, name: &str) -> Result<()> {
+        self.projects.remove(name)?;
+        self.tasks.rules.retain(|rule| rule.project != name);
+        Ok(())
+    }
+
     /// Records the change from one approval key to the next.
     pub fn change_key(&mut self, old: &Owner, old_password: &str, new: &Owner) -> Result<()> {
         let new_key = old

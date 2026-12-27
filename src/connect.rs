@@ -3,10 +3,12 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 
+use crate::runner::find_program;
 use crate::sessions::Agent;
 use crate::store::now;
 
@@ -18,6 +20,62 @@ const CLAUDE_EVENTS: [&str; 6] = [
     "Stop",
     "SessionEnd",
 ];
+
+/// The folder with the agent's settings.
+fn folder(agent: Agent) -> Result<PathBuf> {
+    let dirs = directories::BaseDirs::new().context("could not find your home folder")?;
+    Ok(match agent {
+        Agent::ClaudeCode => {
+            let folder = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
+            folder.map_or_else(|| dirs.home_dir().join(".claude"), PathBuf::from)
+        }
+        Agent::Antigravity => dirs.home_dir().join(".gemini/config"),
+    })
+}
+
+/// Whether the agent seems to be used here, and whether Thisbe was added to it.
+pub fn look(agent: Agent) -> Result<(bool, bool)> {
+    let folder = folder(agent)?;
+    let hooks = match agent {
+        Agent::ClaudeCode => "settings.json",
+        Agent::Antigravity => "hooks.json",
+    };
+    let hooks = fs::read_to_string(folder.join(hooks)).unwrap_or_default();
+    let added = hooks.contains("thisbe") && hooks.contains(agent.id());
+    Ok((
+        folder.exists() || (agent == Agent::ClaudeCode && find_program().is_some()),
+        added,
+    ))
+}
+
+/// Adds Thisbe to the agent's settings. Returns what was done.
+pub fn install(agent: Agent, program: &str) -> Result<Vec<String>> {
+    let folder = folder(agent)?;
+    if agent == Agent::Antigravity {
+        return install_antigravity(&folder, program);
+    }
+    let mut changes = install_claude_hooks(&folder, program)?;
+    // Claude Code changes the file with its tools often, so it has to do this itself.
+    let own = find_program().unwrap_or_else(|| "claude".into());
+    let claude = |arguments: &[&str]| {
+        let output = Command::new(&own).args(arguments).stdin(Stdio::null()).output();
+        output.is_ok_and(|o| o.status.success())
+    };
+    claude(&["mcp", "remove", "--scope", "user", "thisbe"]);
+    changes.push(
+        if claude(&["mcp", "add", "--scope", "user", "thisbe", "--", program, "mcp"]) {
+            "Added the tools to Claude Code".into()
+        } else {
+            let command = claude_tools(program);
+            format!("Could not add the tools. Run this yourself:\n\n    {command}")
+        },
+    );
+    Ok(changes)
+}
+
+pub fn claude_tools(program: &str) -> String {
+    format!("claude mcp add --scope user thisbe -- \"{program}\" mcp")
+}
 
 /// The hooks to merge into Claude Code's `settings.json`.
 pub fn claude_hooks(program: &str) -> Value {

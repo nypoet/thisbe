@@ -451,6 +451,8 @@ fn agents_get_other_peoples_text_only_as_labelled_data() {
             "read_note",
             "draft_note",
             "send_task",
+            "next_task",
+            "finish_task",
             "list_tasks"
         ]
     );

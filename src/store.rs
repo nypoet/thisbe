@@ -49,6 +49,7 @@ impl Store {
     }
 
     pub fn set_up(&self, name: &str, password: &str) -> Result<()> {
+        let _lock = self.lock("settings")?;
         ensure!(
             !self.is_set_up(),
             "Thisbe is already set up in {}",
@@ -131,7 +132,7 @@ impl Store {
     }
 
     fn settings_file(&self) -> Result<SettingsFile> {
-        ensure!(self.is_set_up(), "Thisbe is not set up yet; run `thisbe setup`");
+        ensure!(self.is_set_up(), "Thisbe is not set up yet; run `thisbe`");
         self.read(Path::new(SETTINGS))?
             .context("the settings file is missing")
     }
@@ -160,11 +161,11 @@ impl Store {
     fn lock_file(&self, name: &str) -> Result<File> {
         create_private_dir(&self.dir)?;
         let path = self.dir.join(format!("{name}.lock"));
-        Ok(File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?)
+        let mut options = File::options();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        Ok(options.open(path)?)
     }
 
     /// `None` if there is no such file.

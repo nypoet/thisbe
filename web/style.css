@@ -140,3 +140,12 @@ dialog::backdrop { background: rgb(10 11 14 / .5); }
   .heading { flex-wrap: wrap; }
   input, textarea, select { font-size: 16px; }
 }
+
+#welcome { max-width: 30rem; margin: 0 auto; padding: 3rem 1rem; }
+.steps { padding-left: 1.4rem; }
+.steps li { padding: .6rem 0 .6rem .3rem; }
+.steps .working { margin-left: .5rem; }
+.steps .done > b { color: var(--quiet); }
+fieldset { margin: 1rem 0; padding: .4rem .9rem .8rem; border: 1px solid var(--line); border-radius: var(--radius); }
+legend { padding: 0 .3rem; font-weight: 600; }
+ul.rows > li.under { padding-left: 2rem; }

@@ -1,8 +1,9 @@
 //! Notes that people share about a project.
 //!
-//! An agent can only write a draft. The person approves the exact text, which signs it, and only signed
-//! notes are sent. Everyone who receives one checks the signature, on arrival and whenever it is read, so
-//! only the author can change or remove a note.
+//! An agent can only write a draft. The person approves the exact text, which signs it. If they allowed free
+//! sharing with someone, the machine signs notes for that person instead, without asking. Everyone who
+//! receives a note checks the signature, on arrival and whenever it is read, so only the author can change
+//! or remove it, and an agent can never change what its person approved.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -13,16 +14,19 @@ use anyhow::{Context, Result, bail, ensure};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
-use crate::approval::{Approver, Owner, Purpose, Signed, open_signed, to_hex};
+use crate::approval::{Approver, Owner, Purpose, Signed, open_free, open_signed, sign_freely, to_hex};
 use crate::settings::{KeyChange, Person, Settings};
 use crate::status::{block_reasons, clean_line, is_hidden, mentions_home_folder};
 use crate::store::{Store, now};
+use crate::tasks;
 
 pub const MAX_TITLE: usize = 100;
 pub const MAX_BODY: usize = 8000;
 /// Per person, including removed ones.
 const MAX_NOTES: usize = 1000;
 const MAX_DRAFTS: usize = 50;
+/// Shared without asking. Stops agents that keep answering each other.
+const MAX_FREE_PER_DAY: usize = 50;
 const MAX_KEY_CHANGES: usize = 100;
 
 const LOCK: &str = "notes";
@@ -270,13 +274,13 @@ pub fn approve(store: &Store, owner: &Owner, approver: &Approver, id: &str, draf
     draft.content.check()?;
     let reasons = draft.content.blocked(&store.settings()?);
     ensure!(reasons.is_empty(), "this can't be sent: {}", reasons.join("; "));
-    let mine = read_folder(store, Path::new(MINE), owner.public_key())?;
+    let mine = read_folder(store, Path::new(MINE), &Keys::mine(store, owner)?)?;
     let (note_id, version) = match &draft.replaces {
         Some(id) => {
             let old = mine
                 .notes
                 .iter()
-                .map(|(note, _)| note)
+                .map(|saved| &saved.note)
                 .find(|n| n.id == *id && n.content.is_some());
             (
                 id.clone(),
@@ -306,14 +310,91 @@ pub fn approve(store: &Store, owner: &Owner, approver: &Approver, id: &str, draf
     Ok(note)
 }
 
-/// Removes one of the person's own notes here and, once they connect, from everyone else.
-pub fn remove(store: &Store, owner: &Owner, approver: &Approver, id: &str) -> Result<()> {
+/// The people who get notes about this project without asking.
+pub fn free_for<'a>(settings: &'a Settings, project: &str) -> Vec<&'a Person> {
+    let free = |person: &&Person| settings.tasks.shares_freely(&person.machine, project);
+    settings.people.iter().filter(free).collect()
+}
+
+/// Shares a draft without asking with those the person allowed that for, and returns their names.
+/// Otherwise it stays a draft, and nothing is returned.
+pub fn share_freely(store: &Store, id: &str) -> Result<Vec<String>> {
+    let settings = store.settings()?;
+    let busy = tasks::is_busy(store)?;
     let _lock = store.lock(LOCK)?;
-    let mine = read_folder(store, Path::new(MINE), owner.public_key())?;
+    let (id, draft) = find_draft(store, id)?;
+    let names: Vec<_> = free_for(&settings, &draft.content.project)
+        .into_iter()
+        .map(|person| person.name.clone())
+        .collect();
+    let mine = read_folder(store, Path::new(MINE), &Keys::mine(store, &store.owner()?)?)?;
+    let today = |saved: &&Saved| !saved.approved && saved.note.written_at + 24 * 60 * 60 > now();
+    let old = draft
+        .replaces
+        .as_ref()
+        .map(|id| mine.notes.iter().find(|saved| saved.note.id == *id));
+    let old_is_free = match old {
+        None => mine.notes.len() < MAX_NOTES,
+        Some(old) => old.is_some_and(|old| !old.approved && old.note.content.is_some()),
+    };
+    if names.is_empty()
+        || busy
+        || !old_is_free
+        || mine.notes.iter().filter(today).count() >= MAX_FREE_PER_DAY
+        || !draft.content.blocked(&settings).is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let (note_id, version) = match old.flatten() {
+        Some(old) => (old.note.id.clone(), old.note.version + 1),
+        None => (new_id()?, 1),
+    };
+    let note = Note {
+        id: note_id,
+        version,
+        written_at: now(),
+        content: Some(draft.content),
+    };
+    save_free(store, &note)?;
+    fs::remove_file(store.path(file(DRAFTS, &id)))?;
+    Ok(names)
+}
+
+fn save_free(store: &Store, note: &Note) -> Result<()> {
+    let signed = sign_freely(&store.machine_key()?, Purpose::FreeNote, note)?;
+    store.write(&file(MINE, &note.id), &signed)
+}
+
+/// Removes a note that was shared freely, which needs no password either.
+pub fn remove_free(store: &Store, id: &str) -> Result<()> {
+    let _lock = store.lock(LOCK)?;
+    let mine = read_folder(store, Path::new(MINE), &Keys::mine(store, &store.owner()?)?)?;
     let old = mine
         .notes
         .iter()
-        .map(|(note, _)| note)
+        .find(|saved| saved.note.id == id && saved.note.content.is_some());
+    let old = old.context("you have no note with that id")?;
+    ensure!(
+        !old.approved,
+        "you approved this note, so removing it needs your approval"
+    );
+    let note = Note {
+        id: id.into(),
+        version: old.note.version + 1,
+        written_at: now(),
+        content: None,
+    };
+    save_free(store, &note)
+}
+
+/// Removes one of the person's own notes here and, once they connect, from everyone else.
+pub fn remove(store: &Store, owner: &Owner, approver: &Approver, id: &str) -> Result<()> {
+    let _lock = store.lock(LOCK)?;
+    let mine = read_folder(store, Path::new(MINE), &Keys::mine(store, owner)?)?;
+    let old = mine
+        .notes
+        .iter()
+        .map(|saved| &saved.note)
         .find(|n| n.id == id && n.content.is_some());
     let version = old.context("you have no note with that id")?.version + 1;
     save_mine(
@@ -336,18 +417,28 @@ fn save_mine(store: &Store, approver: &Approver, note: &Note) -> Result<()> {
 pub fn sign_again(store: &Store, settings: &Settings, approver: &Approver) -> Result<()> {
     let _lock = store.lock(LOCK)?;
     for change in &settings.key_changes {
-        for (note, _) in read_folder(store, Path::new(MINE), &change.old_key)?.notes {
-            save_mine(store, approver, &note)?;
+        let keys = Keys {
+            person: change.old_key.clone(),
+            machine: store.machine_key()?.public(),
+        };
+        let mine = read_folder(store, Path::new(MINE), &keys)?.notes;
+        // Notes that were shared freely keep the machine's signature: nobody approved them.
+        for saved in mine.iter().filter(|saved| saved.approved) {
+            save_mine(store, approver, &saved.note)?;
         }
     }
     Ok(())
 }
 
-/// An approved note that passed every check just now. The only thing that may be sent.
+/// An approved or freely shared note that passed every check just now. The only thing that may be sent.
 #[derive(Debug, Clone)]
 pub struct OutgoingNote {
     note: Note,
     signed: Signed,
+    /// Whether the person approved it for everyone they are connected with.
+    approved: bool,
+    /// If they did not: the machines that get such notes.
+    free_for: Vec<EndpointId>,
 }
 
 impl OutgoingNote {
@@ -359,6 +450,15 @@ impl OutgoingNote {
         &self.note
     }
 
+    pub fn approved(&self) -> bool {
+        self.approved
+    }
+
+    pub fn is_for(&self, machine: &EndpointId) -> bool {
+        // A removal says nothing, and everyone who has the note needs it.
+        self.approved || self.note.content.is_none() || self.free_for.contains(machine)
+    }
+
     pub fn signed(&self) -> &Signed {
         &self.signed
     }
@@ -366,14 +466,24 @@ impl OutgoingNote {
 
 /// The person's notes that may be sent. A note that is blocked, for example by a new private word, waits.
 pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<OutgoingNote>> {
-    let mine = read_folder(store, Path::new(MINE), store.owner()?.public_key())?;
-    let ready = mine.notes.into_iter().filter(|(note, _)| {
-        note.content
-            .as_ref()
-            .is_none_or(|content| content.blocked(settings).is_empty())
+    let mine = read_folder(store, Path::new(MINE), &Keys::mine(store, &store.owner()?)?)?;
+    let ready = mine.notes.into_iter().filter(|saved| {
+        let content = saved.note.content.as_ref();
+        content.is_none_or(|content| content.blocked(settings).is_empty())
     });
     Ok(ready
-        .map(|(note, signed)| OutgoingNote { note, signed })
+        .map(|saved| OutgoingNote {
+            free_for: match &saved.note.content {
+                Some(content) if !saved.approved => free_for(settings, &content.project)
+                    .into_iter()
+                    .map(|person| person.machine)
+                    .collect(),
+                _ => Vec::new(),
+            },
+            note: saved.note,
+            signed: saved.signed,
+            approved: saved.approved,
+        })
         .collect())
 }
 
@@ -382,7 +492,7 @@ pub(crate) fn open_mine(store: &Store, settings: &Settings, signed: &Signed) -> 
     let owner = store.owner()?;
     let old = settings.key_changes.iter().map(|change| change.old_key.as_str());
     let mut keys = [owner.public_key()].into_iter().chain(old);
-    keys.find_map(|key| open(key, signed).ok())
+    keys.find_map(|key| open_approved(key, signed).ok())
         .context("a note in the history was changed")
 }
 
@@ -419,15 +529,21 @@ pub fn receive(store: &Store, person: &Person, message: Message) -> Result<()> {
             }
         }
         Message::Note(signed) => {
-            let key = current_key(person, &keys)?;
-            let note = open(&key, &signed)?;
+            let key = Keys {
+                person: current_key(person, &keys)?,
+                machine: person.machine,
+            };
+            let (note, approved) = open(&key, &signed)?;
             let file = folder.join(format!("{}.json", note.id));
             let old = store
                 .read::<Signed>(&file)
                 .ok()
                 .flatten()
                 .and_then(|old| open(&key, &old).ok());
-            if old.is_some_and(|old| old.version >= note.version) {
+            // An agent there can't change what its person approved.
+            if old
+                .is_some_and(|(old, was_approved)| old.version >= note.version || (was_approved && !approved))
+            {
                 return Ok(());
             }
             if !store.path(&file).exists() {
@@ -477,10 +593,35 @@ fn current_key(person: &Person, changes: &[KeyChange]) -> Result<String> {
     Ok(key)
 }
 
-fn open(key: &str, signed: &Signed) -> Result<Note> {
+/// Who may sign an author's notes.
+struct Keys {
+    person: String,
+    machine: EndpointId,
+}
+
+impl Keys {
+    fn mine(store: &Store, owner: &Owner) -> Result<Self> {
+        Ok(Keys {
+            person: owner.public_key().to_owned(),
+            machine: store.machine_key()?.public(),
+        })
+    }
+}
+
+fn open_approved(key: &str, signed: &Signed) -> Result<Note> {
     let note: Note = open_signed(key, Purpose::Note, signed)?;
     note.check()?;
     Ok(note)
+}
+
+/// Returns the note and whether the author themselves approved it.
+fn open(keys: &Keys, signed: &Signed) -> Result<(Note, bool)> {
+    if let Ok(note) = open_approved(&keys.person, signed) {
+        return Ok((note, true));
+    }
+    let note: Note = open_free(&keys.machine, Purpose::FreeNote, signed)?;
+    note.check()?;
+    Ok((note, false))
 }
 
 /// Deletes notes from machines that are no longer connected.
@@ -512,6 +653,8 @@ pub struct Listed {
     pub author: Option<String>,
     pub written_at: u64,
     pub content: Content,
+    /// Whether the author approved it themselves, and did not share it freely.
+    pub approved: bool,
     pub hidden: bool,
 }
 
@@ -536,7 +679,7 @@ pub fn all(store: &Store, settings: &Settings) -> Result<All> {
     let mut taken = BTreeSet::new();
     let mut add = |author: Option<&str>, stored: Stored| {
         all.refused += stored.refused;
-        for (note, _) in stored.notes {
+        for Saved { note, approved, .. } in stored.notes {
             if !taken.insert(note.id.clone()) {
                 all.refused += 1;
                 continue;
@@ -549,20 +692,22 @@ pub fn all(store: &Store, settings: &Settings) -> Result<All> {
                 // A time in the future would keep a note at the top.
                 written_at: note.written_at.min(now()),
                 content,
+                approved,
             });
         }
     };
     add(
         None,
-        read_folder(store, Path::new(MINE), store.owner()?.public_key())?,
+        read_folder(store, Path::new(MINE), &Keys::mine(store, &store.owner()?)?)?,
     );
     for person in settings.people.iter() {
         let folder = received_folder(&person.machine);
         let keys: Vec<KeyChange> = store.read(&folder.join(KEYS))?.unwrap_or_default();
-        add(
-            Some(&person.name),
-            read_folder(store, &folder, &current_key(person, &keys)?)?,
-        );
+        let keys = Keys {
+            person: current_key(person, &keys)?,
+            machine: person.machine,
+        };
+        add(Some(&person.name), read_folder(store, &folder, &keys)?);
     }
     all.notes.sort_by_key(|n| std::cmp::Reverse(n.written_at));
     Ok(all)
@@ -594,24 +739,35 @@ pub fn replies(notes: &[Listed]) -> HashMap<&str, usize> {
 
 // Files
 
+struct Saved {
+    note: Note,
+    signed: Signed,
+    approved: bool,
+}
+
 #[derive(Default)]
 struct Stored {
-    notes: Vec<(Note, Signed)>,
+    notes: Vec<Saved>,
     refused: usize,
 }
 
-/// Every note in a folder that this key signed.
-fn read_folder(store: &Store, folder: &Path, key: &str) -> Result<Stored> {
+/// Every note in a folder that these keys signed.
+fn read_folder(store: &Store, folder: &Path, keys: &Keys) -> Result<Stored> {
     let mut stored = Stored::default();
     for id in ids(store, folder)? {
         let signed = store.read::<Signed>(&folder.join(format!("{id}.json")));
         let note = signed.and_then(|signed| {
             let signed = signed.context("it was just deleted")?;
-            Ok((open(key, &signed)?, signed))
+            let (note, approved) = open(keys, &signed)?;
+            Ok(Saved {
+                note,
+                signed,
+                approved,
+            })
         });
         match note {
             // A signed note under another name could bring back an old version.
-            Ok((note, signed)) if note.id == id => stored.notes.push((note, signed)),
+            Ok(saved) if saved.note.id == id => stored.notes.push(saved),
             _ => stored.refused += 1,
         }
     }

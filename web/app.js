@@ -80,6 +80,11 @@ function draw(id, from, make) {
 
 function render() {
   if (!state) return;
+  $("nav").hidden = Boolean(state.new);
+  $("welcome").hidden = !state.new;
+  if (state.new) return draw("welcome", [], welcomePage);
+  // It has the new password in it.
+  $("welcome").replaceChildren();
   const { now, ...rest } = state;
   const minute = Math.floor(now / 60);
   const settings = location.hash === "#settings";
@@ -111,7 +116,8 @@ function render() {
   draw("pane", [current, pane ? pane.from : null], () => [back(), closeButton(), pane ? pane.make() : nothing(chosen)]);
 }
 
-const first = () => (state.drafts.length ? ["draft", state.drafts[0].id] : state.notes.length ? ["note", state.notes[0].id] : null);
+const isReady = () => state.projects.length > 0 && state.people.length > 0;
+const first = () => (!isReady() ? ["start", "here"] : state.drafts.length ? ["draft", state.drafts[0].id] : state.notes.length ? ["note", state.notes[0].id] : null);
 const go = (...to) => { location.hash = to.join("/"); };
 const back = () => h("a", { class: "back", href: "#notes" }, "‹ All notes");
 const closeButton = () => h("button", { type: "button", class: "close", "aria-label": "Close", title: "Close", onclick: () => {
@@ -120,6 +126,91 @@ const closeButton = () => h("button", { type: "button", class: "close", "aria-la
   else go("notes");
   $("list").focus({ preventScroll: true });
 } }, "×");
+
+// Starting
+
+/** Keeps this tab unlocked, after the password was typed. */
+function stayUnlocked({ token, seconds }) {
+  // A little early, so that the page never shows more time than there is.
+  unlocked = { token, until: performance.now() + (seconds - 5) * 1000 };
+}
+
+function welcomePage() {
+  return [h("h1", {}, "Welcome to Thisbe"),
+    h("p", {}, "See what your agents and a friend’s agents are working on, and let them share notes and tasks."),
+    form([
+      ...field("name", "Your name, as others will see it", { maxlength: 40 }),
+      ...field("new_password", "Choose a password, at least 12 characters", { type: "password", minlength: 12, autocomplete: "new-password" }),
+      ...field("again", "The same password again", { type: "password", autocomplete: "new-password" }),
+      quiet("You need it when you connect with someone or change what is shared. It keeps your agents from doing that themselves. It can’t be recovered."),
+    ], "Continue", async ({ name, new_password, again }) => {
+      if (new_password !== again) throw new Error("The passwords don’t match.");
+      stayUnlocked(await act("set-up", { name, new_password }));
+      return () => go("notes");
+    })];
+}
+
+/** What adding Thisbe to an agent did, or what went wrong. */
+const added = {};
+
+/** The first steps, until something is shared with someone. */
+function startPane() {
+  if (isReady()) return null;
+  const step = (done, title, text, ...actions) => h("li", { class: done ? "done" : "" }, h("b", {}, title), done && h("span", { class: "working" }, "Done"),
+    quiet(text), actions.length > 0 && h("div", { class: "actions" }, actions));
+  const { projects, agents, people } = state;
+  return {
+    from: [projects, agents, people.length, state.suggestion, added],
+    make: () => [h("h1", {}, "Getting started"), h("ol", { class: "steps" },
+      step(projects.length > 0, "Share a project", projects.length ? projects.map((project) => project.name).join(", ") : "Nothing outside the projects you choose is ever sent.",
+        button(projects.length ? "Share another" : "Choose a project", shareProject, projects.length ? "" : "main")),
+      agents.map((agent) => step(agent.added, `Add Thisbe to ${agent.name}`,
+        added[agent.id] ?? (agent.added ? `Start a new ${agent.name} session to use it.` : "Changes its settings and keeps a backup of them."),
+        !agent.added && button("Add", async () => {
+          added[agent.id] = await act("connect-agent", { id: agent.id }).then(({ changes }) => changes.filter((text) => text.startsWith("Could not")).join(" ") || undefined, (error) => error.message);
+          refresh();
+        }))),
+      agents.length === 0 && step(false, "Connect an agent", "Neither Claude Code nor Antigravity was found on this computer. Install one of them first."),
+      step(people.length > 0, "Connect with someone", people.length ? people.map((person) => person.name).join(", ") : "One of you makes an invite and sends it. The other one uses it.",
+        button("Invite someone", () => connect(false), projects.length ? "main" : ""), button("Use an invite", () => connect(true))))],
+  };
+}
+
+function shareProject() {
+  const folder = state.suggestion ?? "";
+  confirm("Share a project", "Everyone you are connected with sees what your agents do in it: a summary, the branch and the names of changed files.",
+    "Share", "add-project", {}, [
+      ...field("name", "Name that others see", { maxlength: 40, value: folder.split(/[\\/]/).pop() }),
+      quiet("Use the same name as the people you share it with."),
+      ...field("folder", "Folder on this computer, the top of its git repository", { value: folder, placeholder: "/home/you/code/project" })]);
+}
+
+// Sharing freely
+
+/** Who gets notes about this project without asking. */
+const freeFor = (project) => state.tasks.rules.filter((rule) => rule.share && rule.person && rule.project === project).map((rule) => rule.person);
+const tick = (name, label, checked, value) => h("label", { class: "check" }, h("input", { type: "checkbox", name, checked, value }), label);
+const FREE = "Your agents’ notes, tasks and reports go to them at once, without you reading them first. Passwords, keys and your private words are still held back, but other private things could slip through.";
+const starts = () => (state.tasks.background ? STARTS : "Your agent then gets their tasks as soon as you tell it to work on Thisbe tasks, before you have read them. It still asks you what it always asks you.") + (state.tasks.on ? "" : " This only matters once you take tasks, under Tasks in Settings.");
+const STARTS = "Their agents’ tasks then use your subscription. They can only read and change files in a separate copy of the project. If someone broke into their computer, they could start such tasks too.";
+
+function shareFreely(person, rule) {
+  const projects = state.projects.map((project) => project.name);
+  confirm(`Share freely with ${person}`, null, "Save", "allow-tasks", { person }, [
+    h("label", { for: "free-name" }, "Project"),
+    h("select", { id: "free-name", name: "name" }, (rule ? [rule.project] : projects).map((name) => h("option", {}, name))),
+    tick("share", "Send without asking me", rule ? rule.share : true), quiet(FREE),
+    number("send_per_day", "Most tasks to send in a day", rule?.send_per_day ?? state.tasks.send_per_day, 100),
+    tick("accept", "Start their tasks without asking me", Boolean(rule?.accept)), quiet(starts()),
+    number("accept_per_day", "Most of their tasks to start in a day", rule?.accept?.per_day ?? state.tasks.accept_per_day, 100)]);
+}
+
+function describeRule({ share, accept, send_per_day: send }) {
+  const over = accept?.until && accept.until < state.now;
+  return [share && "Your agents share without asking", send && `up to ${send} tasks a day`,
+    accept && !over && `up to ${accept.per_day} of their tasks a day start alone`, over && "Permission to start tasks is over"].filter(Boolean).join(" · ");
+}
+
 const nothing = (chosen) => quiet(chosen ? "This is no longer here." : "Notes you and others share appear here.");
 
 function ago(time) {
@@ -248,7 +339,7 @@ function progressOf(task) {
 }
 
 const writerOf = (task) => (task.from
-  ? task.approved ? `Approved by ${task.from}` : `Sent by ${task.from}’s agent alone`
+  ? task.approved ? `Approved by ${task.from}` : `Sent freely, not checked by ${task.from}`
   : task.agent === "you" ? "Written by you" : `Written by ${task.agent}`);
 
 const taskRow = (task) => h("li", {}, h("a", { href: `#task/${task.id}`, "aria-current": isOpen("task", task.id) },
@@ -279,22 +370,28 @@ function changesOf(task) {
       }))];
 }
 
+const tellAgent = (...more) => [h("p", {}, "Open your agent in this project and tell it:"),
+  h("p", { class: "text exact" }, "Work on the next Thisbe task."),
+  quiet("It gets the text above, works in your own copy of the project, and reports when it is done. ", ...more)];
+
 function taskPane(id) {
   const task = [...state.tasks.received, ...state.tasks.sent].find((one) => one.id === id);
   if (!task) return null;
   const proof = { id, seal: task.seal };
+  const canSend = !task.from && state.tasks.rules.some((rule) => rule.person === task.to && rule.project === task.project && rule.send_per_day);
   const end = (label) => button(label, async () => { await act("end-task", { id }).catch(() => {}); refresh(); });
   const forget = (label) => button(label, async () => { await act("forget-task", { id }).catch(() => {}); go("notes"); refresh(); });
   const top = [h("h1", {}, task.title), byline(task.from ? `Task from ${task.from}` : `Task for ${task.to}`, task.project, progressOf(task), ago(task.at)),
     byline(writerOf(task), task.in_advance && "started because you allowed it in advance"),
     h("div", { class: "text exact" }, task.body), task.problem && h("p", { class: "error" }, sentence(task.problem))];
-  const level = (name, value, title, text) => h("label", { class: "choice" }, h("input", { type: "radio", name, value, checked: !value }), h("span", {}, h("b", {}, title), h("br"), text));
+  const level = (value, title, text, checked) => h("label", { class: "choice" }, h("input", { type: "radio", name: "level", value, checked }), h("span", {}, h("b", {}, title), h("br"), text));
 
   const make = () => {
     if (!task.from) {
       if (!task.sent) {
         return [top, h("p", {}, `Send exactly this to ${task.to}?`), quiet("Their agent, and the company that runs it, reads it. They decide whether it runs."),
-          form([approval()], "Approve and send", async (given) => { await act("approve-task", { ...proof, ...given }); return undefined; }, forget("Delete draft"))];
+          canSend ? form([], "Send", async () => { await act("send-task", proof); return undefined; }, forget("Delete draft"))
+            : form([approval()], "Approve and send", async (given) => { await act("approve-task", { ...proof, ...given }); return undefined; }, forget("Delete draft"))];
       }
       const over = ["finished", "ended"].includes(task.progress?.state);
       return [top, task.report && [h("h2", {}, `Report from ${task.to}’s agent`), h("div", { class: "text" }, task.report)],
@@ -302,13 +399,18 @@ function taskPane(id) {
         over && h("div", { class: "actions" }, forget("Delete"))];
     }
     if (isWaiting(task)) {
+      const allowed = state.tasks.on && !state.tasks.background && state.tasks.rules.some((rule) => rule.person === task.from && rule.project === task.project && rule.accept);
+      if (allowed) return [top, tellAgent("You allowed this in advance, up to a number each day."), h("div", { class: "actions" }, end("Decline"))];
       return [top, form([h("h2", {}, "What may your agent do for this?"),
-        level("full", "", "Read and change files", "Only in a separate copy of the project. No commands and no internet."),
-        level("full", "yes", "Everything your own agent may do", "Only if you understand every part of the task. It could reach your other files."),
-        quiet(`It starts Claude Code with your subscription, for at most ${state.tasks.minutes} minutes. ${task.from} sees that it started and ended.`),
-        approval()], "Start it", async ({ full, ...given }) => { await act("accept-task", { ...proof, ...given, full: full === "yes" }); return undefined; }, end("Decline"))];
+        level("session", "Work on it while I watch", "In a session you have open, with any agent that Thisbe is added to. It asks you what it always asks you.", !state.tasks.background),
+        state.tasks.background && [level("edit", "Read and change files in the background", "Only in a separate copy of the project. No commands and no internet.", true),
+          level("full", "Everything my own agent may do, in the background", "Only if you understand every part of the task. It could reach your other files."),
+          quiet(`In the background, it starts Claude Code with your subscription, for at most ${state.tasks.minutes} minutes.`)],
+        quiet(`${task.from} sees when it started and ended.`),
+        approval()], "Start it", async (given) => { await act("accept-task", { ...proof, ...given }); return undefined; }, end("Decline"))];
     }
-    return [top, task.progress.state === "working" && h("div", { class: "actions" }, end("Stop it")),
+    return [top, task.progress.state === "working" && task.in_session && tellAgent(),
+      task.progress.state === "working" && h("div", { class: "actions" }, end("Stop it")),
       task.branch && changesOf(task),
       task.report && [h("h2", {}, "What your agent reported"), h("div", { class: "text exact" }, task.report),
         task.report_shared ? quiet(`${task.from} can read this.`)
@@ -316,7 +418,7 @@ function taskPane(id) {
             : [quiet(`Only you can see it. You can also leave it at that: ${task.from} already knows how it ended.`),
               form([approval()], `Send the report to ${task.from}`, async (given) => { await act("approve-report", { ...proof, ...given }); return undefined; })]]];
   };
-  return { from: [Math.floor(state.now / 60), task, state.tasks.minutes, diffs[id]], make };
+  return { from: [Math.floor(state.now / 60), task, canSend, state.tasks.minutes, state.tasks.on, state.tasks.background, state.tasks.rules, diffs[id]], make };
 }
 
 function sendPane() {
@@ -348,16 +450,19 @@ function notePane(id) {
   const { content } = note;
   const replies = state.notes.filter((other) => other.content.reply_to === id);
   const mine = !note.author;
+  const free = freeFor(content.project);
   return {
-    from: [Math.floor(state.now / 60), note, replies, content.reply_to && findNote(content.reply_to)],
+    from: [Math.floor(state.now / 60), note, free, replies, content.reply_to && findNote(content.reply_to)],
     make: () => [h("h1", {}, content.title),
-      byline(note.author ?? "You", content.project, ago(note.written_at)), answerTo(content),
+      byline(note.author ?? "You", content.project, ago(note.written_at), !note.approved && (mine ? "shared freely" : `shared freely, not checked by ${note.author}`)), answerTo(content),
       h("div", { class: "text" }, content.body),
+      mine && !note.approved && quiet(free.length ? `Only ${free.join(", ")} can read it.` : "It is no longer sent to anyone. Those who have it keep it."),
       h("div", { class: "actions" },
         button("Reply", () => go("reply", id)),
         mine && button("Change", () => go("change", id)),
-        mine && button("History", () => go("history", id)),
-        mine && button("Remove", () => confirm("Remove this note?",
+        mine && note.approved && button("History", () => go("history", id)),
+        mine && !note.approved && button("Remove", async () => { await act("remove-free-note", { id }).catch(() => {}); go("notes"); refresh(); }),
+        mine && note.approved && button("Remove", () => confirm("Remove this note?",
           "It disappears here and for others. People who already read it may have kept a copy, and older versions stay in the history.",
           "Remove", "remove-note", { id })),
         !mine && button(note.hidden ? "Show to my agents" : "Hide from my agents", async () => {
@@ -373,24 +478,31 @@ function draftPane(id) {
   if (!item) return null;
   const { content, agent, replaces } = item.draft;
   const names = state.people.map((person) => person.name);
+  // What was approved once can only be changed with an approval.
+  const free = replaces && findNote(replaces)?.approved ? [] : freeFor(content.project);
+  const everyone = names.every((name) => free.includes(name));
+  const approve = () => form([approval()], "Approve and share", async (proof) => {
+    await act("approve", { id, seal: item.seal, ...proof });
+    return () => go("notes");
+  }, free.length > 0 ? [] : discard);
   const discard = button("Delete draft", async () => {
     await act("discard", { id }).catch(() => {});
     go("notes");
     refresh();
   });
   return {
-    from: [item, names],
+    from: [item, names, free],
     make: () => [h("h1", {}, content.title),
       byline(`Draft by ${agent}`, content.project, replaces && "a new version of your note"), answerTo(content),
       h("div", { class: "text exact" }, content.body),
       item.blocked.length > 0
         ? [h("p", { class: "error" }, `This can’t be sent: ${item.blocked.join("; ")}`), h("div", { class: "actions" }, discard)]
-        : [h("p", {}, names.length ? `Share exactly this with ${names.join(", ")}, and anyone you connect with later?` : "Share exactly this with everyone you connect with?"),
+        : free.length > 0 ? [h("p", {}, `Share this with ${free.join(", ")}?`),
+          form([], "Share", async () => { await act("share-draft", { id, seal: item.seal }); return () => go("notes"); }, discard),
+          !everyone && [h("h2", {}, "Or share it with everyone"), quiet(`Also ${names.filter((name) => !free.includes(name)).join(", ")}, and anyone you connect with later.`), approve()]]
+          : [h("p", {}, names.length ? `Share exactly this with ${names.join(", ")}, and anyone you connect with later?` : "Share exactly this with everyone you connect with?"),
           quiet("Their agents, and the companies that run those, may read it."),
-          form([approval()], "Approve and share", async (proof) => {
-            await act("approve", { id, seal: item.seal, ...proof });
-            return () => go("notes");
-          }, discard)]],
+          approve(), names.length > 0 && quiet("Want to be asked less? Choose “Share freely” next to a person in ", h("a", { href: "#settings" }, "Settings"), ".")]],
   };
 }
 
@@ -444,7 +556,7 @@ function writePane(kind, id) {
 }
 
 const panes = {
-  task: taskPane, send: sendPane, person: personPane, note: notePane, draft: draftPane, history: historyPane,
+  start: startPane, task: taskPane, send: sendPane, person: personPane, note: notePane, draft: draftPane, history: historyPane,
   write: (id) => writePane("write", id), reply: (id) => writePane("reply", id), change: (id) => writePane("change", id),
 };
 
@@ -544,10 +656,8 @@ function approval() {
       return { password: password.value };
     }
     localStorage.setItem(PREFER_UNLOCK, "");
-    const { token, seconds } = await act("unlock", { password: password.value });
-    // A little early, so that the page never shows more time than there is.
-    unlocked = { token, until: performance.now() + (seconds - 5) * 1000 };
-    return { unlocked: token };
+    stayUnlocked(await act("unlock", { password: password.value }));
+    return { unlocked: unlocked.token };
   };
   node.fill();
   return node;
@@ -567,7 +677,11 @@ function form(fields, label, submit, ...others) {
       send.disabled = true;
       error.textContent = "";
       try {
-        const values = Object.fromEntries(new FormData(event.target));
+        const data = new FormData(event.target);
+        const values = Object.fromEntries(data);
+        for (const input of event.target.querySelectorAll("input[type=checkbox][name]")) {
+          values[input.name] = input.hasAttribute("value") ? data.getAll(input.name) : input.checked;
+        }
         for (const input of event.target.querySelectorAll("input[type=number]")) values[input.name] = input.valueAsNumber;
         if (proof) delete values.password;
         const next = await submit({ ...values, ...(await proof?.prove()) });
@@ -624,7 +738,12 @@ function connect(joining) {
   const shared = state.projects.map((project) => project.name).join(", ");
   show(joining ? "Use an invite" : "Invite someone",
     h("p", {}, `They will see what your agents do in every project you share${shared ? `: ${shared}` : ""}. Only connect with someone you trust.`),
-    form([joining ? field("text", "The invite they sent you") : [], approval()], joining ? "Connect" : "Make an invite", async (values) => {
+    form([joining ? field("text", "The invite they sent you") : [],
+      state.projects.length > 0 && h("fieldset", {}, h("legend", {}, "Share freely with them"), quiet(FREE),
+        state.projects.map((project) => tick("free", project.name, false, project.name)),
+        tick("accept", "Also start their tasks for these projects without asking me"), quiet(starts()),
+        quiet("If you tick nothing, you approve each note and task yourself. You can change this later in Settings.")),
+      approval()], joining ? "Connect" : "Make an invite", async (values) => {
       const started = await act("meet", values);
       // The person may have closed the dialog meanwhile.
       if (!dialog.open) { act("meeting-end", started).catch(() => {}); return undefined; }
@@ -725,39 +844,23 @@ divider("list", 315, 200, 720);
 const number = (name, label, value, max) => field(name, label, { type: "number", min: 0, max, value });
 
 function taskSettings() {
-  const { on, program, minutes, rules } = state.tasks;
-  const people = state.people.map((person) => person.name);
+  const { on, background, program, minutes } = state.tasks;
   const turnOn = () => confirm(on ? "Change how tasks run" : "Take tasks from others",
-    "People you are connected with can then send tasks for your agent. Each one waits for your approval, unless you allow someone in advance.",
-    "Save", "set-tasks", {}, [
-      ...field("name", "Claude Code’s program on this computer", { value: program ?? "", placeholder: "/home/you/.local/bin/claude" }),
-      ...number("minutes", "Minutes that one task may take", minutes, 480)]);
-  const allow = (rule) => confirm("Allow tasks in advance",
-    "Tasks they send then start without asking you, and may only read and change files in their own copy. If someone broke into their machine, they could use this too. Put 0 for what you don’t want to allow.",
-    "Allow", "allow-tasks", {}, [
-      ["person", "Person", people, rule?.person], ["name", "Project", state.projects.map((project) => project.name), rule?.project],
-    ].map(([name, label, options, now]) => [h("label", { for: `allow-${name}` }, label), h("select", { id: `allow-${name}`, name }, options.map((option) => h("option", { selected: option === now }, option)))]).concat([
-      number("accept_per_day", "Their tasks that may start each day", rule?.accept?.per_day ?? 3, 100),
-      number("accept_days", "For how many days from now", rule && !rule.accept ? 0 : 7, 365),
-      number("send_per_day", "Tasks that your agents may send them each day without asking you", rule?.send_per_day ?? 0, 100)]));
-  const days = (until) => Math.ceil((until - state.now) / 86400);
-  const allowed = ({ accept, send_per_day: send }) => [
-    accept && (days(accept.until) > 0 ? `${accept.per_day} of their tasks a day start alone, for ${days(accept.until)} more ${days(accept.until) === 1 ? "day" : "days"}` : "Permission to start tasks is over"),
-    send && `your agents may send ${send} a day`].filter(Boolean).join(" · ");
-  return [h("div", { class: "heading" }, h("h2", {}, "Tasks"), h("div", { class: "actions" },
-    people.length > 0 && state.projects.length > 0 && button("Allow in advance", () => allow()), !on && button("Take tasks", turnOn))),
+    "People you are connected with can then send tasks for your agent. Each one waits for your approval, unless you chose otherwise for someone. An agent you have open can then work on it.",
+    "Save", "set-tasks", { on: true }, [
+      quiet("If you use Claude Code, Thisbe can also start it in the background. Leave this empty if you don’t want that, or use another agent."),
+      ...field("name", "Claude Code’s program", { required: false, value: background || !on ? program ?? "" : "", placeholder: "/home/you/.local/bin/claude" }),
+      ...number("minutes", "Minutes that one task may take in the background", minutes, 480)]);
+  return [h("div", { class: "heading" }, h("h2", {}, "Tasks"), !on && button("Take tasks", turnOn)),
   h("ul", { class: "rows" }, h("li", {}, h("div", { class: "grow" }, h("b", {}, on ? "Taking tasks" : "Not taking tasks"),
-    quiet(...(on ? ["With ", h("code", {}, program), `, up to ${minutes} minutes each.`] : ["Tasks from others are refused. You can still send some."]))),
-  on && [button("Change", turnOn), button("Turn off", () => confirm("Stop taking tasks?", "A task that is running stops.", "Turn off", "set-tasks", { name: "" }))]),
-  rules.filter((rule) => rule.person).map((rule) => h("li", {}, h("div", { class: "grow" }, h("b", {}, `${rule.person}, ${rule.project}`), quiet(allowed(rule))),
-    button("Change", () => allow(rule)),
-    button("Remove", () => confirm(`Stop allowing this for ${rule.person}?`, "Every task needs an approval again.", "Remove", "allow-tasks", { person: rule.person, name: rule.project })))))];
+    quiet(...(background ? ["In a session you have open, or in the background with ", h("code", {}, program), `, up to ${minutes} minutes each.`] : on ? ["In a session you have open."] : ["Tasks from others are refused. You can still send some."]))),
+  on && [button("Change", turnOn), button("Turn off", () => confirm("Stop taking tasks?", "A task that is running stops.", "Turn off", "set-tasks", { on: false }))]))];
 }
 
 function settingsPage() {
   const list = (items, empty) => (items.length ? h("ul", { class: "rows" }, items) : quiet(empty));
-  const row = (label, name, details, text, action) => h("li", {},
-    h("div", { class: "grow" }, h("b", {}, name), details),
+  const row = (label, name, details, text, action, more) => h("li", {},
+    h("div", { class: "grow" }, h("b", {}, name), details), more,
     button(label, () => confirm(`${label} “${name}”?`, text, label, action, { name })));
   const place = (title, now, action, value, text, placeholder) => h("li", {},
     h("div", { class: "grow" }, h("b", {}, title), quiet(now)),
@@ -765,12 +868,7 @@ function settingsPage() {
   return [
     h("h1", {}, "Settings"),
     h("section", {},
-      h("div", { class: "heading" }, h("h2", {}, "Projects"), button("Share a project", () => confirm("Share a project",
-        "Everyone you are connected with sees what your agents do in it: a summary, the branch and the names of changed files.",
-        "Share", "add-project", {}, [
-          ...field("name", "Name that others see", { maxlength: 40 }),
-          ...field("folder", "Folder on this computer, the top of its git repository", { placeholder: "/home/you/code/project" }),
-        ]))),
+      h("div", { class: "heading" }, h("h2", {}, "Projects"), button("Share a project", shareProject)),
       list(state.projects.map((project) => row("Stop sharing", project.name,
         [h("p", { class: "quiet" }, h("code", {}, project.folder)), project.missing && h("p", { class: "error" }, "This folder is gone.")],
         "Others no longer see this project. They keep what they already received.", "remove-project")),
@@ -778,8 +876,13 @@ function settingsPage() {
     h("section", {},
       h("div", { class: "heading" }, h("h2", {}, "People"),
         h("div", { class: "actions" }, button("Use an invite", () => connect(true)), button("Invite someone", () => connect(false)))),
-      list(state.people.map((person) => row("Remove", person.name, quiet("Machine ", h("code", {}, person.machine)),
-        "You stop sharing with each other, and what they sent is deleted here. They keep what they already received.", "remove-person")),
+      list(state.people.map((person) => [row("Remove", person.name, quiet("Machine ", h("code", {}, person.machine)),
+        "You stop sharing with each other, and what they sent is deleted here. They keep what they already received.", "remove-person",
+        state.projects.length > 0 && button("Share freely", () => shareFreely(person.name))),
+      state.tasks.rules.filter((rule) => rule.person === person.name).map((rule) => h("li", { class: "under" },
+        h("div", { class: "grow" }, h("b", {}, rule.project), quiet(describeRule(rule))),
+        button("Change", () => shareFreely(person.name, rule)),
+        button("Stop", () => confirm(`Stop sharing freely with ${person.name}?`, "You approve each note and task again. They keep what they already received.", "Stop", "allow-tasks", { person: person.name, name: rule.project }))))]),
         "You are not connected with anyone."),
       ),
     h("section", {},

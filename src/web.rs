@@ -33,16 +33,19 @@ use crate::approval::{Approver, Owner, to_hex};
 use crate::network::Network;
 use crate::notes::{self, Draft, NewDraft};
 use crate::pairing::Invite;
+use crate::sessions::Agent;
 use crate::settings::Settings;
 use crate::status::{Outcome, prepare};
 use crate::store::{Store, now};
 use crate::tasks::{self, Accept, Level, NewTask, Progress, Reason, Rule};
-use crate::{daemon, inbox, passkeys, repo, runner, sessions, version};
+use crate::{connect, daemon, inbox, passkeys, repo, runner, sessions, version};
 
 mod meeting;
-use meeting::Meeting;
+use meeting::{Free, Meeting};
 
 const FILE: &str = "web.json";
+const SUGGESTION: &str = "suggestion.json";
+const AGENTS: [Agent; 2] = [Agent::ClaudeCode, Agent::Antigravity];
 const PORT: u16 = 8479;
 const MAX_REQUEST: usize = 128 * 1024;
 const UNLOCK_TIME: Duration = Duration::from_secs(15 * 60);
@@ -292,6 +295,9 @@ async fn state(State(page): Shared) -> Response {
 /// What the page shows. Text from other people was checked when it arrived, and the page only ever
 /// inserts it as plain text.
 fn everything(store: &Store) -> Result<Value> {
+    if !store.is_set_up() {
+        return Ok(json!({"new": true, "now": now(), "version": version::text()}));
+    }
     let settings = store.settings()?;
     let mut people = Vec::new();
     for person in settings.people.iter() {
@@ -334,7 +340,7 @@ fn everything(store: &Store) -> Result<Value> {
         };
         json!({
             "id": note.id, "author": note.author, "written_at": note.written_at,
-            "content": note.content, "hidden": note.hidden, "blocked": blocked,
+            "content": note.content, "approved": note.approved, "hidden": note.hidden, "blocked": blocked,
         })
     });
     let projects = settings.projects.iter().map(
@@ -354,12 +360,31 @@ fn everything(store: &Store) -> Result<Value> {
             json!({"id": p.id, "name": p.name, "added_at": p.added_at})
         }).collect::<Vec<_>>(),
         "tasks": all_tasks(store, &settings)?,
+        "agents": agents(),
+        "suggestion": suggestion(store, &settings),
         "relay": settings.relay.as_ref().map(ToString::to_string),
         "words": settings.private_words.iter().collect::<Vec<_>>(),
         "hooks": sessions::hook_health(store)?,
         "notes_repo": settings.notes_repo,
         "last_sync": repo::last_sync(store)?,
     }))
+}
+
+/// The agents that are used here, and whether Thisbe was added to them.
+fn agents() -> Vec<Value> {
+    let looked = AGENTS
+        .into_iter()
+        .filter_map(|agent| Some((agent, connect::look(agent).ok()?)));
+    looked
+        .filter(|(_, (used, _))| *used)
+        .map(|(agent, (_, added))| json!({"id": agent.id(), "name": agent.name(), "added": added}))
+        .collect()
+}
+
+fn suggestion(store: &Store, settings: &Settings) -> Option<String> {
+    let folder: PathBuf = store.read(Path::new(SUGGESTION)).ok()??;
+    let new = folder.is_dir() && settings.projects.containing(&folder).is_none();
+    new.then(|| folder.display().to_string())
 }
 
 fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
@@ -384,7 +409,7 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
                 "id": one.task.id, "seal": one.seal(), "from": person.name, "agent": one.agent,
                 "project": one.task.project, "title": one.task.title, "body": one.task.body,
                 "at": one.received_at, "approved": tasks::is_approved(store, person, &one),
-                "progress": one.progress, "in_advance": one.in_advance, "stopping": one.stop,
+                "progress": one.progress, "in_advance": one.in_advance, "in_session": one.in_session, "stopping": one.stop,
                 "report": one.report, "report_shared": one.report_shared(),
                 "report_blocked": one.report.is_some().then(|| runner::report_blocked(settings, &one)),
                 "branch": one.branch, "files": one.files, "problem": one.problem,
@@ -392,13 +417,16 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
         });
     let rules = settings.tasks.rules.iter().map(|rule| {
         json!({"machine": rule.machine, "person": name(rule.machine), "project": rule.project,
-            "accept": rule.accept, "send_per_day": rule.send_per_day})
+            "share": rule.share, "accept": rule.accept, "send_per_day": rule.send_per_day})
     });
-    let on = settings.tasks.program.is_some();
+    let background = settings.tasks.program.is_some();
     Ok(json!({
-        "on": on,
+        "on": settings.tasks.are_taken(),
+        "background": background,
         "program": settings.tasks.program.clone().or_else(runner::find_program),
-        "minutes": if on { settings.tasks.minutes } else { runner::DEFAULT_MINUTES },
+        "send_per_day": tasks::FREE_TASKS_PER_DAY,
+        "accept_per_day": tasks::STARTS_PER_DAY,
+        "minutes": if background { settings.tasks.minutes } else { runner::DEFAULT_MINUTES },
         "sent": sent.collect::<Vec<_>>(),
         "received": received.collect::<Vec<_>>(),
         "rules": rules.collect::<Vec<_>>(),
@@ -423,12 +451,18 @@ struct Input {
     /// The other person's name.
     #[serde(default)]
     person: String,
+    level: Option<Level>,
     #[serde(default)]
-    full: bool,
+    on: bool,
     #[serde(default)]
     minutes: u64,
+    /// Projects to share freely with the person who is being connected.
     #[serde(default)]
-    accept_days: u64,
+    free: Vec<String>,
+    #[serde(default)]
+    share: bool,
+    #[serde(default)]
+    accept: bool,
     #[serde(default)]
     accept_per_day: usize,
     #[serde(default)]
@@ -534,23 +568,22 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
         }
         "unlock" => {
             let (owner, approver) = with_password()?;
-            let token = random()?;
-            page.unlocked().push(Unlocked {
-                token: hash(&token),
-                since: Instant::now(),
-                until: now() + UNLOCK_TIME.as_secs(),
-                owner,
-                approver,
-            });
-            // So that the key does not stay in memory after the tab is closed.
-            let page = Arc::downgrade(page);
-            Handle::current().spawn(async move {
-                tokio::time::sleep(UNLOCK_TIME).await;
-                if let Some(page) = page.upgrade() {
-                    drop(page.unlocked());
-                }
-            });
-            return Ok(json!({"token": token, "seconds": UNLOCK_TIME.as_secs()}));
+            return keep_unlocked(page, owner, approver);
+        }
+        "set-up" => {
+            let password = input.new_password.as_ref().context("the password is missing")?;
+            store.set_up(&input.name, password)?;
+            // They just typed it, and the next steps need it too.
+            let owner = store.owner()?;
+            let approver = Arc::new(owner.unlock(password)?);
+            return keep_unlocked(page, owner, approver);
+        }
+        "connect-agent" => {
+            let agent = AGENTS.into_iter().find(|agent| agent.id() == input.id);
+            let program = std::env::current_exe()?;
+            let program = program.to_str().context("the path to thisbe is not valid text")?;
+            let changes = connect::install(agent.context("choose an agent")?, program)?;
+            return Ok(json!({"changes": changes}));
         }
         "lock" => {
             let token = input.unlocked.as_ref().map(|token| hash(token));
@@ -606,8 +639,16 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             };
             let (owner, approver) = unlock()?;
             let ticket = random()?;
+            ensure!(
+                !input.accept || !input.free.is_empty(),
+                "choose a project to share freely first"
+            );
+            let free = Free {
+                projects: input.free,
+                accept: input.accept,
+            };
             let (store, network) = (store.clone(), page.network.clone());
-            let new = Meeting::start(store, network, invite, owner, approver, &ticket)?;
+            let new = Meeting::start(store, network, invite, owner, approver, &ticket, free)?;
             *page.meeting() = Some(new);
             return Ok(json!({"ticket": ticket}));
         }
@@ -638,9 +679,14 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             let (_, approver) = unlock()?;
             tasks::approve(store, &approver, &input.id, &input.seal)?;
         }
+        "send-task" => tasks::send_freely(store, &input.id, &input.seal)?,
         "forget-task" => tasks::forget(store, &input.id)?,
         "accept-task" => {
-            let level = if input.full { Level::Full } else { Level::Edit };
+            let level = input.level.context("choose what your agent may do")?;
+            ensure!(
+                level == Level::Session || store.settings()?.tasks.program.is_some(),
+                "working in the background is turned off"
+            );
             let (_, approver) = unlock()?;
             tasks::accept(store, &approver, &input.id, &input.seal, level)?;
         }
@@ -660,11 +706,12 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
                 "" => None,
                 path => Some(runner::check_program(Path::new(path))?),
             };
-            change(&|s| match &program {
-                Some(program) => s.tasks.turn_on(program.clone(), input.minutes),
-                None => {
-                    s.tasks.program = None;
-                    Ok(())
+            change(&|s| {
+                s.tasks.in_session = input.on;
+                s.tasks.program = None;
+                match &program {
+                    Some(program) if input.on => s.tasks.turn_on(program.clone(), input.minutes),
+                    _ => Ok(()),
                 }
             })?;
         }
@@ -676,18 +723,19 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
                 "choose a shared project"
             );
             ensure!(
-                input.accept_days <= 365 && input.accept_per_day <= 100 && input.send_per_day <= 100,
+                input.accept_per_day <= 100 && input.send_per_day <= 100,
                 "that is too much"
             );
             let accept = Accept {
-                until: now() + input.accept_days * 24 * 60 * 60,
+                until: None,
                 per_day: input.accept_per_day,
             };
             s.tasks.allow(Rule {
                 machine,
                 project: input.name.clone(),
-                accept: (input.accept_days > 0 && input.accept_per_day > 0).then_some(accept),
-                send_per_day: (input.send_per_day > 0).then_some(input.send_per_day),
+                share: input.share,
+                accept: (input.accept && input.accept_per_day > 0).then_some(accept),
+                send_per_day: (input.share && input.send_per_day > 0).then_some(input.send_per_day),
             });
             Ok(())
         })?,
@@ -702,6 +750,19 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             notes::approve(store, &owner, &approver, &id, &draft)?;
             record(store);
         }
+        "share-draft" => {
+            let (id, draft) = notes::find_draft(store, &input.id)?;
+            ensure!(
+                seal(&id, &draft) == input.seal,
+                "this draft has changed; read it again"
+            );
+            let names = notes::share_freely(store, &id)?;
+            ensure!(
+                !names.is_empty(),
+                "this can't be shared without your approval now, for example because today's limit is reached"
+            );
+        }
+        "remove-free-note" => notes::remove_free(store, &own_note()?)?,
         "remove-note" => {
             let id = own_note()?;
             let (owner, approver) = unlock()?;
@@ -717,16 +778,44 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             return Ok(json!({"versions": versions}));
         }
         "add-project" => change(&|s| s.projects.add(&input.name, &input.folder).map(drop))?,
-        "remove-project" => change(&|s| s.projects.remove(&input.name))?,
+        "remove-project" => change(&|s| s.remove_project(&input.name))?,
         "add-word" => change(&|s| s.private_words.add(&input.name))?,
         "remove-word" => change(&|s| s.private_words.remove(&input.name))?,
         "remove-person" => {
-            change(&|s| s.people.remove(&input.name).map(drop))?;
+            change(&|s| s.remove_person(&input.name))?;
             daemon::tidy_all(store, &store.settings()?)?;
         }
         _ => bail!("unknown action"),
     }
     Ok(json!({}))
+}
+
+/// Lets the tab that asked approve things for a while.
+fn keep_unlocked(page: &Arc<Page>, owner: Owner, approver: Arc<Approver>) -> Result<Value> {
+    let token = random()?;
+    page.unlocked().push(Unlocked {
+        token: hash(&token),
+        since: Instant::now(),
+        until: now() + UNLOCK_TIME.as_secs(),
+        owner,
+        approver,
+    });
+    // So that the key does not stay in memory after the tab is closed.
+    let page = Arc::downgrade(page);
+    Handle::current().spawn(async move {
+        tokio::time::sleep(UNLOCK_TIME).await;
+        if let Some(page) = page.upgrade() {
+            drop(page.unlocked());
+        }
+    });
+    Ok(json!({"token": token, "seconds": UNLOCK_TIME.as_secs()}))
+}
+
+/// Remembers the folder in which `thisbe` was started, to suggest its project.
+pub fn suggest(store: &Store, folder: &Path) -> Result<()> {
+    let folder = dunce::canonicalize(folder)?;
+    let project = folder.ancestors().find(|folder| folder.join(".git").exists());
+    store.write(Path::new(SUGGESTION), &project)
 }
 
 fn hash(token: &str) -> [u8; 32] {

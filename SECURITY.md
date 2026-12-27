@@ -21,7 +21,7 @@ otherwise.
 
 | Situation | Protection |
 |---|---|
-| An agent shares something private by mistake | Only listed projects and fixed fields are sent, after a scan for secrets and private words |
+| An agent shares something private by mistake | You approve each note and task, unless you share freely with someone. Only listed projects and fixed fields are sent, after a scan for secrets and private words |
 | An agent, or text that misleads it, tries to approve something | Approval needs your password, a passkey that you touch, or a web page tab that you unlocked with the password. Settings and notes are signed with a key made from the password, which is only stored encrypted for your passkeys |
 | A stranger connects | Only paired machines are accepted. iroh verifies the machine's key |
 | Someone reads or replaces an invite on its way | Both people compare four words. Each side is committed to its part before the words are known |
@@ -30,9 +30,10 @@ otherwise.
 | A connected person's agent sends text that tries to give instructions | Agents see it only on request, labelled as data. Only a task can start an agent |
 | Someone changes a note or invents one in another person's name | Notes are signed by their author and checked on arrival and whenever they are read |
 | Another website open in your browser tries to use Thisbe's page | The page is off by default, listens on this computer only, checks the address and origin of each request, and needs a key that only the sign-in link has |
-| A connected person, or someone who broke into their machine, sends a harmful task | Tasks are refused until you turn them on. Each one needs your signed approval, unless you allowed that person in advance for a project, a number per day and a limited time. Then the agent can only read and change files in a copy, without commands or internet |
+| A connected person, or someone who broke into their machine, sends a harmful task | Tasks are refused until you turn them on. Each one needs your signed approval, unless you allowed that person in advance for a project and a number per day. Then an agent in the background can only read and change files in a copy, without commands or internet, and one in your open session asks you what it always asks |
 | A task leaves something behind that harms you later | The changes are committed to their own branch without running hooks, and the copy is deleted. Nothing is merged |
-| Agents keep each other busy | An agent can't send tasks alone unless you allowed it, there are daily limits, and nothing is sent alone while a received task runs |
+| Agents keep each other busy | An agent can't send notes or tasks alone unless you share freely, there are daily limits, and nothing is sent alone while a received task runs in the background |
+| An agent changes or removes a note you approved | Notes that are shared freely are signed with the machine's key, which never replaces your approval |
 | Someone watches the network or runs a relay | Contents are encrypted end to end |
 
 ## What it does not protect against
@@ -40,6 +41,8 @@ otherwise.
 - **Malicious software running as you.** It could replace Thisbe's files or
   record your password as you type it. If it kept a copy of older settings you
   approved, it could also put those back.
+- **What your agents share freely.** If you allow it, nobody reads it first. The scan
+  doesn't recognise every secret, and can't know what else is private to you.
 - **What you approve or merge.** A task with "everything your own agent may do"
   can reach whatever your agent can. Read the changes from any task before you run
   or merge them: tests, build files and agent settings can contain commands.
@@ -66,7 +69,8 @@ otherwise.
 
 The key for the web page can be read by programs running as you, including your
 agents. It shows status and notes and can save, delete and hide drafts and notes
-locally, but sharing or changing settings still needs your approval. The token of
+locally, and share where you allowed sharing freely. Changing settings and anything
+else still needs your approval. The token of
 an unlocked tab is only in that tab's and Thisbe's memory, never in a file.
 
 ## Scope
@@ -75,7 +79,7 @@ Things that are in scope:
 
 - Sending anything outside the listed projects and fields
 - Approving something, such as a note, without the approval password, a touched
-  passkey or an unlocked tab
+  passkey or an unlocked tab, or sharing freely with someone it wasn't allowed for
 - Getting a changed or invented note accepted as someone else's
 - Receiving status, or having it accepted, without being connected
 - Getting past the four-word comparison while pairing

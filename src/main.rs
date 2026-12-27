@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::io::{BufRead, IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -19,11 +19,13 @@ use thisbe::{connect, daemon, inbox, mcp, passkeys, repo, service, version, web}
 use zeroize::Zeroizing;
 
 /// Share what your coding agents are working on with people you trust.
+///
+/// Run it without a command to open Thisbe in your browser.
 #[derive(Parser)]
 #[command(version = version::text())]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -222,7 +224,11 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     let store = Store::new(Store::default_dir()?);
-    match cli.command {
+    let Some(command) = cli.command else {
+        open(&store)?;
+        return Ok(ExitCode::SUCCESS);
+    };
+    match command {
         Commands::Setup { name } => {
             ensure!(!store.is_set_up(), "Thisbe is already set up");
             say!("Choose an approval password of at least {MIN_PASSWORD_CHARS} characters.");
@@ -232,20 +238,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Start { home } => {
             let store = home.as_ref().map_or(store, Store::new);
-            store.settings()?;
-            service::start(&std::env::current_exe()?, &store, home.as_deref())?;
-            // Wait to see whether it keeps running, for example if `thisbe run` is open elsewhere.
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            // Windows can take longer.
-            let mut tries = 0;
-            while !daemon::is_running(&store)? && tries < 40 {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            ensure!(
-                daemon::is_running(&store)?,
-                "it did not start; try `thisbe run` to see why"
-            );
+            start(&store, home.as_deref())?;
             say!("Thisbe is running in the background, and will start when you log in.");
         }
         Commands::Stop => {
@@ -266,10 +259,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Commands::Run => {
-            let settings = store.settings()?;
-            let network = Network::Public {
-                relay: settings.relay,
+            let relay = match store.is_set_up() {
+                true => store.settings()?.relay,
+                false => None,
             };
+            let network = Network::Public { relay };
             say!("Thisbe is running. Press Ctrl+C to stop.");
             let stop = stop_signal(store.clone());
             async_runtime()?.block_on(daemon::run(store, network, stop))?;
@@ -292,7 +286,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Commands::People(PeopleCommand::Remove { name }) => {
             change(&store, &format!("Stop sharing with {name:?}?"), |s| {
-                s.people.remove(&name).map(drop)
+                s.remove_person(&name)
             })?;
             daemon::tidy_all(&store, &store.settings()?)?;
             say!("Removed. They keep what they already received.");
@@ -315,7 +309,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Project(ProjectCommand::Remove { name }) => {
             change(&store, &format!("Stop sharing {name:?}?"), |s| {
-                s.projects.remove(&name)
+                s.remove_project(&name)
             })?;
             say!("No longer shared.");
         }
@@ -535,8 +529,39 @@ fn ssh_address() -> String {
     }
 }
 
+/// Starts Thisbe if needed and opens its page, which guides through everything else.
+fn open(store: &Store) -> Result<()> {
+    if store.is_set_up() {
+        store.settings()?;
+    }
+    if !daemon::is_running(store)? {
+        start(store, None)?;
+    }
+    web::suggest(store, &std::env::current_dir()?)?;
+    open_web_page(store, None)
+}
+
+fn start(store: &Store, home: Option<&Path>) -> Result<()> {
+    if store.is_set_up() {
+        store.settings()?;
+    }
+    service::start(&std::env::current_exe()?, store, home)?;
+    // Wait to see whether it keeps running, for example if `thisbe run` is open elsewhere.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    // Windows can take longer.
+    let mut tries = 0;
+    while !daemon::is_running(store)? && tries < 40 {
+        tries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    ensure!(
+        daemon::is_running(store)?,
+        "it did not start; try `thisbe run` to see why"
+    );
+    Ok(())
+}
+
 fn open_web_page(store: &Store, port: Option<u16>) -> Result<()> {
-    store.settings()?;
     ensure!(
         daemon::is_running(store)?,
         "Thisbe is not running; run `thisbe start` first"
@@ -624,6 +649,11 @@ fn manage_notes(store: &Store, command: NotesCommand) -> Result<()> {
                 replaces: replaces.as_deref(),
             };
             let id = notes::draft(store, &folder, new)?;
+            let names = notes::share_freely(store, &id)?;
+            if !names.is_empty() {
+                say!("Shared with {}, as you allowed.", names.join(", "));
+                return Ok(());
+            }
             say!(
                 "Saved as a draft. To share it: thisbe notes approve {}",
                 notes::short(&id)
@@ -1009,7 +1039,8 @@ fn connect(agent: Agent, install: bool) -> Result<()> {
     let program = std::env::current_exe()?;
     let program = program.to_str().context("the path to thisbe is not valid text")?;
     if install {
-        install_for(agent, program)?;
+        let changes = connect::install(agent, program)?;
+        changes.iter().for_each(|change| say!("{change}"));
     } else {
         show_settings(agent, program)?;
         say!("\nOr let Thisbe do this: thisbe connect {} --install", agent.id());
@@ -1018,46 +1049,11 @@ fn connect(agent: Agent, install: bool) -> Result<()> {
     Ok(())
 }
 
-fn install_for(agent: Agent, program: &str) -> Result<()> {
-    let dirs = directories::BaseDirs::new().context("could not find your home folder")?;
-    match agent {
-        Agent::ClaudeCode => {
-            let folder = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
-            let folder = folder.map_or_else(|| dirs.home_dir().join(".claude"), PathBuf::from);
-            let changes = connect::install_claude_hooks(&folder, program)?;
-            changes.iter().for_each(|change| say!("{change}"));
-            // Claude Code changes the file with its tools often, so it has to do this itself.
-            let claude = |arguments: &[&str]| {
-                let output = std::process::Command::new("claude").args(arguments).output();
-                output.is_ok_and(|o| o.status.success())
-            };
-            claude(&["mcp", "remove", "--scope", "user", "thisbe"]);
-            if claude(&["mcp", "add", "--scope", "user", "thisbe", "--", program, "mcp"]) {
-                say!("Added the tools to Claude Code");
-            } else {
-                say!(
-                    "Could not add the tools. Run this yourself:\n\n    {}",
-                    claude_tools(program)
-                );
-            }
-        }
-        Agent::Antigravity => {
-            let changes = connect::install_antigravity(&dirs.home_dir().join(".gemini/config"), program)?;
-            changes.iter().for_each(|change| say!("{change}"));
-        }
-    }
-    Ok(())
-}
-
-fn claude_tools(program: &str) -> String {
-    format!("claude mcp add --scope user thisbe -- \"{program}\" mcp")
-}
-
 fn show_settings(agent: Agent, program: &str) -> Result<()> {
     let show = |value| serde_json::to_string_pretty(&value);
     match agent {
         Agent::ClaudeCode => {
-            say!("1. Add the tools:\n\n    {}\n", claude_tools(program));
+            say!("1. Add the tools:\n\n    {}\n", connect::claude_tools(program));
             say!("2. Merge this into ~/.claude/settings.json, keeping any hooks you already have:\n");
             say!("{}", show(connect::claude_hooks(program))?);
         }

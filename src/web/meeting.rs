@@ -16,6 +16,7 @@ use crate::approval::{Approver, Owner};
 use crate::network::Network;
 use crate::pairing::{self, INVITE_LIFETIME, Invite, Me, Meet};
 use crate::store::{Store, now};
+use crate::tasks::Rule;
 
 #[derive(Serialize)]
 #[serde(tag = "stage", rename_all = "lowercase")]
@@ -26,6 +27,13 @@ enum Stage {
     Finishing,
     Done { name: String },
     Failed { error: String },
+}
+
+/// What the person allowed for whoever they are connecting with.
+pub(super) struct Free {
+    pub(super) projects: Vec<String>,
+    /// Whether tasks from them may start without asking.
+    pub(super) accept: bool,
 }
 
 struct Shared {
@@ -79,6 +87,7 @@ impl Meeting {
         owner: Owner,
         approver: Arc<Approver>,
         ticket: &str,
+        free: Free,
     ) -> Result<Self> {
         let settings = store.settings()?;
         let me = Me::new(&settings.person, &owner, &approver, store.machine_key()?)?;
@@ -91,7 +100,19 @@ impl Meeting {
             let network = network.with_relay(settings.relay);
             let result = async {
                 let person = pairing::meet(&network, invite, &me, &page).await?;
-                let save = move || store.change(&owner, &approver, |s| s.people.add(person));
+                let save = move || {
+                    store.change(&owner, &approver, |s| {
+                        let machine = person.machine;
+                        let name = s.people.add(person)?;
+                        for project in free.projects {
+                            // It may have been removed meanwhile.
+                            if s.projects.iter().any(|p| p.name == project) {
+                                s.tasks.allow(Rule::free(machine, project, free.accept));
+                            }
+                        }
+                        Ok(name)
+                    })
+                };
                 tokio::task::spawn_blocking(save).await?
             };
             let stage = match result.await {

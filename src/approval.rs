@@ -12,6 +12,7 @@ use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use anyhow::{Context, Result, bail, ensure};
 use argon2::{Algorithm, Argon2, Params, Version};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -54,6 +55,10 @@ pub enum Purpose {
     TaskStart,
     /// What the agent wrote when it was done.
     TaskReport,
+    /// Like [`Purpose::Note`], but signed by the machine under a permission and not by the person.
+    FreeNote,
+    /// Like [`Purpose::TaskReport`], but signed by the machine.
+    FreeReport,
 }
 
 impl Purpose {
@@ -66,6 +71,8 @@ impl Purpose {
             Purpose::Task => "thisbe/v1/task",
             Purpose::TaskStart => "thisbe/v1/task-start",
             Purpose::TaskReport => "thisbe/v1/task-report",
+            Purpose::FreeNote => "thisbe/v1/free-note",
+            Purpose::FreeReport => "thisbe/v1/free-report",
         }
     }
 }
@@ -178,6 +185,21 @@ impl Approver {
         let signature = to_hex(&self.0.sign(&message(purpose, &payload)).to_bytes());
         Ok(Signed { payload, signature })
     }
+}
+
+/// Signs with the machine's own key, which its agents could use too. This only shows which machine
+/// something is from, so it is never accepted where the person's approval is needed.
+pub fn sign_freely<T: Serialize>(machine: &SecretKey, purpose: Purpose, content: &T) -> Result<Signed> {
+    ensure!(
+        matches!(purpose, Purpose::FreeNote | Purpose::FreeReport),
+        "that needs the person's approval"
+    );
+    Approver(SigningKey::from_bytes(&machine.to_bytes())).sign(purpose, content)
+}
+
+/// Opens what [`sign_freely`] made on this machine.
+pub fn open_free<T: DeserializeOwned>(machine: &EndpointId, purpose: Purpose, signed: &Signed) -> Result<T> {
+    open_signed(&to_hex(machine.as_bytes()), purpose, signed)
 }
 
 fn message(purpose: Purpose, payload: &str) -> Vec<u8> {

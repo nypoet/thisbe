@@ -4,7 +4,7 @@
 //! allowed the sender in advance. Both are signed with their approval key, and [`crate::runner`] checks
 //! them again right before it starts, so editing the files here starts nothing.
 //!
-//! An agent can only draft a task, unless its person allowed it to send alone to someone.
+//! An agent can only draft a task, unless its person allowed free sharing with someone.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
-use crate::approval::{Approver, Purpose, Signed, open_signed, to_hex};
+use crate::approval::{Approver, Purpose, Signed, open_free, open_signed, sign_freely, to_hex};
 use crate::notes::{self, Content, full_id, new_id};
 use crate::settings::{KeyChange, Person, Settings};
 use crate::status::clean_line;
@@ -36,7 +36,10 @@ const MAX_WAITING_PER_PERSON: usize = 20;
 /// Part of the approved settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSettings {
-    /// Claude Code's program. Without it, this machine takes no tasks.
+    /// Whether this machine takes tasks that the person's agent works on in an open session.
+    #[serde(default)]
+    pub in_session: bool,
+    /// Claude Code's program, for working on tasks in the background.
     pub program: Option<PathBuf>,
     /// How long one task may run.
     pub minutes: u64,
@@ -48,31 +51,65 @@ pub struct TaskSettings {
 pub struct Rule {
     pub machine: EndpointId,
     pub project: String,
-    /// Their tasks start without asking, until this time and at most this many a day.
+    /// The person's own side sends notes, tasks and reports without asking.
+    #[serde(default)]
+    pub share: bool,
+    /// Their tasks start without asking, at most this many a day.
     pub accept: Option<Accept>,
-    /// The person's own agents may send this many a day without asking.
+    /// How many tasks a day may be sent without asking.
     pub send_per_day: Option<usize>,
+}
+
+impl Rule {
+    /// Notes, tasks and reports go to this machine without asking. If `accept`, its tasks also start here.
+    pub fn free(machine: EndpointId, project: String, accept: bool) -> Self {
+        Rule {
+            machine,
+            project,
+            share: true,
+            accept: accept.then_some(Accept {
+                until: None,
+                per_day: STARTS_PER_DAY,
+            }),
+            send_per_day: Some(FREE_TASKS_PER_DAY),
+        }
+    }
 }
 
 /// Always with [`Level::Edit`]. More than that needs an approval for each task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Accept {
-    pub until: u64,
+    /// If set, the permission ends then.
+    #[serde(default)]
+    pub until: Option<u64>,
     pub per_day: usize,
 }
 
+/// What the page suggests. One task may lead to another, so there is always a limit.
+pub const FREE_TASKS_PER_DAY: usize = 20;
+pub const STARTS_PER_DAY: usize = 5;
+
 impl TaskSettings {
+    pub fn are_taken(&self) -> bool {
+        self.in_session || self.program.is_some()
+    }
+
     fn rule(&self, machine: &EndpointId, project: &str) -> Option<&Rule> {
         self.rules
             .iter()
             .find(|rule| rule.machine == *machine && rule.project == project)
     }
 
+    /// Whether notes and reports about this project may go to this machine without asking.
+    pub fn shares_freely(&self, machine: &EndpointId, project: &str) -> bool {
+        self.rule(machine, project).is_some_and(|rule| rule.share)
+    }
+
     /// Replaces what was allowed for this person and project.
     pub fn allow(&mut self, rule: Rule) {
         self.rules
             .retain(|old| old.machine != rule.machine || old.project != rule.project);
-        if rule.accept.is_some() || rule.send_per_day.is_some() {
+        if rule.share || rule.accept.is_some() || rule.send_per_day.is_some() {
             self.rules.push(rule);
         }
     }
@@ -86,6 +123,9 @@ pub enum Level {
     Edit,
     /// Whatever the person's own agent may do.
     Full,
+    /// Not started by Thisbe: an agent in a session that the person has open works on it, with any limits
+    /// and questions it always has. So this works with every agent that can use Thisbe's tools.
+    Session,
 }
 
 // What is sent
@@ -206,6 +246,9 @@ pub struct Received {
     /// Whether it started because the sender was allowed in advance.
     #[serde(default)]
     pub in_advance: bool,
+    /// Whether it is for a session that the person has open. [`Start`] decides, and this is only shown.
+    #[serde(default)]
+    pub in_session: bool,
     #[serde(default)]
     pub started_at: u64,
     #[serde(default)]
@@ -325,6 +368,34 @@ fn may_go_alone(settings: &Settings, sent: &[Sent], one: &Sent) -> bool {
     earlier.count() < limit
 }
 
+/// Sends a draft without a password, if the person allowed that for the receiver.
+pub fn send_freely(store: &Store, id: &str, seal: &str) -> Result<()> {
+    let settings = store.settings()?;
+    let _lock = store.lock(LOCK)?;
+    let mut one: Sent = find(store, SENT, id)?;
+    ensure!(!one.send, "this was already sent");
+    ensure!(one.seal() == seal, "this task has changed; read it again");
+    let reasons = one.task.content().blocked(&settings);
+    ensure!(reasons.is_empty(), "this can't be sent: {}", reasons.join("; "));
+    ensure!(
+        may_go_alone(&settings, &all_sent(store)?, &one),
+        "this needs your approval, because today's limit is reached or it isn't allowed"
+    );
+    one.send = true;
+    store.write(&file(SENT, id), &one)
+}
+
+/// Whether an agent is working on someone else's task now. Nothing is shared freely meanwhile.
+pub(crate) fn is_busy(store: &Store) -> Result<bool> {
+    let mut all = all_received(store)?.into_iter();
+    Ok(all.any(|one| runs_alone(&one)))
+}
+
+/// Whether an agent is working on it now without the person.
+pub(crate) fn runs_alone(one: &Received) -> bool {
+    one.progress == Progress::Working && !one.in_session
+}
+
 pub fn approve(store: &Store, approver: &Approver, id: &str, seal: &str) -> Result<()> {
     let _lock = store.lock(LOCK)?;
     let mut sent: Sent = find(store, SENT, id)?;
@@ -354,7 +425,8 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<(EndpointId, M
     let owner = store.owner()?;
     let old_keys = settings.key_changes.iter().map(|change| change.old_key.as_str());
     let keys: Vec<_> = [owner.public_key()].into_iter().chain(old_keys).collect();
-    let busy = received.iter().any(|one| one.progress == Progress::Working);
+    let me = store.machine_key()?.public();
+    let busy = received.iter().any(runs_alone);
     for one in &sent {
         let old = one.task.written_at + WAIT_SECONDS < now();
         let approved = match &one.approval {
@@ -386,7 +458,10 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<(EndpointId, M
             keys.iter().any(|key| {
                 open_signed::<Report>(key, Purpose::TaskReport, signed)
                     .is_ok_and(|report| report.task == one.task.id)
-            })
+            }) || (settings.tasks.shares_freely(&one.from, &one.task.project)
+                && open_free::<Report>(&me, Purpose::FreeReport, signed).is_ok_and(|report| {
+                    report.task == one.task.id && report_is_clean(settings, &one.task, &report)
+                }))
         });
         messages.push((
             one.from,
@@ -451,7 +526,7 @@ fn receive_task(
         return Ok(());
     }
     let settings = store.settings()?;
-    let taken = settings.tasks.program.is_some() && settings.projects.iter().any(|p| p.name == task.project);
+    let taken = settings.tasks.are_taken() && settings.projects.iter().any(|p| p.name == task.project);
     let progress = if taken {
         Progress::Waiting
     } else {
@@ -467,6 +542,7 @@ fn receive_task(
         progress,
         start: None,
         in_advance: false,
+        in_session: false,
         started_at: 0,
         stop: false,
         report: None,
@@ -499,7 +575,8 @@ fn receive_progress(
     );
     let report = report
         .map(|signed| -> Result<String> {
-            let report: Report = open_by(store, person, Purpose::TaskReport, &signed)?;
+            let report: Report = open_by(store, person, Purpose::TaskReport, &signed)
+                .or_else(|_| open_free(&person.machine, Purpose::FreeReport, &signed))?;
             ensure!(report.task == id, "that report is for another task");
             let content = Content::new(old.task.project.clone(), &old.task.title, &report.text)?;
             ensure!(content.body == report.text, "the report has extra spaces");
@@ -546,8 +623,70 @@ pub fn accept(store: &Store, approver: &Approver, id: &str, seal: &str, level: L
             level,
         };
         one.start = Some(approver.sign(Purpose::TaskStart, &start)?);
+        if level == Level::Session {
+            one.in_session = true;
+            one.progress = Progress::Working;
+            one.started_at = now();
+        }
         Ok(())
     })
+}
+
+/// The tasks in this project that an open session may work on, oldest first.
+pub fn for_session(store: &Store, folder: &Path) -> Result<Vec<Received>> {
+    let settings = store.settings()?;
+    let project = settings.projects.containing(folder);
+    let project = project.context("this folder is not in a shared project")?;
+    let owner = store.owner()?;
+    let mut all = all_received(store)?;
+    let allowed = |one: &Received| {
+        if one.task.project != project.name || settings.people.with_machine(&one.from).is_none() {
+            return false;
+        }
+        // Checked again, so that editing the file approves nothing.
+        if let Some(signed) = &one.start {
+            let start = owner.open::<Start>(Purpose::TaskStart, signed);
+            return one.progress == Progress::Working
+                && start.is_ok_and(|start| start.level == Level::Session && start.task == seal(&one.task));
+        }
+        // Allowed in advance. If Thisbe may work in the background, that is where these run.
+        settings.tasks.in_session
+            && settings.tasks.program.is_none()
+            && match one.progress {
+                Progress::Working => one.in_advance && one.in_session,
+                Progress::Waiting => may_start(&settings, &all, one),
+                _ => false,
+            }
+    };
+    let found: Vec<bool> = all.iter().map(allowed).collect();
+    let mut found = found.into_iter();
+    all.retain(|_| found.next().unwrap_or_default());
+    all.reverse();
+    Ok(all)
+}
+
+/// Ends a task that an open session worked on. Returns whether the report is sent without asking.
+pub fn finish(store: &Store, folder: &Path, id: &str, report: &str) -> Result<bool> {
+    let known = for_session(store, folder)?.into_iter().map(|one| one.task);
+    let mut found = known.filter(|task| id.len() >= 8 && task.id.starts_with(id));
+    let task = found
+        .next()
+        .context("your user approved no such task for this project")?;
+    let content = Content::new(task.project, &task.title, report)?;
+    let reasons = content.blocked(&store.settings()?);
+    ensure!(
+        reasons.is_empty(),
+        "Blocked, and not saved: {}",
+        reasons.join("; ")
+    );
+    change_received(store, &task.id, |one| {
+        ensure!(one.progress == Progress::Working, "it is already over");
+        one.progress = Progress::Finished;
+        one.report = Some(content.body);
+        Ok(())
+    })?;
+    share_report(store, &task.id)?;
+    Ok(find::<Received>(store, RECEIVED, &task.id)?.report_shared())
 }
 
 /// Turns a waiting task down, or stops one that is running.
@@ -557,6 +696,11 @@ pub fn end(store: &Store, id: &str) -> Result<()> {
             Progress::Waiting => {
                 one.progress = Progress::Ended {
                     reason: Reason::Declined,
+                }
+            }
+            Progress::Working if one.in_session => {
+                one.progress = Progress::Ended {
+                    reason: Reason::Stopped,
                 }
             }
             Progress::Working => one.stop = true,
@@ -584,6 +728,33 @@ pub fn approve_report(store: &Store, approver: &Approver, id: &str, seal: &str) 
     })
 }
 
+/// Sends the report without asking, if the person allowed that for the sender. Not for an agent that worked
+/// alone and could reach everything, because the task itself comes from someone else.
+pub(crate) fn share_report(store: &Store, id: &str) -> Result<()> {
+    let settings = store.settings()?;
+    let key = store.machine_key()?;
+    change_received(store, id, |one| {
+        let Some(text) = one.report.clone() else {
+            return Ok(());
+        };
+        let report = Report {
+            task: id.to_owned(),
+            text,
+        };
+        if settings.tasks.shares_freely(&one.from, &one.task.project)
+            && report_is_clean(&settings, &one.task, &report)
+        {
+            one.report_approval = Some(sign_freely(&key, Purpose::FreeReport, &report)?);
+        }
+        Ok(())
+    })
+}
+
+fn report_is_clean(settings: &Settings, task: &Task, report: &Report) -> bool {
+    Content::new(task.project.clone(), &task.title, &report.text)
+        .is_ok_and(|content| content.body == report.text && content.blocked(settings).is_empty())
+}
+
 pub(crate) fn change_received<T>(
     store: &Store,
     id: &str,
@@ -604,6 +775,39 @@ pub(crate) fn must_stop(store: &Store, id: &str) -> Result<bool> {
     Ok(one.stop || !connected || settings.tasks.program.is_none())
 }
 
+/// Whether the person allowed the sender's tasks in advance, and today's limit is not reached.
+fn may_start(settings: &Settings, all: &[Received], one: &Received) -> bool {
+    let rule = settings.tasks.rule(&one.from, &one.task.project);
+    let Some(accept) = rule.and_then(|rule| rule.accept.as_ref()) else {
+        return false;
+    };
+    let today = all.iter().filter(|other| {
+        other.in_advance
+            && other.started_at + DAY > now()
+            && (other.from, &other.task.project) == (one.from, &one.task.project)
+    });
+    accept.until.is_none_or(|until| now() < until) && today.count() < accept.per_day
+}
+
+/// Hands the next task to an open session. Returns how many more there are.
+pub fn take_next(store: &Store, folder: &Path) -> Result<Option<(Received, usize)>> {
+    let waiting = for_session(store, folder)?;
+    let Some(one) = waiting.first() else {
+        return Ok(None);
+    };
+    if one.progress == Progress::Waiting {
+        change_received(store, &one.task.id, |now_kept| {
+            ensure!(now_kept.progress == Progress::Waiting, "it was just taken");
+            now_kept.progress = Progress::Working;
+            now_kept.in_advance = true;
+            now_kept.in_session = true;
+            now_kept.started_at = now();
+            Ok(())
+        })?;
+    }
+    Ok(Some((one.clone(), waiting.len() - 1)))
+}
+
 /// The next task that may start now, and what its agent may do. Marks it as started.
 pub(crate) fn start_next(store: &Store) -> Result<Option<(Received, Level)>> {
     if !store.path(RECEIVED).exists() {
@@ -621,16 +825,10 @@ pub(crate) fn start_next(store: &Store) -> Result<Option<(Received, Level)>> {
         settings.people.with_machine(&one.from)?;
         if let Some(signed) = &one.start {
             let start: Start = owner.open(Purpose::TaskStart, signed).ok()?;
-            return (start.task == seal(&one.task)).then_some((start.level, false));
+            let ours = start.level != Level::Session && start.task == seal(&one.task);
+            return ours.then_some((start.level, false));
         }
-        let rule = settings.tasks.rule(&one.from, &one.task.project)?;
-        let accept = rule.accept.as_ref()?;
-        let today = all.iter().filter(|other| {
-            other.in_advance
-                && other.started_at + DAY > now()
-                && (other.from, &other.task.project) == (one.from, &one.task.project)
-        });
-        (now() < accept.until && today.count() < accept.per_day).then_some((Level::Edit, true))
+        may_start(&settings, &all, one).then_some((Level::Edit, true))
     };
     let next = all.iter().find_map(|one| {
         let ready = one.progress == Progress::Waiting && one.received_at + WAIT_SECONDS > now();
@@ -658,7 +856,7 @@ pub fn tidy(store: &Store, settings: &Settings) -> Result<()> {
     for one in all_received(store)? {
         let path = file(RECEIVED, &one.task.id);
         let gone = settings.people.with_machine(&one.from).is_none();
-        if one.progress != Progress::Working && (gone || one.received_at + KEEP_SECONDS < now()) {
+        if !runs_alone(&one) && (gone || one.received_at + KEEP_SECONDS < now()) {
             fs::remove_file(store.path(path))?;
         } else if one.progress == Progress::Waiting && one.received_at + WAIT_SECONDS < now() {
             let progress = Progress::Ended {

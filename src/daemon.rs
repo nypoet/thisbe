@@ -5,6 +5,7 @@
 //! read or were changed without approval, everything stops.
 
 use std::collections::HashMap;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -31,8 +32,9 @@ use crate::version::{self, Version};
 use crate::web;
 
 pub const PROTOCOL: &[u8] = b"thisbe/status/1";
-/// Separate, so that long notes never hold up a status and older versions can still share theirs.
-pub const NOTES_PROTOCOL: &[u8] = b"thisbe/notes/1";
+/// Separate, so that long notes never hold up a status and older versions can still share theirs. The
+/// first version did not know freely shared notes.
+pub const NOTES_PROTOCOL: &[u8] = b"thisbe/notes/2";
 /// Only used by machines that know about tasks; others refuse the connection.
 pub const TASKS_PROTOCOL: &[u8] = b"thisbe/tasks/1";
 const MAX_MESSAGE: usize = 512 * 1024;
@@ -87,6 +89,21 @@ pub async fn run(store: Store, network: Network, stop: impl Future<Output = ()>)
     let Some(_lock) = store.try_lock("daemon")? else {
         bail!("Thisbe is already running")
     };
+    let mut stop = pin!(stop);
+    // One page all the way through, so that setting up in it doesn't cut the connection.
+    let mut page = pin!(web::serve(store.clone(), network.clone()));
+    if !store.is_set_up() {
+        let set_up = async {
+            while !store.is_set_up() {
+                sleep(LOOK_AGAIN).await;
+            }
+        };
+        tokio::select! {
+            () = &mut stop => return Ok(()),
+            () = &mut page => {}
+            () = set_up => {}
+        }
+    }
     let settings = store.settings()?;
     tidy_all(&store, &settings)?;
     let first = Current {
@@ -96,12 +113,12 @@ pub async fn run(store: Store, network: Network, stop: impl Future<Output = ()>)
     let (publish, current) = watch::channel(Arc::new(first));
     let open = Mutex::new(None);
     let result = tokio::select! {
-        () = stop => Ok(()),
+        () = &mut stop => Ok(()),
         result = keep_current(store.clone(), publish) => result,
         result = share(&store, &network, &open, current.clone()) => result,
         () = sync_with_repo(store.clone(), current.clone()) => Ok(()),
         () = runner::run(store.clone()) => Ok(()),
-        () = web::serve(store.clone(), network.clone()) => Ok(()),
+        () = &mut page => Ok(()),
     };
     let endpoint = open.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some(endpoint) = endpoint {
@@ -328,7 +345,9 @@ async fn send_to(
     while is_connected(&current, &machine) {
         if protocol == NOTES_PROTOCOL {
             // No need for a connection until there is something to send.
-            let ready = |c: &Arc<Current>| !c.notes.is_empty() || c.people.with_machine(&machine).is_none();
+            let ready = |c: &Arc<Current>| {
+                c.notes.iter().any(|note| note.is_for(&machine)) || c.people.with_machine(&machine).is_none()
+            };
             if current.wait_for(ready).await.is_err() {
                 return;
             }
@@ -407,7 +426,7 @@ async fn send_notes(
             send_note(connection, &Message::KeyChanges(now.key_changes.clone())).await?;
             sent_keys = now.key_changes.clone();
         }
-        for note in now.notes.iter() {
+        for note in now.notes.iter().filter(|note| note.is_for(machine)) {
             // Something may just have been removed, so look again before every note.
             if current.has_changed()? {
                 break;

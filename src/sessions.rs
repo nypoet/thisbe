@@ -58,7 +58,7 @@ impl Agent {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Agent::ClaudeCode => "Claude Code",
             Agent::Antigravity => "Antigravity",

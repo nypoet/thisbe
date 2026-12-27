@@ -443,7 +443,7 @@ async fn two_people_connect_in_the_page() {
         assert_eq!(alex.act(action, guess).await.0, 400);
     }
 
-    let text = json!({"text": format!("thisbe join {invite}")});
+    let text = json!({"text": format!("thisbe join {invite}"), "free": ["murmur", "gone"], "accept": true});
     let (_, joined) = sam.act("meet", with(&proof, text)).await;
     let (alex_sees, sam_sees) = (
         alex.meeting(&started, "compare").await,
@@ -473,6 +473,18 @@ async fn two_people_connect_in_the_page() {
     sam.meeting(&joined, "done").await;
     assert_eq!(alex.state().await["people"][0]["name"], "Sam");
     assert_eq!(sam.state().await["people"][0]["name"], "Alex");
+    // Each person chose for themselves what may happen without asking.
+    assert_eq!(alex.state().await["tasks"]["rules"], json!([]));
+    let rules = &sam.state().await["tasks"]["rules"];
+    assert_eq!(rules.as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&rules[0]["project"], &rules[0]["share"]),
+        (&json!("murmur"), &json!(true))
+    );
+    let stop = json!({"person": "Alex", "name": "murmur"});
+    assert_eq!(sam.act("allow-tasks", stop.clone()).await.0, 400);
+    assert_eq!(sam.act("allow-tasks", with(&proof, stop)).await.0, 200);
+    assert_eq!(sam.state().await["tasks"]["rules"], json!([]));
     alex.task.abort();
     sam.task.abort();
 }
@@ -499,5 +511,38 @@ async fn relay_and_repository_change_only_when_approved() {
         site.act("set-repo", with(&json!({"name": ""}), proof)).await.0,
         200
     );
+    site.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_sets_everything_up() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("home"));
+    let free = StdListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let link = web::turn_on(&store, Some(free.port())).unwrap().link();
+    let network = Network::Private(MemoryLookup::new());
+    let task = tokio::spawn(daemon::run(store.clone(), network, std::future::pending()));
+    let site = Site {
+        project: temp.path().to_owned(),
+        _temp: temp,
+        store,
+        port: free.port(),
+        key: link.split_once('#').unwrap().1.to_owned(),
+        task,
+    };
+    site.wait(true).await;
+    assert_eq!(site.state().await["new"], true);
+    let new = |password: &str| json!({"name": "Alex", "new_password": password});
+    assert_eq!(site.act("set-up", new("short")).await.0, 400);
+    assert_eq!(site.state().await["new"], true);
+    let (code, unlocked) = site.act("set-up", new(PASSWORD)).await;
+    assert_eq!(code, 200);
+    // Only once, so that nobody can take over.
+    assert_eq!(site.act("set-up", new("another password")).await.0, 400);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(site.state().await["person"], "Alex");
+    let word = json!({"name": "Secret", "unlocked": unlocked["token"]});
+    assert_eq!(site.act("add-word", word).await.0, 200);
+    assert!(!site.task.is_finished());
     site.task.abort();
 }

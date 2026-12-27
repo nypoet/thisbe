@@ -115,7 +115,9 @@ fn record_onto(
 
 /// What goes into the person's branch: each signed note, and the same text to read on a website.
 fn files(store: &Store, settings: &Settings) -> Result<Vec<(String, String)>> {
-    let notes = notes::outgoing(store, settings)?;
+    // Everyone who can open the repository could read them, so only what was approved for everyone.
+    let mut notes = notes::outgoing(store, settings)?;
+    notes.retain(notes::OutgoingNote::approved);
     if notes.is_empty() {
         return Ok(Vec::new());
     }

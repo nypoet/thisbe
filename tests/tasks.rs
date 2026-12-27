@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 use iroh::EndpointId;
 use iroh::address_lookup::memory::MemoryLookup;
 use serde_json::{Value, json};
-use thisbe::approval::{Approver, Owner};
+use thisbe::approval::{Approver, Owner, Purpose, sign_freely};
 use thisbe::network::Network;
+use thisbe::notes::{self, Message, NewDraft};
 use thisbe::settings::{Person, Settings};
 use thisbe::store::{Store, now};
 use thisbe::tasks::{self, Accept, Level, NewTask, Progress, Reason, Received, Rule, Sent};
-use thisbe::{daemon, runner};
+use thisbe::{daemon, mcp, runner};
 
 const PASSWORD: &str = "correct horse battery";
 
@@ -339,11 +340,17 @@ async fn people_can_allow_tasks_in_advance_within_limits() {
     let rule = |machine, accept, send_per_day| Rule {
         machine,
         project: "murmur".into(),
+        share: false,
         accept,
         send_per_day,
     };
     alex.change(|s| s.tasks.allow(rule(sam.id(), None, Some(2))));
-    let until_later = |until| Some(Accept { until, per_day: 1 });
+    let until_later = |until| {
+        Some(Accept {
+            until: Some(until),
+            per_day: 1,
+        })
+    };
     sam.change(|s| s.tasks.allow(rule(alex.id(), until_later(now() - 1), None)));
     let running = [alex.run(&network), sam.run(&network)];
 
@@ -419,5 +426,213 @@ async fn a_running_task_can_be_stopped() {
     })
     .await;
     assert_eq!(sam.git(&["branch", "--list", "thisbe/*"]), "");
+    running.iter().for_each(tokio::task::JoinHandle::abort);
+}
+
+fn free(other: &Machine, accept: bool) -> Rule {
+    Rule::free(other.id(), "murmur".into(), accept)
+}
+
+impl Machine {
+    fn write(&self, title: &str, replaces: Option<&str>) -> String {
+        let new = NewDraft {
+            agent: "Agent",
+            title,
+            body: "text",
+            reply_to: None,
+            replaces,
+        };
+        notes::draft(&self.store, &self.project, new).unwrap()
+    }
+
+    fn notes(&self) -> Vec<(String, bool)> {
+        let all = notes::all(&self.store, &self.store.settings().unwrap()).unwrap();
+        assert_eq!(all.refused, 0);
+        let mut notes: Vec<_> = all
+            .notes
+            .into_iter()
+            .map(|n| (n.content.title, n.approved))
+            .collect();
+        notes.sort();
+        notes
+    }
+
+    fn note_id(&self, title: &str) -> String {
+        let all = notes::all(&self.store, &self.store.settings().unwrap()).unwrap();
+        all.notes
+            .into_iter()
+            .find(|n| n.content.title == title)
+            .unwrap()
+            .id
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn free_sharing_reaches_only_the_person_it_was_allowed_for() {
+    let (alex, sam, network) = two();
+    let robin = Machine::new("Robin");
+    alex.knows("Robin", &robin);
+    robin.knows("Alex", &alex);
+    let running = [alex.run(&network), sam.run(&network), robin.run(&network)];
+
+    // Without the permission it stays a draft.
+    let id = alex.write("Held", None);
+    assert!(notes::share_freely(&alex.store, &id).unwrap().is_empty());
+    assert_eq!(notes::drafts(&alex.store).unwrap().len(), 1);
+
+    alex.change(|s| s.tasks.allow(free(&sam, false)));
+    let id = alex.write("Free", None);
+    assert_eq!(notes::share_freely(&alex.store, &id).unwrap(), ["Sam"]);
+    let draft = alex.write("Approved", None);
+    let (draft, seen) = notes::find_draft(&alex.store, &draft).unwrap();
+    notes::approve(&alex.store, &alex.owner, &alex.approver, &draft, &seen).unwrap();
+    let both = [("Approved".to_owned(), true), ("Free".to_owned(), false)];
+    until("the notes", || (sam.notes() == both).then_some(())).await;
+    until("the approved note", || (!robin.notes().is_empty()).then_some(())).await;
+    tokio::time::sleep(PAUSE).await;
+    assert_eq!(robin.notes(), both[..1]);
+
+    // What the person approved can't be changed or removed without them.
+    let approved = alex.note_id("Approved");
+    let change = alex.write("Changed", Some(&approved));
+    assert!(notes::share_freely(&alex.store, &change).unwrap().is_empty());
+    assert!(notes::remove_free(&alex.store, &approved).is_err());
+    let settings = sam.store.settings().unwrap();
+    let person = settings.people.iter().next().unwrap();
+    let forged = json!({"id": approved, "version": 99, "written_at": now(), "content": null});
+    let forged = sign_freely(&alex.store.machine_key().unwrap(), Purpose::FreeNote, &forged).unwrap();
+    notes::receive(&sam.store, person, Message::Note(forged)).unwrap();
+    assert_eq!(sam.notes(), both);
+    // Nor can someone else's machine sign for them.
+    let stranger = json!({"id": "ab".repeat(16), "version": 1, "written_at": now(), "content": null});
+    let stranger = sign_freely(&robin.store.machine_key().unwrap(), Purpose::FreeNote, &stranger).unwrap();
+    assert!(notes::receive(&sam.store, person, Message::Note(stranger)).is_err());
+    assert!(sign_freely(&alex.store.machine_key().unwrap(), Purpose::Note, &"x").is_err());
+
+    notes::remove_free(&alex.store, &alex.note_id("Free")).unwrap();
+    until("the removal", || (sam.notes() == both[..1]).then_some(())).await;
+
+    // Disconnecting and connecting again doesn't bring the permission back.
+    alex.change(|s| s.remove_person("Sam").unwrap());
+    alex.knows("Sam", &sam);
+    let id = alex.write("Later", None);
+    assert!(notes::share_freely(&alex.store, &id).unwrap().is_empty());
+    running.iter().for_each(tokio::task::JoinHandle::abort);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_free_sharing_tasks_and_reports_need_no_approval() {
+    let (alex, sam, network) = two();
+    sam.takes_tasks();
+    alex.change(|s| s.tasks.allow(free(&sam, false)));
+    sam.change(|s| s.tasks.allow(free(&alex, true)));
+    let running = [alex.run(&network), sam.run(&network)];
+    let (id, sending) = alex.draft("Fix the readme", "text", true);
+    assert!(sending);
+    let report = until("the report", || alex.sent(&id).report).await;
+    assert_eq!(report, "Done. Changed the readme.");
+    assert!(
+        fs::read_to_string(sam.file("arguments"))
+            .unwrap()
+            .contains("--restricted")
+    );
+
+    // With everything allowed, the agent may have read private files, so its report waits.
+    sam.change(|s| {
+        let mut rule = free(&alex, false);
+        rule.share = true;
+        s.tasks.allow(rule);
+    });
+    let (id, _) = alex.draft("Something bigger", "text", true);
+    sam.gets(&id, "the task", |_| true).await;
+    sam.accept(&id, Level::Full);
+    sam.gets(&id, "the end", |one| one.progress == Progress::Finished)
+        .await;
+    tokio::time::sleep(PAUSE).await;
+    assert!(!sam.received(&id).unwrap().report_shared() && alex.sent(&id).report.is_none());
+    running.iter().for_each(tokio::task::JoinHandle::abort);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_session_of_any_agent_can_work_on_an_approved_task() {
+    let (alex, sam, network) = two();
+    // Nothing is ever started here.
+    sam.change(|s| s.tasks.in_session = true);
+    let running = [alex.run(&network), sam.run(&network)];
+    let id = alex.send("Fix the readme", "Please add a line.");
+    let other = alex.send("Not approved", "text");
+    sam.gets(&id, "the task", |_| true).await;
+    sam.gets(&other, "the other task", |_| true).await;
+
+    let tool = |name: &str, arguments: Value| -> Value {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}});
+        let mut output = Vec::new();
+        mcp::serve(
+            &sam.store,
+            &sam.project,
+            format!("{call}\n").as_bytes(),
+            &mut output,
+        )
+        .unwrap();
+        serde_json::from_slice::<Value>(&output).unwrap()["result"].take()
+    };
+    let text = |answer: &Value| answer["content"][0]["text"].as_str().unwrap().to_owned();
+    assert!(!text(&tool("next_task", json!({}))).contains("Please add"));
+    // Changing the file doesn't approve it.
+    sam.tamper("received", &other, |one| {
+        one["progress"] = json!({"state": "working"});
+        one["in_session"] = json!(true);
+    });
+    assert!(tasks::for_session(&sam.store, &sam.project).unwrap().is_empty());
+
+    sam.accept(&id, Level::Session);
+    // Nor does the approval of another task.
+    let start = serde_json::to_value(sam.received(&id).unwrap()).unwrap()["start"].clone();
+    assert!(start.is_object());
+    sam.tamper("received", &other, |one| one["start"] = start);
+    let ready = tasks::for_session(&sam.store, &sam.project).unwrap();
+    assert_eq!(ready.iter().map(|one| &one.task.id).collect::<Vec<_>>(), [&id]);
+    until("the start", || {
+        (alex.sent(&id).progress == Some(Progress::Working)).then_some(())
+    })
+    .await;
+    let found = text(&tool("next_task", json!({})));
+    assert!(found.contains("Please add a line.") && found.contains(&id[..8]));
+    let report = |id: &str| json!({"id": id, "report": "Added the line."});
+    assert_eq!(tool("finish_task", report(&other[..8]))["isError"], true);
+    assert!(text(&tool("finish_task", report(&id[..8]))).contains("once your user approves"));
+    until("the end", || {
+        (alex.sent(&id).progress == Some(Progress::Finished)).then_some(())
+    })
+    .await;
+    assert_eq!(alex.sent(&id).report, None);
+    let seal = sam.received(&id).unwrap().seal();
+    tasks::approve_report(&sam.store, &sam.approver, &id, &seal).unwrap();
+    until("the report", || alex.sent(&id).report).await;
+
+    // It goes back by itself with free sharing.
+    sam.change(|s| s.tasks.allow(free(&alex, false)));
+    let id = alex.send("Again", "text");
+    sam.gets(&id, "the third task", |_| true).await;
+    sam.accept(&id, Level::Session);
+    tool("finish_task", report(&id[..8]));
+    until("the free report", || alex.sent(&id).report).await;
+
+    // Allowed in advance, it needs no approval, up to the limit.
+    let id = alex.send("Not yet", "text");
+    sam.gets(&id, "the fourth task", |_| true).await;
+    assert!(tasks::take_next(&sam.store, &sam.project).unwrap().is_none());
+    sam.change(|s| {
+        let mut rule = free(&alex, true);
+        rule.accept.as_mut().unwrap().per_day = 1;
+        s.tasks.allow(rule);
+    });
+    let (taken, _) = tasks::take_next(&sam.store, &sam.project).unwrap().unwrap();
+    assert_eq!(taken.task.id, id);
+    tasks::finish(&sam.store, &sam.project, &id, "Done.").unwrap();
+    let id = alex.send("Too many", "text");
+    sam.gets(&id, "the fifth task", |_| true).await;
+    assert!(tasks::take_next(&sam.store, &sam.project).unwrap().is_none());
     running.iter().for_each(tokio::task::JoinHandle::abort);
 }

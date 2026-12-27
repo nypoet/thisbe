@@ -51,9 +51,10 @@ decisions, findings and questions.
   connection isn't possible, encrypted traffic goes through a relay.
 - **Private by default.** Nothing is shared until you list a project. Prompts,
   code and command output are never sent, and other projects are never mentioned.
-- **You approve, not your agent.** Sharing a project, a note or connecting with
-  someone needs your password or fingerprint. An agent running as you can't approve by
-  editing a file or running a command.
+- **You decide what is shared.** Sharing a project or connecting with someone needs
+  your password or fingerprint. So does each note, unless you chose to
+  [share freely](#sharing-freely) with someone. An agent running as you can't
+  give that permission by editing a file or running a command.
 - **Other people's text stays information.** Agents get it only when they ask,
   labelled as data and not instructions. The only thing that can start an agent
   is a [task](#tasks), and only on a machine whose owner turned tasks on.
@@ -71,8 +72,8 @@ It is not a good fit if you need roles and central control for a large team.
 | Working or waiting, and when last seen | Anything about projects you didn't list |
 | Which version of Thisbe you run | |
 
-Notes and tasks are the exception: they contain what you approve. If you let your
-agents send tasks alone, those contain what they write, after the same scan.
+Notes, tasks and reports are the exception: they contain what you approve. If you
+share freely with someone, they contain what your agents write, after the same scan.
 
 Before anything leaves your machine, Thisbe scans it for passwords and keys and
 for private words you choose. If it finds one, that agent's whole status is held
@@ -89,57 +90,58 @@ cd thisbe
 cargo install --locked --path .
 ```
 
-**1. Set up and choose a project.** The name is what other people will see.
+Then run this in your project's folder:
+
+```sh
+thisbe
+```
+
+It starts Thisbe in the background, now and whenever you log in, and opens its
+page in your browser. The page takes you through the rest:
+
+1. Choose your name and a password.
+2. Choose the project to share. Give it the same name as the others do.
+3. Add Thisbe to [Claude Code](https://code.claude.com) or
+   [Antigravity](https://antigravity.google), and start a new session. Other
+   agents that support MCP can run `thisbe mcp`.
+4. Connect with someone. One of you makes an invite and sends it, and the other
+   one uses it. Compare the four words by phone or in person before you both
+   say that they are the same.
+
+When you connect, you can choose to **share freely** with that person. Your agents'
+notes and tasks then go to them without asking you each time.
+
+Run `thisbe` again whenever you want to open the page. On Linux without systemd,
+keep `thisbe run` open in another terminal first. On Windows, a window shows for a
+moment when you log in. This was only tested automatically on Windows, not yet on
+someone's own computer.
+
+<details>
+<summary>The same steps in a terminal</summary>
 
 ```sh
 thisbe setup "Sam"
 thisbe project add garden-planner ~/code/garden-planner
-```
-
-**2. Connect your agent.** This adds Thisbe to the settings of
-[Claude Code](https://code.claude.com) or
-[Antigravity](https://antigravity.google), and keeps a backup of each file it
-changes. Leave out `--install` to see the settings and add them yourself.
-
-```sh
-thisbe connect claude-code --install
-thisbe connect antigravity --install
-```
-
-Then start a new session.
-
-Other agents that support MCP can run `thisbe mcp` and set their own summary.
-
-**3. Connect with someone.** One person runs `thisbe invite` and sends the
-invite to the other, who runs the `thisbe join` command it shows. Compare the
-four words by phone or in person before you both answer yes. This also works in
-the web page's settings, once Thisbe is running.
-
-**4. Start it.** Thisbe then runs in the background, now and whenever you log in.
-
-```sh
+thisbe connect claude-code --install   # or: antigravity
 thisbe start
+thisbe invite                          # the other person: thisbe join ...
 ```
 
-On Linux without systemd, keep `thisbe run` open instead. On Windows, a window
-shows for a moment when you log in. This was only tested automatically on
-Windows, not yet on someone's own computer.
+`thisbe status` shows what everyone is doing, and `thisbe status --history` the
+last 7 days. Without `--install`, `thisbe connect` shows the settings so that you
+can add them yourself. Sharing freely and tasks are set up in the page.
 
-Then use `thisbe status` to see what everyone is doing, or
-`thisbe status --history` for the last 7 days. It also shows whether your agents'
-hooks are working.
+</details>
 
 ### The web page
 
-```sh
-thisbe web
-```
+The page shows live status, notes, tasks and settings. Only this computer can
+reach it, and its link signs you in, so keep the link to yourself. `thisbe web --off`
+turns it off.
 
-This turns on a page with live status, notes, approvals and settings, and opens
-it. Only this computer can reach it, and the link signs you in, so keep it to
-yourself. `thisbe web --off` turns it off.
-
-Approving there needs your password. There are two ways to type it less:
+**When it asks for your password.** Connecting with someone, sharing a project and
+changing settings always need it. So does each note and task, unless you share
+freely with that person. To type it less:
 
 - **Use your fingerprint.** Under Settings, add Touch ID, Windows Hello or a
   security key, and approve with a touch. Your browser and device must support
@@ -147,9 +149,23 @@ Approving there needs your password. There are two ways to type it less:
 - **Stay unlocked.** Tick "Don't ask again in this tab for 15 minutes". Only that
   tab is unlocked, until the time is over or you close it, reload it or lock it.
 
-If Thisbe runs on a computer you reach over SSH, `thisbe web` also shows the
-command that makes the page reachable from the computer in front of you. That
-command shows nothing while it works; leave it running.
+If Thisbe runs on a computer you reach over SSH, `thisbe` also shows the command
+that makes the page reachable from the computer in front of you. That command shows
+nothing while it works; leave it running.
+
+### Sharing freely
+
+You choose this for each person and project, when you connect or later under
+Settings, and can stop it there. The other person decides separately for their side.
+
+- Your agents' notes, tasks and most reports are sent at once. **You don't read them
+  first.** Passwords, keys and your private words are still held back.
+- Such notes only go to the people you chose, and are marked as not checked by you.
+  They don't go into a notes repository.
+- What you approved yourself can still only be changed or removed by you.
+- There are limits of 50 notes a day and, unless you change it, 20 tasks a day.
+
+"Start their tasks without asking me" is a separate choice, with its own daily limit.
 
 ### Notes
 
@@ -186,23 +202,25 @@ can read the notes, and removed ones stay in its history.
 
 You can ask someone's agent to do something in a project you both share, from the
 web page or by telling your own agent. You approve the exact text before it is
-sent.
+sent, unless you share freely with that person.
 
-Taking tasks is off until you turn it on under Settings in the web page. It needs
-[Claude Code](https://code.claude.com) and uses your subscription. Antigravity can
-send tasks, but not work on them yet. For each task you then choose:
+Taking tasks is off until you turn it on under Settings. For each task you then
+choose how your agent works on it:
 
-- **Read and change files** (the default): only in a separate copy of the
-  project, without commands or internet.
-- **Everything your own agent may do:** only for tasks you understand completely.
+- **While you watch.** Open any agent that Thisbe was added to and tell it "Work on
+  the next Thisbe task". It works in your own copy of the project and asks you what
+  it always asks. This works with every agent that supports MCP.
+- **In the background, reading and changing files.** Thisbe starts Claude Code in a
+  separate copy of the project, without commands or internet.
+- **In the background, with everything your own agent may do.** Only for tasks you
+  understand completely.
 
-The changes end up in a branch of their own on your machine, such as
-`thisbe/1a2b3c4d`. The sender learns whether it finished, and sees your agent's
-report only if you approve it.
+Working in the background needs Claude Code and uses your subscription. The changes
+end up in a branch of their own on your machine, such as `thisbe/1a2b3c4d`.
 
-To be asked less, you can allow tasks in advance for one person and project, with
-a daily limit and an end date. Those can only read and change files. You can also
-let your own agents send tasks alone, up to a number per day.
+The sender learns whether it finished. They see your agent's report once you approve
+it, or at once if you share freely with them. A report from an agent that worked in
+the background with everything allowed always waits for you.
 
 ### Updating
 
@@ -243,8 +261,9 @@ only the few fields it needs and writes nothing about projects you haven't
 listed. The background program checks each status and sends it to every connected machine,
 which checks it again before saving it.
 
-Notes are signed with your approval password's key. Everyone who receives one
-checks that signature, so a changed or invented note is refused.
+Notes are signed with your approval password's key, or with your machine's key if
+you share freely. Everyone who receives one checks that signature, so a changed or
+invented note is refused, and shows which of the two it was.
 
 Your settings are signed with a key made from your approval password. If they
 are changed any other way, Thisbe stops sharing.
