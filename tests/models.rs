@@ -19,6 +19,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use thisbe::models::{self, Lend, borrow};
 use thisbe::network::Network;
+use thisbe::projects::PRIVATE;
 use thisbe::settings::{Person, Settings};
 use thisbe::store::Store;
 use thisbe::{daemon, inbox, web};
@@ -537,6 +538,168 @@ async fn stopping_and_taking_back_end_a_running_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_project_that_is_not_shared_can_use_models_without_being_named() {
+    let pair = Pair::ready().await;
+    let folder = pair.asker.project.parent().unwrap().join("private");
+    let inside = folder.join("src");
+    std::fs::create_dir(&inside).unwrap();
+    let ask = async |model: &str| pair.ask_in(Some(&inside), model, "a question").await;
+    let unknown = (403, "project_unknown".to_owned());
+    assert_eq!(refusal(ask("gpu/fast").await).await, unknown);
+
+    // The asker's choice alone is not enough, and neither is what the owner allowed for shared projects.
+    let use_it = |s: &mut Settings| {
+        let auto = BTreeSet::from(["gpu/fast".to_owned()]);
+        s.borrow_private(pair.owner.id(), "secret plan", Some(&folder), auto)
+            .unwrap();
+    };
+    pair.asker.approve(use_it);
+    let model_off = (403, "model_off".to_owned());
+    pair.wait("the folder to be known", async || {
+        refusal(ask("gpu/fast").await).await == model_off
+    })
+    .await;
+    assert_eq!(pair.murmur.asked(), 0);
+
+    let lend = |models: &[&str]| {
+        pair.owner.approve(|s| {
+            let new = Lend {
+                machine: pair.asker.id(),
+                project: PRIVATE.into(),
+                models: models.iter().map(ToString::to_string).collect(),
+                per_day: 1,
+                hours: None,
+            };
+            s.models.lend(new).unwrap();
+        });
+    };
+    lend(&["gpu/fast"]);
+    pair.wait("the answer", async || ask("gpu/fast").await.status() == 200)
+        .await;
+    // It has its own limit and its own models.
+    assert_eq!(refusal(ask("gpu/fast").await).await.1, "limit_reached");
+    assert_eq!(refusal(ask("gpu/slow").await).await, model_off);
+    assert_eq!(pair.ask("gpu/fast", "a question").await.status(), 200);
+
+    // Programs here get the name, but the owner's side has it nowhere.
+    let access = borrow::access(&pair.asker.store).unwrap().unwrap();
+    let listed = pair.client.get(format!("{}/v1/peers", access.url));
+    let listed = listed
+        .bearer_auth(access.key)
+        .header("x-thisbe-folder", encode(&inside));
+    let listed = listed.send().await.unwrap();
+    assert_eq!(listed.headers()["x-thisbe-project"], "secret%20plan");
+    let listed: Value = serde_json::from_slice(&listed.bytes().await.unwrap()).unwrap();
+    let models = listed["peers"][0]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["project"], "secret plan");
+    let used = |machine: &Machine, lent: bool| {
+        let all = models::used_today(&machine.store).unwrap();
+        let mut names: Vec<_> = (all.into_iter().filter(|one| one.lent == lent))
+            .map(|one| (one.project, one.requests))
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        used(&pair.asker, false),
+        [("murmur".into(), 1), ("secret plan".into(), 1)]
+    );
+    assert_eq!(
+        used(&pair.owner, true),
+        [(PRIVATE.to_owned(), 1), ("murmur".into(), 1)]
+    );
+    assert_nowhere(&pair.owner.project.parent().unwrap().join("home"), "secret plan");
+    let asked = format!("{:?}", pair.murmur.asked.lock().unwrap());
+    assert!(!asked.contains("secret"), "{asked}");
+
+    // Either side can end it.
+    pair.asker
+        .approve(|s| s.models.borrow(pair.owner.id(), "secret plan", None));
+    assert_eq!(
+        pair.asker.store.settings().unwrap().models.private.iter().count(),
+        0
+    );
+    assert_eq!(refusal(ask("gpu/fast").await).await, unknown);
+    pair.asker.approve(use_it);
+    lend(&[]);
+    pair.wait("the owner's no", async || {
+        refusal(ask("gpu/fast").await).await == model_off
+    })
+    .await;
+    assert_eq!(pair.murmur.asked(), 2);
+}
+
+fn assert_nowhere(folder: &Path, text: &str) {
+    let mut files = 0;
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if let Ok(content) = std::fs::read(&path) {
+                files += 1;
+                assert!(
+                    !String::from_utf8_lossy(&content).contains(text),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(files > 3);
+}
+
+#[test]
+fn a_project_is_either_shared_or_private() {
+    let (alex, sam) = (Machine::new("Alex"), Machine::new("Sam"));
+    let kim = Machine::new("Kim");
+    for (other, name) in [(&sam, "Sam"), (&kim, "Kim")] {
+        alex.approve(|s| {
+            let person = Person::new(name.into(), other.id(), String::new());
+            s.people.add(person).map(drop).unwrap();
+        });
+    }
+    let folder = alex.project.parent().unwrap().join("private");
+    let mut s = alex.store.settings().unwrap();
+    let private = |s: &mut Settings, name: &str, folder: Option<&Path>, who: &Machine| {
+        s.borrow_private(who.id(), name, folder, BTreeSet::new())
+    };
+    for (name, folder) in [
+        ("murmur", Some(&*folder)),
+        ("other", Some(&*alex.project)),
+        (PRIVATE, Some(&*folder)),
+        ("plan", None),
+    ] {
+        assert!(private(&mut s, name, folder, &sam).is_err(), "{name}");
+    }
+    assert_eq!(s.models, models::ModelSettings::default());
+
+    private(&mut s, "plan", Some(&folder), &sam).unwrap();
+    // The same folder stays one project, whoever's models it uses.
+    private(&mut s, "again", Some(&folder), &kim).unwrap();
+    let names = |s: &Settings| {
+        s.models
+            .private
+            .iter()
+            .map(|p| p.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&s), ["plan"]);
+    assert!(s.share_project("plan", &alex.project).is_err());
+    assert!(s.share_project("shared", &folder).is_err());
+    assert!(s.share_project(PRIVATE, &folder).is_err());
+    assert_eq!(s.projects.iter().count(), 1);
+
+    s.remove_person("Sam").unwrap();
+    assert_eq!(names(&s), ["plan"]);
+    s.remove_person("Kim").unwrap();
+    assert_eq!(s.models, models::ModelSettings::default());
+    s.share_project("shared", &folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn removing_a_person_or_project_forgets_the_permissions() {
     let (alex, sam) = (Machine::new("Alex"), Machine::new("Sam"));
     let allow = || {
@@ -638,6 +801,25 @@ async fn the_page_only_lends_own_models_and_needs_the_password() {
             ),
         )
     };
+    // A private project is chosen by its folder.
+    let folder = pair.owner.project.parent().unwrap().join("private");
+    let hide = |on: bool| {
+        send(
+            "do/borrow-models",
+            Some(
+                json!({"person": "Alex", "name": "plan", "folder": if on { json!(folder) } else { json!("") },
+                "on": on, "models": [], "password": PASSWORD}),
+            ),
+        )
+    };
+    assert_eq!(hide(true).await.unwrap().0, 200);
+    let (_, state) = send("state", None).await.unwrap();
+    assert_eq!(state["models"]["private"][0]["name"], "plan");
+    assert_eq!(state["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(hide(false).await.unwrap().0, 200);
+    let (_, state) = send("state", None).await.unwrap();
+    assert_eq!(state["models"]["private"], json!([]));
+
     let borrows = || pair.owner.store.settings().unwrap().models.borrow.len();
     assert_eq!(borrow(true, "wrong password").await.unwrap().0, 400);
     assert_eq!(borrows(), 0);

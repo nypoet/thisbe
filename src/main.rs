@@ -12,6 +12,7 @@ use thisbe::models::{self, State};
 use thisbe::network::Network;
 use thisbe::notes::{self, Content, Listed, NewDraft};
 use thisbe::pairing::{self, Invite, Me, Meet};
+use thisbe::projects::PRIVATE;
 use thisbe::scan::scan;
 use thisbe::sessions::{self, Agent};
 use thisbe::settings::Settings;
@@ -381,7 +382,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 "Share {} as {name:?} with everyone you connect to?",
                 root.display()
             );
-            change(&store, &question, |s| s.projects.add(&name, &root).map(drop))?;
+            change(&store, &question, |s| s.share_project(&name, &root))?;
             say!("Shared.");
         }
         Commands::Project(ProjectCommand::Remove { name }) => {
@@ -1132,6 +1133,10 @@ fn ago(seconds: u64) -> String {
 }
 
 fn show_models(store: &Store) -> Result<()> {
+    let called = |project: &str, whose: &str| match project {
+        PRIVATE => format!("projects {whose} don’t share"),
+        name => name.to_owned(),
+    };
     let settings = store.settings()?;
     if models::is_paused(store) {
         say!("Sharing your models is paused. `thisbe models resume` ends that.");
@@ -1148,15 +1153,20 @@ fn show_models(store: &Store) -> Result<()> {
             lines.push(format!(
                 "{} may use yours for {}: {}",
                 person.name,
-                one.project,
+                called(&one.project, "they"),
                 names.join(", ")
             ));
         }
         for offer in inbox::latest(store, &person.machine)?.models {
-            let used = settings
-                .models
-                .borrowed(&person.machine, &offer.project)
-                .is_some();
+            let mut borrow = settings.models.borrow.iter();
+            let private = |name: &str| settings.models.private.iter().any(|p| p.name == name);
+            let used = borrow.any(|one| {
+                one.machine == person.machine
+                    && match offer.project == PRIVATE {
+                        true => private(&one.project),
+                        false => one.project == offer.project,
+                    }
+            });
             let state = match offer.state {
                 State::Ready => "",
                 State::Paused => " (paused)",
@@ -1165,7 +1175,9 @@ fn show_models(store: &Store) -> Result<()> {
             let how = if used { "You use" } else { "You could use" };
             lines.push(format!(
                 "{how} {}’s {} for {}{state}",
-                person.name, offer.model, offer.project
+                person.name,
+                offer.model,
+                called(&offer.project, "you")
             ));
         }
     }

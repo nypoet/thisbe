@@ -27,6 +27,7 @@ use serde_json::{Map, Value};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::projects::Projects;
 use crate::settings::{Person, Settings};
 use crate::status::clean_line;
 use crate::store::Store;
@@ -57,12 +58,17 @@ pub struct ModelSettings {
     pub lend: Vec<Lend>,
     #[serde(default)]
     pub borrow: Vec<Borrow>,
+    /// Projects that use other people's models but aren't shared. Others never learn their names, and each
+    /// has at least one [`Borrow`].
+    #[serde(default)]
+    pub private: Projects,
     /// Where this computer's own Murmur listens, if not at the usual port.
     #[serde(default)]
     pub murmur_port: Option<u16>,
 }
 
-/// Someone may use these models of this computer's owner, for one project.
+/// Someone may use these models of this computer's owner, for one project or, as [`PRIVATE`](crate::projects::PRIVATE), for any that
+/// they don't share.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lend {
     pub machine: EndpointId,
@@ -126,6 +132,13 @@ impl ModelSettings {
             project: project.to_owned(),
             auto,
         }));
+        self.drop_unused();
+    }
+
+    fn drop_unused(&mut self) {
+        let borrow = &self.borrow;
+        self.private
+            .retain(|project| borrow.iter().any(|one| one.project == project.name));
     }
 
     pub(crate) fn port(&self) -> u16 {
@@ -185,7 +198,7 @@ pub enum State {
     Unavailable,
 }
 
-/// One model that someone may use for one project. This is all they learn about the owner's computers.
+/// One model that someone may use for one project, or for those they don't share. This is all they learn about the owner's computers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
     pub project: String,
@@ -232,6 +245,7 @@ pub(crate) fn check_offers(offers: &[Offer]) -> Result<()> {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Ask {
+    /// [`PRIVATE`](crate::projects::PRIVATE) for a project that isn't shared.
     project: String,
     body: Map<String, Value>,
 }
@@ -274,9 +288,7 @@ impl Refusal {
     pub fn text(self) -> &'static str {
         match self {
             Refusal::NotSupported => "Shared models only take chat requests with text.",
-            Refusal::ProjectUnknown => {
-                "Thisbe doesn't know which shared project this is for, so nothing was sent."
-            }
+            Refusal::ProjectUnknown => "Thisbe doesn't know which project this is for, so nothing was sent.",
             Refusal::ProjectOff => "This project may not use this person's models, so nothing was sent.",
             Refusal::ModelOff => "This model is not shared for this project.",
             Refusal::SecretFound => {
@@ -320,26 +332,34 @@ pub fn used_today(store: &Store) -> Result<Vec<Used>> {
 }
 
 /// Adds one request, or returns false if `limit` was already reached for this person and project.
-fn count(store: &Store, lent: bool, person: &Person, ask: &Ask, limit: usize) -> Result<bool> {
+///
+/// `project` is the name on this computer.
+fn count(
+    store: &Store,
+    lent: bool,
+    person: &Person,
+    project: &str,
+    model: &str,
+    limit: usize,
+) -> Result<bool> {
     let _lock = store.lock(LOCK)?;
     let day = today();
     let mut all: Vec<Used> = store.read(Path::new(USED))?.unwrap_or_default();
     all.retain(|one| one.day <= day && one.day > day - KEEP_DAYS);
     let same = |one: &Used| {
-        one.day == day && one.lent == lent && one.machine == person.machine && one.project == ask.project
+        one.day == day && one.lent == lent && one.machine == person.machine && one.project == project
     };
     let sum: usize = all.iter().filter(|one| same(one)).map(|one| one.requests).sum();
     if limit > 0 && sum >= limit {
         return Ok(false);
     }
-    let model = ask.model();
     match all.iter_mut().find(|one| same(one) && one.model == model) {
         Some(one) => one.requests += 1,
         None => all.push(Used {
             day,
             lent,
             machine: person.machine,
-            project: ask.project.clone(),
+            project: project.to_owned(),
             model: model.to_owned(),
             requests: 1,
         }),
@@ -436,6 +456,7 @@ pub(crate) fn forget(settings: &mut Settings, gone: impl Fn(&EndpointId, &str) -
     let models = &mut settings.models;
     models.lend.retain(|one| !gone(&one.machine, &one.project));
     models.borrow.retain(|one| !gone(&one.machine, &one.project));
+    models.drop_unused();
 }
 
 #[cfg(test)]

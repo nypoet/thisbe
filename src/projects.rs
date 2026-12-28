@@ -17,7 +17,10 @@ pub struct Project {
     pub root: PathBuf,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Stands for any project that isn't shared, so its name stays on this computer. No project can have it.
+pub const PRIVATE: &str = "*";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Projects(Vec<Project>);
 
 impl Projects {
@@ -27,6 +30,7 @@ impl Projects {
 
     pub fn add(&mut self, name: &str, folder: &Path) -> Result<&Project> {
         let name = clean_line("the project name", name, 40)?;
+        ensure!(name != PRIVATE, "a project can't be called {name:?}");
         let root =
             dunce::canonicalize(folder).with_context(|| format!("could not find {}", folder.display()))?;
         ensure!(
@@ -37,11 +41,11 @@ impl Projects {
         ensure!(root.to_str().is_some(), "the folder's path is not valid text");
         ensure!(
             self.0.iter().all(|p| p.name != name),
-            "a project called {name:?} is already shared"
+            "a project called {name:?} is already on the list"
         );
         ensure!(
             self.0.iter().all(|p| p.root != root),
-            "{} is already shared",
+            "{} is already on the list",
             root.display()
         );
         self.0.push(Project { name, root });
@@ -55,7 +59,17 @@ impl Projects {
         Ok(())
     }
 
-    /// The shared project a folder belongs to, if any.
+    /// The project with exactly this folder.
+    pub(crate) fn at(&self, folder: &Path) -> Option<&Project> {
+        let root = dunce::canonicalize(folder).ok()?;
+        self.0.iter().find(|p| p.root == root)
+    }
+
+    pub(crate) fn retain(&mut self, keep: impl Fn(&Project) -> bool) {
+        self.0.retain(keep);
+    }
+
+    /// The project on this list that a folder belongs to, if any.
     ///
     /// A separate repository inside a shared one is a different project, so it does not count.
     /// A git worktree of a shared project does count, and is returned with its own folder as `root`.

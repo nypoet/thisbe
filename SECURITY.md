@@ -37,6 +37,7 @@ otherwise.
 | Agents keep each other busy | An agent can't send notes or tasks alone unless you share freely, there are daily limits unless you turn off the ones for tasks, and nothing is sent alone while a received task runs in the background |
 | Someone uses your models without permission | Each person, project and model needs your signed approval, which is checked for every request and while it runs. Requests are rebuilt from a fixed list of fields, with text only |
 | Your project's text goes to someone's model by mistake | The project has to be allowed first, a request without a known project is refused, and the same scan runs before anything is sent. Thisbe never saves the text |
+| Others learn about a project that you don't share, because it uses their models | They are only told that it is one you don't share. You choose each such project by its folder, and there is no setting for all of them |
 | An agent changes or removes a note you approved | Notes that are shared freely are signed with the machine's key, which never replaces your approval |
 | Someone watches the network or runs a relay | Contents are encrypted end to end |
 
@@ -58,7 +59,8 @@ otherwise.
 - **An agent that controls your browser.** While a tab of the web page is
   unlocked, an agent that can click in that browser can approve things there.
   Lock it first, or use a fingerprint, which needs your touch every time.
-- **The owner of a model you use.** They could read the text while their computer
+- **The owner of a model you use.** They could read the text, also from a project that
+  you don't share, while their computer
   works on it. That their Murmur doesn't save it is what it says, not something
   Thisbe can check.
 - **An agent that names the wrong project.** For shared models, Thisbe believes the

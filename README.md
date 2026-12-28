@@ -259,6 +259,12 @@ off until both of you allow it under Settings, for each project:
   itself. The others have to be named. Text and code from that project may then go to
   the owner's computer.
 
+You can also use them for **projects that you don't share**. The owner allows
+"projects they don't share with me", with its own limit, and you choose the folder of each
+project under Settings. The owner sees which model you used and how often, but not the
+project's name, status or files. Their computer still has to read what you send, so
+don't use this for work that nobody else may see.
+
 Requests with a password, key or private word in them are not sent. Neither side's
 Thisbe saves the text, only daily counts, and the owner's Murmur gets nothing unless
 it says that it doesn't save it either. Only models on your own computers can be

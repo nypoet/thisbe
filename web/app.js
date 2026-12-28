@@ -916,6 +916,8 @@ function taskSettings() {
 
 /** Offers and permissions for one person, by project. */
 const byProject = (person, all) => Map.groupBy(all.filter((one) => one.person === person), (one) => one.project);
+/** What the server calls projects that aren't shared, whose names stay on this computer. */
+const PRIVATE = "*";
 const plural = (count, one, more) => (count === 1 ? `1 ${one}` : `${count} ${more}`);
 
 async function lendModels(person, rule) {
@@ -926,11 +928,12 @@ async function lendModels(person, rule) {
   if (!dialog.open || $("dialog-title").textContent !== title) return;
   const all = [...new Set([...(rule?.models ?? []), ...models])].sort();
   const taken = byProject(person, state.models.lend);
-  const projects = rule ? [rule.project] : state.projects.map((project) => project.name).filter((name) => !taken.has(name));
+  const projects = rule ? [rule.project] : [...state.projects.map((project) => project.name), PRIVATE].filter((name) => !taken.has(name));
   if (all.length === 0) return show(title, h("p", {}, reason ? sentence(reason) : "Murmur found no models on this computer. Only models that run on the same computer as Thisbe can be shared. For models on another computer of yours, set up Murmur and Thisbe there."), h("div", { class: "actions" }, cancel()));
-  confirm(title, "Their agents’ requests for this project then run on this computer without asking you. Your own work always goes first.", "Save", "lend-models", { person }, [
+  confirm(title, "Their agents’ requests then run on this computer without asking you. Your own work always goes first.", "Save", "lend-models", { person }, [
     h("label", { for: "lend-name" }, "Project"),
-    h("select", { id: "lend-name", name: "name" }, projects.map((name) => h("option", {}, name))),
+    h("select", { id: "lend-name", name: "name" }, projects.map((name) => h("option", { value: name }, name === PRIVATE ? "Projects they don’t share with me" : name))),
+    projects.includes(PRIVATE) && quiet(`“Projects they don’t share with me” allows anything else ${person} works on. You see which model is used and how often, but not for what.`),
     h("fieldset", {}, h("legend", {}, "Models"), all.map((model) => tick("models", model, rule?.models.includes(model), model))),
     reason && h("p", { class: "error" }, sentence(reason)),
     number("per_day", "Most requests in a day (0 = no limit)", rule?.per_day ?? state.models.per_day, 100000),
@@ -940,8 +943,13 @@ async function lendModels(person, rule) {
     quiet(`Only models on this computer are listed. ${person} sees their names. Your Murmur doesn’t save what is asked, but while a model works on it, someone with this computer could read it.`)]);
 }
 
+/** Without a project, it is for a private one that isn't on the list yet. */
 function borrowModels(person, project, offers, rule) {
-  confirm(`Use ${person}’s models for ${project}`, `Text and code from this project may then go to ${person}’s computers.`, "Save", "borrow-models", { person, name: project, on: true }, [
+  confirm(`Use ${person}’s models for ${project ?? "a private project"}`, `Text and code from this project may then go to ${person}’s computers.`, "Save", "borrow-models", { person, on: true, ...(project && { name: project }) }, [
+    !project && [
+      field("name", "Name that only you see", { maxlength: 40 }),
+      field("folder", "Folder on this computer, the top of its git repository", { placeholder: "/home/you/code/project" }),
+      quiet(`${person} isn’t told the name, and sees nothing else of this project. Don’t choose one with work that nobody else may read.`)],
     h("fieldset", {}, h("legend", {}, "Murmur may choose these by itself"),
       offers.map(({ model }) => tick("models", model, rule ? rule.auto.includes(model) : true, model))),
     quiet("The others are only used when you or your agent names them. You always see whose computer was used."),
@@ -949,33 +957,39 @@ function borrowModels(person, project, offers, rule) {
 }
 
 function modelSettings() {
-  const { paused, lend, borrow, offers } = state.models;
+  const { paused, lend, borrow, offers, private: hidden } = state.models;
+  const isPrivate = (project) => hidden.some(({ name }) => name === project);
   const today = (count) => plural(count, "request today", "requests today");
   const hours = (pair) => pair && `from ${pair[0]}:00 until ${pair[1]}:00`;
   const states = { ready: null, paused: "paused", unavailable: "not available now" };
   const under = (title, details, ...actions) => h("li", { class: "under" }, h("div", { class: "grow" }, h("b", {}, title), quiet(details.filter(Boolean).join(" · "))), actions);
-  const lent = (person) => lend.filter((rule) => rule.person === person).map((rule) => under(`${rule.project}: ${person} may use yours`,
+  const lent = (person) => lend.filter((rule) => rule.person === person).map((rule) => under(rule.project === PRIVATE ? `Projects they don’t share: ${person} may use yours` : `${rule.project}: ${person} may use yours`,
     [rule.models.join(", "), rule.per_day ? `up to ${plural(rule.per_day, "request", "requests")} a day` : "no daily limit", hours(rule.hours), today(rule.today)],
     button("Change", () => lendModels(person, rule)),
     button("Stop", () => confirm(`Stop sharing models with ${person}?`, "A request that is running ends at once.", "Stop", "lend-models", { person, name: rule.project, models: [] }))));
   const offered = (person) => {
     const theirs = byProject(person, offers);
     const used = byProject(person, borrow);
+    const names = ({ model, state: now }) => (states[now] ? `${model} (${states[now]})` : model);
+    const forPrivate = theirs.get(PRIVATE);
+    theirs.delete(PRIVATE);
+    const more = forPrivate && under(`Projects you don’t share: you may use ${person}’s`, [forPrivate.map(names).join(", ")],
+      button("Choose a project", () => borrowModels(person, null, forPrivate)));
     return [...new Set([...theirs.keys(), ...used.keys()])].sort().map((project) => {
-      const list = theirs.get(project) ?? [];
+      const list = (isPrivate(project) ? forPrivate : theirs.get(project)) ?? [];
       const rule = used.get(project)?.[0];
-      return under(`${project}: you ${rule ? "use" : "may use"} ${person}’s`,
-        [list.map(({ model, state: now }) => (states[now] ? `${model} (${states[now]})` : model)).join(", ") || "Nothing is shared at the moment", rule && today(rule.today)],
+      return under(`${project}${isPrivate(project) ? " (private)" : ""}: you ${rule ? "use" : "may use"} ${person}’s`,
+        [list.map(names).join(", ") || "Nothing is shared at the moment", rule && today(rule.today)],
         list.length > 0 && button(rule ? "Change" : "Use them", () => borrowModels(person, project, list, rule), rule ? "" : "main"),
         rule && button("Stop", () => confirm(`Stop using ${person}’s models?`, "A request that is running ends at once.", "Stop", "borrow-models", { person, name: project, on: false })));
-    });
+    }).concat(more || []);
   };
   return [h("div", { class: "heading" }, h("h2", {}, "Models"),
     lend.length > 0 && button(paused ? "Share again" : "Pause sharing", async () => { await act("pause-models", { on: !paused }).catch(() => {}); refresh(); })),
   paused && lend.length > 0 && h("p", { class: "error" }, "Paused. Nobody else can use your models."),
   state.people.length ? h("ul", { class: "rows" }, state.people.map(({ name }) => [
     h("li", {}, h("div", { class: "grow" }, h("b", {}, name)),
-      state.projects.some((project) => !byProject(name, lend).has(project.name)) && button("Share my models", () => lendModels(name))),
+      [...state.projects.map((project) => project.name), PRIVATE].some((project) => !byProject(name, lend).has(project)) && button("Share my models", () => lendModels(name))),
     lent(name), offered(name)]))
     : quiet("Once you are connected with someone, you can use the models on each other’s computers.")];
 }

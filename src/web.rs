@@ -36,6 +36,7 @@ use crate::models::{self, Lend};
 use crate::network::Network;
 use crate::notes::{self, Draft, NewDraft};
 use crate::pairing::Invite;
+use crate::projects::PRIVATE;
 use crate::sessions::Agent;
 use crate::settings::Settings;
 use crate::status::{Outcome, prepare};
@@ -474,12 +475,9 @@ fn shared_models(store: &Store, settings: &Settings) -> Result<Value> {
     let mut offers = Vec::new();
     for person in settings.people.iter() {
         for offer in inbox::latest(store, &person.machine)?.models {
-            // Nothing can be allowed for a project that isn't shared here.
-            if settings
-                .projects
-                .iter()
-                .any(|project| project.name == offer.project)
-            {
+            // Nothing can be allowed for another project of theirs that isn't shared here.
+            let shared = settings.projects.iter().any(|p| p.name == offer.project);
+            if shared || offer.project == PRIVATE {
                 offers.push(
                     json!({"person": person.name, "project": offer.project, "model": offer.model,
                     "state": offer.state}),
@@ -487,8 +485,12 @@ fn shared_models(store: &Store, settings: &Settings) -> Result<Value> {
             }
         }
     }
+    let private = settings.models.private.iter().map(|project| {
+        json!({"name": project.name, "folder": project.root, "missing": !project.root.join(".git").exists()})
+    });
     Ok(json!({
         "paused": models::is_paused(store),
+        "private": private.collect::<Vec<_>>(),
         "per_day": models::REQUESTS_PER_DAY,
         "lend": lend.collect::<Vec<_>>(),
         "borrow": borrow.collect::<Vec<_>>(),
@@ -862,7 +864,10 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
                     .context("choose how many requests a day, or 0 for no limit")?,
             };
             change(&|s| {
-                check_project(s, &input.name)?;
+                ensure!(
+                    input.name == PRIVATE || s.projects.iter().any(|p| p.name == input.name),
+                    "choose a shared project"
+                );
                 s.models.lend(Lend {
                     machine,
                     project: input.name.clone(),
@@ -874,7 +879,15 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
         }
         "borrow-models" => change(&|s| {
             let machine = find_person(s, &input.person)?;
-            check_project(s, &input.name)?;
+            let folder = Some(input.folder.as_path()).filter(|folder| !folder.as_os_str().is_empty());
+            let private = folder.is_some() || s.models.private.iter().any(|p| p.name == input.name);
+            if input.on && private {
+                return s.borrow_private(machine, &input.name, folder, input.models.clone());
+            }
+            ensure!(
+                private || s.projects.iter().any(|p| p.name == input.name),
+                "choose a shared project"
+            );
             let auto = input.on.then(|| input.models.clone());
             s.models.borrow(machine, &input.name, auto);
             Ok(())
@@ -917,7 +930,7 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             let versions = repo::versions(store, &store.settings()?, &own_note()?)?;
             return Ok(json!({"versions": versions}));
         }
-        "add-project" => change(&|s| s.projects.add(&input.name, &input.folder).map(drop))?,
+        "add-project" => change(&|s| s.share_project(&input.name, &input.folder))?,
         "remove-project" => change(&|s| s.remove_project(&input.name))?,
         "add-word" => change(&|s| s.private_words.add(&input.name))?,
         "remove-word" => change(&|s| s.private_words.remove(&input.name))?,

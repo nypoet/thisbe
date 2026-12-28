@@ -1,5 +1,8 @@
 //! Everything the person has approved on this machine.
 
+use std::collections::BTreeSet;
+use std::path::Path;
+
 use anyhow::{Context, Result, ensure};
 use iroh::{EndpointId, RelayUrl};
 use serde::{Deserialize, Serialize};
@@ -79,6 +82,50 @@ impl Settings {
         }
         self.tasks.rules.retain(|rule| rule.machine != person.machine);
         models::forget(self, |machine, _| *machine == person.machine);
+        Ok(())
+    }
+
+    /// Shares a project. One that is private so far has to be taken off that list first, because what was
+    /// allowed for it was meant for nobody else to know about it.
+    pub fn share_project(&mut self, name: &str, folder: &Path) -> Result<()> {
+        let mut projects = self.projects.clone();
+        let new = projects.add(name, folder)?;
+        ensure!(
+            !(self.models.private.iter()).any(|p| p.name == new.name || p.root == new.root),
+            "this name or folder is one of your private projects that use other people's models; stop that first"
+        );
+        self.projects = projects;
+        Ok(())
+    }
+
+    /// Lets a project that isn't shared use what someone lends. Without a folder, it is one that does already.
+    pub fn borrow_private(
+        &mut self,
+        machine: EndpointId,
+        name: &str,
+        folder: Option<&Path>,
+        auto: BTreeSet<String>,
+    ) -> Result<()> {
+        let mut private = self.models.private.clone();
+        // It may already use someone else's models.
+        let known = folder
+            .and_then(|folder| private.at(folder))
+            .map(|p| p.name.clone());
+        let name = match (known, folder) {
+            (Some(known), _) => known,
+            (None, None) => name.to_owned(),
+            (None, Some(folder)) => {
+                let new = private.add(name, folder)?;
+                ensure!(
+                    !(self.projects.iter()).any(|p| p.name == new.name || p.root == new.root),
+                    "this name or folder is already a project that you share"
+                );
+                new.name.clone()
+            }
+        };
+        ensure!(private.iter().any(|p| p.name == name), "choose a private project");
+        self.models.private = private;
+        self.models.borrow(machine, &name, Some(auto));
         Ok(())
     }
 

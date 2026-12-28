@@ -25,7 +25,8 @@ All notable changes to this project are documented here. The format follows
   without another invite, and removing it on one computer disconnects it everywhere.
   Your own computers can be renamed.
 - Using the models on each other's own computers through Murmur. Off by default, and
-  allowed by both people for each project.
+  allowed by both people for each project. Projects that aren't shared can use them too,
+  without others learning their names.
 - Sharing freely: for a person and project you choose, your agents' notes, tasks and
   reports are sent without asking each time.
 - `thisbe` without a command starts everything and opens the page, which guides

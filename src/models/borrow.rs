@@ -32,6 +32,7 @@ use super::{Ask, MAX_ANSWER, MAX_REQUEST, Refusal, Reply, State, count, request}
 use crate::daemon::{Current, MODELS_PROTOCOL};
 use crate::inbox;
 use crate::network::{receive, send};
+use crate::projects::PRIVATE;
 use crate::settings::{Person, Settings};
 use crate::store::{Store, now};
 
@@ -192,14 +193,14 @@ async fn peers(Shared(service): Shared<Arc<Service>>, headers: HeaderMap) -> Res
 /// The project that a folder belongs to, and what it may use of others.
 fn list(store: &Store, folder: Option<PathBuf>) -> Result<(String, Vec<Value>), Refusal> {
     let settings = store.settings().map_err(|_| Refusal::Unavailable)?;
-    let project = project(&settings, folder)?;
+    let Used { project, told } = project(&settings, folder)?;
     let mut peers = Vec::new();
     for (id, person) in ids(&settings) {
         let Some(borrow) = settings.models.borrowed(&person.machine, &project) else {
             continue;
         };
         let latest = inbox::latest(store, &person.machine).map_err(|_| Refusal::Unavailable)?;
-        let offers = latest.models.iter().filter(|offer| offer.project == project);
+        let offers = latest.models.iter().filter(|offer| offer.project == told);
         let models = offers.map(|offer| {
             json!({
                 "id": offer.model, "project": project, "auto": borrow.auto.contains(&offer.model),
@@ -222,9 +223,26 @@ fn list(store: &Store, folder: Option<PathBuf>) -> Result<(String, Vec<Value>), 
     Ok((project, peers))
 }
 
-fn project(settings: &Settings, folder: Option<PathBuf>) -> Result<String, Refusal> {
-    let project = folder.and_then(|folder| settings.projects.containing(&folder));
-    Ok(project.ok_or(Refusal::ProjectUnknown)?.name)
+struct Used {
+    /// What the project is called on this computer.
+    project: String,
+    /// What the owner of the model is told.
+    told: String,
+}
+
+fn project(settings: &Settings, folder: Option<PathBuf>) -> Result<Used, Refusal> {
+    let folder = folder.ok_or(Refusal::ProjectUnknown)?;
+    if let Some(shared) = settings.projects.containing(&folder) {
+        return Ok(Used {
+            told: shared.name.clone(),
+            project: shared.name,
+        });
+    }
+    let private = settings.models.private.containing(&folder);
+    Ok(Used {
+        project: private.ok_or(Refusal::ProjectUnknown)?.name,
+        told: PRIVATE.to_owned(),
+    })
 }
 
 fn encode(text: &str) -> String {
@@ -242,7 +260,7 @@ async fn chat(
     let auto = headers.contains_key("x-thisbe-auto");
     let checked = tokio::task::spawn_blocking(move || check(&store, &id, folder, auto, &body)).await;
     let result = match checked {
-        Ok(Ok((person, ask))) => ask_for(&service, person, ask).await,
+        Ok(Ok((person, project, ask))) => ask_for(&service, person, project, ask).await,
         Ok(Err(refusal)) => Err(refusal),
         Err(_) => Err(Refusal::Unavailable),
     };
@@ -264,15 +282,15 @@ fn check(
     folder: Option<PathBuf>,
     auto: bool,
     body: &[u8],
-) -> Result<(Person, Ask), Refusal> {
+) -> Result<(Person, String, Ask), Refusal> {
     let settings = store.settings().map_err(|_| Refusal::Unavailable)?;
-    let project = project(&settings, folder)?;
+    let Used { project, told } = project(&settings, folder)?;
     let person = ids(&settings).remove(id).ok_or(Refusal::ProjectOff)?;
     let borrow = settings.models.borrowed(&person.machine, &project);
     let borrow = borrow.ok_or(Refusal::ProjectOff)?;
     let body: Map<String, Value> = serde_json::from_slice(body).map_err(|_| Refusal::NotSupported)?;
     let ask = Ask {
-        project,
+        project: told,
         body: request::clean(body)?,
     };
     let latest = inbox::latest(store, &person.machine).map_err(|_| Refusal::Unavailable)?;
@@ -289,7 +307,7 @@ fn check(
         _ if !latest.is_online() => Err(Refusal::Offline),
         State::Paused => Err(Refusal::Paused),
         State::Unavailable => Err(Refusal::Unavailable),
-        State::Ready => Ok((person, ask)),
+        State::Ready => Ok((person, project, ask)),
     }
 }
 
@@ -302,16 +320,17 @@ impl Drop for Closing {
     }
 }
 
-async fn ask_for(service: &Service, person: Person, ask: Ask) -> Result<Response, Refusal> {
+/// `project` is what this computer calls it.
+async fn ask_for(service: &Service, person: Person, project: String, ask: Ask) -> Result<Response, Refusal> {
     let connect = service.endpoint.connect(person.machine, MODELS_PROTOCOL);
     let connection = timeout(PATIENCE, connect).await;
     let connection = Closing(connection.ok().and_then(Result::ok).ok_or(Refusal::Offline)?);
 
     // Both sides can take their permission back at any time.
     let mut current = service.current.clone();
-    let (machine, project) = (person.machine, ask.project.clone());
+    let (machine, borrower) = (person.machine, project.clone());
     let taken_back = move |now: &Arc<Current>| {
-        now.models.borrowed(&machine, &project).is_none() || now.people.with_machine(&machine).is_none()
+        now.models.borrowed(&machine, &borrower).is_none() || now.people.with_machine(&machine).is_none()
     };
     let begin = async {
         let (mut question, mut answer) = connection.0.open_bi().await?;
@@ -330,7 +349,8 @@ async fn ask_for(service: &Service, person: Person, ask: Ask) -> Result<Response
     };
     let (store, for_count) = (service.store.clone(), person.clone());
     let model = ask.model().to_owned();
-    let counted = tokio::task::spawn_blocking(move || count(&store, false, &for_count, &ask, 0)).await;
+    let count = move || count(&store, false, &for_count, &project, ask.model(), 0);
+    let counted = tokio::task::spawn_blocking(count).await;
     if let Err(error) = counted.map_err(Into::into).flatten() {
         eprintln!("Could not count a request: {error:#}");
     }

@@ -15,6 +15,7 @@ use tokio::time::{sleep, timeout};
 use super::{Ask, MAX_REQUEST, Refusal, Reply, ask_murmur, count, own_models, request, uncount};
 use crate::daemon::Current;
 use crate::network::{receive, send};
+use crate::projects::PRIVATE;
 use crate::settings::Person;
 use crate::store::Store;
 
@@ -57,7 +58,8 @@ fn refusal(now: &Current, machine: &EndpointId, ask: &Ask) -> Option<Refusal> {
     let Some(lent) = now.models.lent(machine, &ask.project) else {
         return Some(Refusal::ProjectOff);
     };
-    if now.people.with_machine(machine).is_none() || !now.projects.contains(&ask.project) {
+    let shared = ask.project == PRIVATE || now.projects.contains(&ask.project);
+    if now.people.with_machine(machine).is_none() || !shared {
         Some(Refusal::ProjectOff)
     } else if !lent.models.contains(ask.model()) {
         Some(Refusal::ModelOff)
@@ -142,7 +144,7 @@ impl Lender {
         let limit = models
             .lent(&person.machine, &ask.project)
             .map_or(1, |lent| lent.per_day);
-        if !count(&self.store, true, person, ask, limit)? {
+        if !count(&self.store, true, person, &ask.project, ask.model(), limit)? {
             return Ok(Err(Refusal::LimitReached));
         }
         let name = utf8_percent_encode(&person.name, NON_ALPHANUMERIC).to_string();
