@@ -32,25 +32,24 @@ use zeroize::Zeroizing;
 
 use crate::approval::{Approver, Owner, to_hex};
 use crate::computers;
+use crate::connect::Known;
 use crate::models::{self, Lend};
 use crate::network::Network;
 use crate::notes::{self, Draft, NewDraft};
 use crate::pairing::Invite;
 use crate::projects::PRIVATE;
-use crate::sessions::Agent;
 use crate::settings::Settings;
 use crate::status::{Outcome, prepare};
 use crate::store::{Store, now};
 use crate::tasks::{self, Accept, Level, NewTask, Progress, Reason, Rule};
 use crate::workers::Worker;
-use crate::{connect, daemon, inbox, passkeys, repo, runner, sessions, version, workers};
+use crate::{daemon, inbox, passkeys, repo, runner, sessions, version, workers};
 
 mod meeting;
 use meeting::{Free, Meeting};
 
 const FILE: &str = "web.json";
 const SUGGESTION: &str = "suggestion.json";
-const AGENTS: [Agent; 2] = [Agent::Antigravity, Agent::ClaudeCode];
 const PORT: u16 = 8479;
 const MAX_REQUEST: usize = 128 * 1024;
 const UNLOCK_TIME: Duration = Duration::from_secs(15 * 60);
@@ -390,9 +389,9 @@ fn everything(store: &Store) -> Result<Value> {
 
 /// The agents that are used here, and whether Thisbe was added to them.
 fn agents() -> Vec<Value> {
-    let looked = AGENTS
+    let looked = Known::ALL
         .into_iter()
-        .filter_map(|agent| Some((agent, connect::look(agent).ok()?)));
+        .filter_map(|agent| Some((agent, agent.look().ok()?)));
     looked
         .filter(|(_, (used, _))| *used)
         .map(|(agent, (_, added))| json!({"id": agent.id(), "name": agent.name(), "added": added}))
@@ -663,10 +662,10 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             return keep_unlocked(page, owner, approver);
         }
         "connect-agent" => {
-            let agent = AGENTS.into_iter().find(|agent| agent.id() == input.id);
+            let agent = Known::ALL.into_iter().find(|agent| agent.id() == input.id);
             let program = std::env::current_exe()?;
             let program = program.to_str().context("the path to thisbe is not valid text")?;
-            let changes = connect::install(agent.context("choose an agent")?, program)?;
+            let changes = agent.context("choose an agent")?.install(program)?;
             return Ok(json!({"changes": changes}));
         }
         "lock" => {

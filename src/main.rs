@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use iroh::RelayUrl;
 use thisbe::approval::{Approver, MIN_PASSWORD_CHARS, Owner};
 use thisbe::computers;
+use thisbe::connect::{Known, Way};
 use thisbe::models::{self, State};
 use thisbe::network::Network;
 use thisbe::notes::{self, Content, Listed, NewDraft};
@@ -131,7 +132,7 @@ enum Commands {
     /// Connect an agent on this machine to Thisbe
     Connect {
         #[arg(value_enum)]
-        agent: Agent,
+        agent: Known,
         /// Change the agent's settings for you, after making a backup
         #[arg(long)]
         install: bool,
@@ -1300,11 +1301,11 @@ fn say_if_empty<T>(mut items: impl Iterator<Item = T>, text: &str) {
     }
 }
 
-fn connect(agent: Agent, install: bool) -> Result<()> {
+fn connect(agent: Known, install: bool) -> Result<()> {
     let program = std::env::current_exe()?;
     let program = program.to_str().context("the path to thisbe is not valid text")?;
     if install {
-        let changes = connect::install(agent, program)?;
+        let changes = agent.install(program)?;
         changes.iter().for_each(|change| say!("{change}"));
     } else {
         show_settings(agent, program)?;
@@ -1314,15 +1315,16 @@ fn connect(agent: Agent, install: bool) -> Result<()> {
     Ok(())
 }
 
-fn show_settings(agent: Agent, program: &str) -> Result<()> {
+fn show_settings(agent: Known, program: &str) -> Result<()> {
     let show = |value| serde_json::to_string_pretty(&value);
-    match agent {
-        Agent::ClaudeCode => {
+    match agent.way() {
+        Way::Command(command) => say!("Run this:\n\n    {}", command.shown(program)),
+        Way::Hooks(Agent::ClaudeCode) => {
             say!("1. Add the tools:\n\n    {}\n", connect::claude_tools(program));
             say!("2. Merge this into ~/.claude/settings.json, keeping any hooks you already have:\n");
             say!("{}", show(connect::claude_hooks(program))?);
         }
-        Agent::Antigravity => {
+        Way::Hooks(Agent::Antigravity) => {
             say!("1. Merge this into ~/.gemini/config/mcp_config.json:\n");
             say!("{}\n", show(connect::antigravity_server(program))?);
             say!("2. Merge this into ~/.gemini/config/hooks.json, exactly as it is:\n");

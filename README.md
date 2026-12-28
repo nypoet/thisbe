@@ -124,7 +124,7 @@ someone's own computer.
 ```sh
 thisbe setup "Sam"
 thisbe project add garden-planner ~/code/garden-planner
-thisbe connect antigravity --install   # or: claude-code
+thisbe connect antigravity --install   # or: claude-code, codex, gemini-cli, opencode
 thisbe start
 thisbe invite                          # the other person: thisbe join ...
 ```
@@ -296,6 +296,11 @@ Thisbe doesn't depend on one vendor. These parts differ between agents:
 | Status without the agent's help, through hooks | No, it sets its own summary | Yes | Yes |
 | Works in the background, approved one by one | Yes, with a command you enter | Yes, not tried yet | Yes |
 | Works in the background within limits | Not yet | Not yet | Yes |
+
+Thisbe can add itself to Antigravity, Claude Code, Codex, Gemini CLI and OpenCode:
+choose "Add" in the page under Settings, "Agents and tasks", or run
+`thisbe connect codex --install`. Gemini CLI only uses it in folders that you trust
+there. To any other agent, add `thisbe mcp` as an MCP server.
 
 To add an agent, see [CONTRIBUTING.md](CONTRIBUTING.md#adding-an-agent).
 

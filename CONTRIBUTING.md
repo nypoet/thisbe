@@ -99,6 +99,8 @@ Apache License 2.0.
 Thisbe should work the same with every vendor's agent. Anything that needs to know
 the vendor belongs in one of these places, and nowhere else:
 
+- **Tools:** one entry in `Known` in `src/connect.rs`. If the agent has a command to add
+  an MCP server for the user, use that instead of changing its files.
 - **Hooks**, for status without the agent's help: `src/connect.rs` and
   `src/sessions.rs`.
 - **Background work:** one entry in `KNOWN` in `src/workers.rs`. Leave `limits` empty

@@ -862,6 +862,77 @@ fn connecting_antigravity_repairs_entries_it_would_reject() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn agents_with_their_own_command_are_asked_to_add_thisbe() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let (home, bin) = (temp.path().join("home"), temp.path().join("bin"));
+    fs::create_dir_all(home.join(".gemini")).unwrap();
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(home.join(".config/opencode")).unwrap();
+    fs::create_dir(&bin).unwrap();
+    // A project with this name is not the tool.
+    let projects = "[projects.\"/code/thisbe\"]\ntrust_level = \"trusted\"\n";
+    fs::write(home.join(".codex/config.toml"), projects).unwrap();
+    let connect = |agent: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_thisbe"))
+            .args(["connect", agent, "--install"])
+            .env_remove("CODEX_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", &home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("THISBE_HOME", temp.path().join("thisbe"))
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let thisbe = env!("CARGO_BIN_EXE_thisbe");
+    for (agent, program, file, entry, arguments) in [
+        (
+            "codex",
+            "codex",
+            ".codex/config.toml",
+            "[mcp_servers.thisbe]",
+            "mcp add thisbe --",
+        ),
+        (
+            "gemini-cli",
+            "gemini",
+            ".gemini/settings.json",
+            "{\"thisbe\": {}}",
+            "mcp add --scope user thisbe",
+        ),
+        (
+            "opencode",
+            "opencode",
+            ".config/opencode/opencode.jsonc",
+            "{\"thisbe\": {}}",
+            "mcp add thisbe --",
+        ),
+    ] {
+        let by_hand = format!("Run this yourself:\n\n    {program} {arguments} \"{thisbe}\" mcp");
+        // It isn't there, then it fails, and then it says it worked but did nothing.
+        assert!(connect(agent).contains(&by_hand), "{agent}");
+        let own = bin.join(program);
+        for script in ["exit 1", "exit 0"] {
+            fs::write(&own, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&own, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(connect(agent).contains(&by_hand), "{agent} {script}");
+        }
+        let script = format!("#!/usr/bin/env helper\necho \"$@\" > ../asked\necho '{entry}' >> {file}\n");
+        fs::write(&own, script).unwrap();
+        // It needs a program next to it, and runs in the home folder.
+        fs::write(bin.join("helper"), "#!/bin/sh\nexec /bin/sh \"$@\"\n").unwrap();
+        fs::set_permissions(bin.join("helper"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(connect(agent).contains("Added the tools to"), "{agent}");
+        let asked = fs::read_to_string(temp.path().join("asked")).unwrap();
+        assert_eq!(asked.trim(), format!("{arguments} {thisbe} mcp"));
+    }
+    let codex = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+    assert!(codex.starts_with(projects));
+}
+
 #[test]
 fn settings_that_cannot_be_understood_are_left_alone() {
     let temp = tempfile::tempdir().unwrap();

@@ -39,6 +39,7 @@ All notable changes to this project are documented here. The format follows
 - `thisbe status` says when the folder of a shared project is gone.
 - Notes: agents draft them, people approve the exact text, and connected people
   receive them signed by their author. Others can reply to a note or hide it.
+- `thisbe connect` and the page can also add Thisbe to Codex, Gemini CLI and OpenCode.
 - Settings on separate pages, with everything that one person may do in one place.
 - Topics for notes. A summary closes a topic and moves its notes out of the way, without
   deleting any.

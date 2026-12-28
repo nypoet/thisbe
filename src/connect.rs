@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
+use clap::ValueEnum;
 use serde_json::{Map, Value, json};
 
 use crate::sessions::Agent;
@@ -21,6 +22,151 @@ const CLAUDE_EVENTS: [&str; 6] = [
     "SessionEnd",
 ];
 
+/// The agents that Thisbe can be added to without editing settings by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Known {
+    Antigravity,
+    ClaudeCode,
+    Codex,
+    GeminiCli,
+    Opencode,
+}
+
+/// How Thisbe is added to an agent.
+pub enum Way {
+    /// With hooks, which also report status.
+    Hooks(Agent),
+    Command(OwnCommand),
+}
+
+/// An agent's own command to add tools to itself.
+pub struct OwnCommand {
+    pub program: &'static str,
+    /// What comes before the path to Thisbe. Doing it again replaces the old path.
+    pub arguments: &'static [&'static str],
+}
+
+impl Known {
+    pub const ALL: [Self; 5] = [
+        Self::Antigravity,
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::GeminiCli,
+        Self::Opencode,
+    ];
+
+    /// The name used in commands.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Antigravity => Agent::Antigravity.id(),
+            Self::ClaudeCode => Agent::ClaudeCode.id(),
+            Self::Codex => "codex",
+            Self::GeminiCli => "gemini-cli",
+            Self::Opencode => "opencode",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Antigravity => Agent::Antigravity.name(),
+            Self::ClaudeCode => Agent::ClaudeCode.name(),
+            Self::Codex => "Codex",
+            Self::GeminiCli => "Gemini CLI",
+            Self::Opencode => "OpenCode",
+        }
+    }
+
+    pub fn way(self) -> Way {
+        let (program, arguments): (_, &[_]) = match self {
+            Self::Antigravity => return Way::Hooks(Agent::Antigravity),
+            Self::ClaudeCode => return Way::Hooks(Agent::ClaudeCode),
+            Self::Codex => ("codex", &["mcp", "add", "thisbe", "--"]),
+            Self::GeminiCli => ("gemini", &["mcp", "add", "--scope", "user", "thisbe"]),
+            Self::Opencode => ("opencode", &["mcp", "add", "thisbe", "--"]),
+        };
+        Way::Command(OwnCommand { program, arguments })
+    }
+
+    /// The files it may keep its own tools in.
+    fn files(self) -> Result<Vec<PathBuf>> {
+        let dirs = directories::BaseDirs::new().context("could not find your home folder")?;
+        let moved = |name| {
+            std::env::var_os(name)
+                .filter(|d| !d.is_empty())
+                .map(PathBuf::from)
+        };
+        Ok(match self {
+            Self::Antigravity | Self::ClaudeCode => Vec::new(),
+            Self::Codex => {
+                let folder = moved("CODEX_HOME").unwrap_or_else(|| dirs.home_dir().join(".codex"));
+                vec![folder.join("config.toml")]
+            }
+            Self::GeminiCli => vec![dirs.home_dir().join(".gemini/settings.json")],
+            Self::Opencode => {
+                let folder = moved("XDG_CONFIG_HOME").unwrap_or_else(|| dirs.home_dir().join(".config"));
+                ["opencode.jsonc", "opencode.json", "config.json"]
+                    .map(|name| folder.join("opencode").join(name))
+                    .into()
+            }
+        })
+    }
+
+    /// Whether it seems to be used here, and whether Thisbe was added to it.
+    pub fn look(self) -> Result<(bool, bool)> {
+        let command = match self.way() {
+            Way::Hooks(agent) => return look(agent),
+            Way::Command(command) => command,
+        };
+        let files = self.files()?;
+        let texts = files.iter().filter_map(|file| fs::read_to_string(file).ok());
+        let added = texts.into_iter().any(|text| {
+            // Not just the name, which can also be in the path of a project.
+            let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            text.contains("[mcp_servers.thisbe]") || text.contains("\"thisbe\":{")
+        });
+        let used = files.iter().any(|file| file.exists()) || find(command.program).is_some();
+        Ok((used, added))
+    }
+
+    /// Adds Thisbe to its settings. Returns what was done.
+    pub fn install(self, program: &str) -> Result<Vec<String>> {
+        let command = match self.way() {
+            Way::Hooks(agent) => return install(agent, program),
+            Way::Command(command) => command,
+        };
+        let worked = find(command.program).is_some_and(|own| {
+            let mut run = Command::new(&own);
+            run.args(command.arguments).args([program, "mcp"]);
+            // Many are scripts that need a program next to them, which a background service doesn't know.
+            let usual = std::env::var_os("PATH").unwrap_or_default();
+            let beside = own.parent().map(Path::to_owned);
+            if let Ok(path) = std::env::join_paths(beside.into_iter().chain(std::env::split_paths(&usual))) {
+                run.env("PATH", path);
+            }
+            // Away from any project, so that none of its settings are changed.
+            if let Some(dirs) = directories::BaseDirs::new() {
+                run.current_dir(dirs.home_dir());
+            }
+            run.stdin(Stdio::null())
+                .output()
+                .is_ok_and(|output| output.status.success())
+        });
+        Ok(vec![if worked && self.look()?.1 {
+            format!("Added the tools to {}", self.name())
+        } else {
+            let command = command.shown(program);
+            format!("Could not add the tools. Run this yourself:\n\n    {command}")
+        }])
+    }
+}
+
+impl OwnCommand {
+    /// As the person would type it.
+    pub fn shown(&self, program: &str) -> String {
+        format!("{} {} \"{program}\" mcp", self.program, self.arguments.join(" "))
+    }
+}
+
 /// The folder with the agent's settings.
 fn folder(agent: Agent) -> Result<PathBuf> {
     let dirs = directories::BaseDirs::new().context("could not find your home folder")?;
@@ -34,7 +180,7 @@ fn folder(agent: Agent) -> Result<PathBuf> {
 }
 
 /// Whether the agent seems to be used here, and whether Thisbe was added to it.
-pub fn look(agent: Agent) -> Result<(bool, bool)> {
+fn look(agent: Agent) -> Result<(bool, bool)> {
     let folder = folder(agent)?;
     let hooks = match agent {
         Agent::ClaudeCode => "settings.json",
@@ -49,7 +195,7 @@ pub fn look(agent: Agent) -> Result<(bool, bool)> {
 }
 
 /// Adds Thisbe to the agent's settings. Returns what was done.
-pub fn install(agent: Agent, program: &str) -> Result<Vec<String>> {
+fn install(agent: Agent, program: &str) -> Result<Vec<String>> {
     let folder = folder(agent)?;
     if agent == Agent::Antigravity {
         return install_antigravity(&folder, program);

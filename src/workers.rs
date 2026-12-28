@@ -101,10 +101,22 @@ pub fn found() -> Vec<(&'static str, &'static str, PathBuf)> {
 /// Looks where programs usually are, because the background service has a short `PATH`.
 pub fn find(program: &str) -> Option<PathBuf> {
     let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
-    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".local/bin"));
+    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_owned());
+    // Where installers and package managers put them.
+    let own = [
+        ".local/bin",
+        ".opencode/bin",
+        ".bun/bin",
+        ".volta/bin",
+        ".npm-global/bin",
+    ];
+    let own = home.iter().flat_map(|home| own.map(|folder| home.join(folder)));
+    let node = home.iter().map(|home| home.join(".nvm/versions/node"));
+    let node = node.filter_map(|folder| std::fs::read_dir(folder).ok()).flatten();
+    let node = node.flatten().map(|version| version.path().join("bin"));
     let path = std::env::var_os("PATH").unwrap_or_default();
     let usual = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
-    let mut folders = home.into_iter().chain(std::env::split_paths(&path)).chain(usual);
+    let mut folders = own.chain(std::env::split_paths(&path)).chain(usual).chain(node);
     folders.find_map(|folder| Some(folder.join(&name)).filter(|file| file.is_absolute() && file.is_file()))
 }
 

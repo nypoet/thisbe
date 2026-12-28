@@ -161,7 +161,7 @@ const added = {};
 /** The agents found on this computer, and how to add any other one. */
 const agentList = () => h("ul", { class: "rows" },
   state.agents.map((agent) => h("li", {}, h("div", { class: "grow" }, h("b", {}, agent.name),
-    quiet(added[agent.id] ?? (agent.added ? "Added. Sessions that were already open need a restart." : "Found on this computer. Adding it changes its settings and keeps a backup."))),
+    quiet(added[agent.id] ?? (agent.added ? "Added. Sessions that were already open need a restart." : "Found on this computer. Adding Thisbe changes its settings."))),
   agent.added ? h("span", { class: "working" }, "Added") : button("Add", async () => {
     added[agent.id] = await act("connect-agent", { id: agent.id }).then(({ changes }) => changes.filter((text) => text.startsWith("Could not")).join(" ") || undefined, (error) => error.message);
     refresh();
