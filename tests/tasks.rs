@@ -448,6 +448,7 @@ impl Machine {
             body: "text",
             reply_to: None,
             replaces,
+            ..NewDraft::default()
         };
         notes::draft(&self.store, &self.project, new).unwrap()
     }

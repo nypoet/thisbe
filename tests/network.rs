@@ -447,6 +447,7 @@ fn agents_get_other_peoples_text_only_as_labelled_data() {
             "list_notes",
             "read_note",
             "draft_note",
+            "close_topic",
             "send_task",
             "next_task",
             "finish_task",
@@ -665,6 +666,7 @@ impl Machine {
                 body,
                 reply_to,
                 replaces,
+                ..NewDraft::default()
             },
         )
     }
@@ -795,6 +797,8 @@ fn signed(approver: &Approver, id: &str, version: u64, title: &str) -> Signed {
         title: title.into(),
         body: "Text".into(),
         reply_to: None,
+        topic: None,
+        closes: Vec::new(),
     };
     let note = Note {
         id: id.into(),
@@ -946,6 +950,168 @@ fn agents_can_draft_and_read_notes_but_not_approve_them() {
     assert!(!call("list_notes", json!({})).1.contains(planted));
     assert!(!call("read_note", json!({"id": "abab"})).0);
     assert_eq!(alex.titles(), [planted]);
+}
+
+#[test]
+fn a_summary_closes_its_topic_for_everyone_and_nothing_is_lost() {
+    let (alex, sam) = (Machine::new("Alex"), Machine::new("Sam"));
+    alex.pair("Alex", &sam, "Sam");
+    let from_sam = |id: &str, topic: Option<&str>, reply_to: Option<&str>, closes: Vec<String>| {
+        let content = Content {
+            project: "murmur".into(),
+            title: format!("From Sam {}", &id[..2]),
+            body: "Text".into(),
+            reply_to: reply_to.map(Into::into),
+            topic: topic.map(Into::into),
+            closes,
+        };
+        let note = Note {
+            id: id.into(),
+            version: 1,
+            written_at: thisbe::store::now(),
+            content: Some(content),
+        };
+        let person = alex
+            .store
+            .settings()
+            .unwrap()
+            .people
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        let signed = sam.approver.sign(Purpose::Note, &note).unwrap();
+        notes::receive(&alex.store, &person, Message::Note(signed)).unwrap();
+    };
+    let call = |name: &str, arguments: Value| -> Result<Value, String> {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+        let mut output = Vec::new();
+        let input = format!("{request}\n");
+        mcp::serve(&alex.store, &alex.project, input.as_bytes(), &mut output).unwrap();
+        let reply: Value = serde_json::from_slice(&output).unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap().to_owned();
+        match reply["result"]["isError"].is_null() {
+            true => Ok(serde_json::from_str(&text).unwrap()),
+            false => Err(text),
+        }
+    };
+    let titles = |answer: Value| -> Vec<String> {
+        let notes = answer["notes"].as_array().unwrap();
+        let mut titles: Vec<_> = notes
+            .iter()
+            .map(|n| n["title"].as_str().unwrap().to_owned())
+            .collect();
+        titles.sort();
+        titles
+    };
+    let approve = || {
+        let (id, draft) = notes::drafts(&alex.store).unwrap().remove(0);
+        let note = notes::approve(&alex.store, &alex.owner, &alex.approver, &id, &draft);
+        note.unwrap().id
+    };
+    let [one, two, three, four] = ["11", "22", "33", "44"].map(|id| id.repeat(16));
+    from_sam(&one, Some("Login page"), None, Vec::new());
+    // An answer belongs to the topic, and so does a note that writes it differently.
+    from_sam(&two, None, Some(&one), Vec::new());
+    call(
+        "draft_note",
+        json!({"title": "Mine", "text": "Text", "topic": "login PAGE"}),
+    )
+    .unwrap();
+    approve();
+    from_sam(&three, None, None, Vec::new());
+    from_sam(&four, None, None, Vec::new());
+    let login = ["From Sam 11", "From Sam 22", "Mine"];
+    assert_eq!(
+        titles(call("list_notes", json!({"topic": "Login page"})).unwrap()),
+        login
+    );
+
+    // Only the person can close it, and only notes that are here.
+    for wrong in [
+        json!({"topic": "Nothing", "summary": "Done"}),
+        json!({"topic": "Login page", "summary": "Done", "notes": ["9999"]}),
+        json!({"topic": "Login page", "summary": " "}),
+        json!({"topic": "Login page", "summary": "Use password=hunter2hunter"}),
+        json!({"topic": "password=hunter2hunter", "summary": "Done", "notes": ["3333"]}),
+    ] {
+        assert!(call("close_topic", wrong.clone()).is_err(), "accepted {wrong}");
+    }
+    let close = json!({"topic": "Login page", "summary": "It works now.", "notes": ["3333"]});
+    call("close_topic", close).unwrap();
+    assert_eq!(titles(call("list_notes", json!({})).unwrap()).len(), 5);
+    let summary = approve();
+
+    let listed = call("list_notes", json!({})).unwrap();
+    assert_eq!(listed["closed_topics"][0]["topic"], "Login page");
+    assert_eq!(listed["closed_topics"][0]["summary"], summary[..8]);
+    assert_eq!(titles(listed), ["From Sam 44"]);
+    let found = titles(call("list_notes", json!({"search": "sam 22"})).unwrap());
+    assert_eq!(found, ["From Sam 22"]);
+    let read = call("read_note", json!({"id": "1111"})).unwrap();
+    assert_eq!(read["note"]["summed_up_in"], summary[..8]);
+    assert_eq!(alex.titles().len(), 6);
+
+    // Something new in the topic is open again, without the old notes.
+    from_sam(&"55".repeat(16), Some("Login page"), None, Vec::new());
+    let open = titles(call("list_notes", json!({})).unwrap());
+    assert_eq!(open, ["From Sam 44", "From Sam 55"]);
+
+    // Anyone can sum up, but opening it again is up to each person.
+    let theirs = "66".repeat(16);
+    from_sam(
+        &theirs,
+        Some("Rest"),
+        None,
+        vec![four.clone(), summary.clone(), theirs.clone()],
+    );
+    let open = call("list_notes", json!({})).unwrap();
+    assert_eq!(open["closed_topics"].as_array().unwrap().len(), 1);
+    assert_eq!(titles(open), ["From Sam 55"]);
+    notes::reopen(&alex.store, &theirs, true).unwrap();
+    let open = titles(call("list_notes", json!({})).unwrap());
+    assert_eq!(open, ["From Sam 44", "From Sam 55", "From Sam 66"]);
+    notes::reopen(&alex.store, &theirs, false).unwrap();
+    assert_eq!(titles(call("list_notes", json!({})).unwrap()), ["From Sam 55"]);
+
+    // Removing a summary brings back what it closed.
+    notes::remove(&alex.store, &alex.owner, &alex.approver, &summary).unwrap();
+    let open = titles(call("list_notes", json!({})).unwrap());
+    assert_eq!(
+        open,
+        ["From Sam 11", "From Sam 22", "From Sam 33", "From Sam 55", "Mine"]
+    );
+}
+
+#[test]
+fn a_summary_does_not_close_what_changed_later_or_is_elsewhere() {
+    let alex = Machine::new("Alex");
+    let other = alex.temp.path().join("other");
+    fs::create_dir_all(other.join(".git")).unwrap();
+    alex.store
+        .change(&alex.owner, &alex.approver, |s| {
+            s.projects.add("other", &other).map(drop)
+        })
+        .unwrap();
+    let note = alex.note("Old", None, None);
+    let elsewhere = notes::draft_summary(&alex.store, &other, "Agent", "Topic", "Done", &[&note]);
+    assert!(elsewhere.is_err());
+    let id = notes::draft_summary(&alex.store, &alex.project, "Agent", "Topic", "Done", &[&note]).unwrap();
+    let (id, draft) = notes::find_draft(&alex.store, &id).unwrap();
+    let summary = notes::approve(&alex.store, &alex.owner, &alex.approver, &id, &draft).unwrap();
+    let closed = |id: &str| alex.notes().find(id).unwrap().closed_by.clone();
+    assert_eq!(closed(&note), Some(summary.id.clone()));
+    std::thread::sleep(Duration::from_millis(1100));
+    alex.note("Changed", None, Some(&note));
+    assert_eq!(closed(&note), None);
+    // Changing the summary closes the same notes again.
+    std::thread::sleep(Duration::from_millis(1100));
+    alex.note("Better summary", None, Some(&summary.id));
+    assert_eq!(closed(&note), Some(summary.id.clone()));
+    assert_eq!(
+        alex.notes().find(&summary.id).unwrap().topic.as_deref(),
+        Some("Topic")
+    );
 }
 
 #[test]

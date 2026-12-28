@@ -353,6 +353,8 @@ fn everything(store: &Store) -> Result<Value> {
         json!({
             "id": note.id, "author": note.author, "written_at": note.written_at,
             "content": note.content, "approved": note.approved, "hidden": note.hidden, "blocked": blocked,
+            "topic": note.topic, "closed_by": note.closed_by,
+            "reopened": note.reopened,
         })
     });
     let projects = settings.projects.iter().map(
@@ -560,6 +562,11 @@ struct Input {
     text: String,
     reply_to: Option<String>,
     replaces: Option<String>,
+    #[serde(default)]
+    topic: String,
+    /// The notes that a summary closes.
+    #[serde(default)]
+    closes: Vec<String>,
 }
 
 async fn act(State(page): Shared, UrlPath(action): UrlPath<String>, Json(input): Json<Input>) -> Response {
@@ -637,6 +644,8 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
                 body: &input.text,
                 reply_to: input.reply_to.as_deref(),
                 replaces: input.replaces.as_deref(),
+                topic: Some(&input.topic),
+                closes: &input.closes.iter().map(String::as_str).collect::<Vec<_>>(),
             };
             let id = notes::draft(store, &project.context("choose a shared project")?.root, new)?;
             return Ok(json!({"id": id}));
@@ -925,6 +934,10 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
         "hide" | "unhide" => {
             let all = notes::all(store, &store.settings()?)?;
             notes::hide(store, &all.find(&input.id)?.id, action == "hide")?;
+        }
+        "reopen-topic" => {
+            let all = notes::all(store, &store.settings()?)?;
+            notes::reopen(store, &all.find(&input.id)?.id, input.on)?;
         }
         "history" => {
             let versions = repo::versions(store, &store.settings()?, &own_note()?)?;

@@ -151,10 +151,12 @@ fn readable(content: &Content) -> String {
         .reply_to
         .as_deref()
         .map(|id| format!(", reply to {}", notes::short(id)));
+    let topic = content.topic.as_ref().map(|topic| format!(", topic: {topic}"));
     format!(
-        "# {}\n\nProject: {}{}\n\n{}\n",
+        "# {}\n\nProject: {}{}{}\n\n{}\n",
         content.title,
         content.project,
+        topic.unwrap_or_default(),
         reply.unwrap_or_default(),
         content.body
     )

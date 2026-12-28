@@ -128,6 +128,7 @@ fn main() -> Result<()> {
                separate step.",
         reply_to: Some(&question.id),
         replaces: None,
+        ..NewDraft::default()
     };
     notes::draft(&store, &project, new)?;
     println!("Ready. The approval password is {PASSWORD:?}.");
@@ -149,6 +150,8 @@ fn note(title: &str, body: &str, reply_to: Option<String>, minutes: u64) -> Resu
         title: title.into(),
         body: body.into(),
         reply_to,
+        topic: None,
+        closes: Vec::new(),
     };
     let id = format!("{}{}", sessions::label(title), sessions::label(body));
     Ok(Note {

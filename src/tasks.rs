@@ -221,6 +221,8 @@ impl Task {
             title: self.title.clone(),
             body: self.body.clone(),
             reply_to: None,
+            topic: None,
+            closes: Vec::new(),
         }
     }
 

@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -149,7 +150,11 @@ enum Commands {
 #[derive(Subcommand)]
 enum NotesCommand {
     /// List notes, and drafts waiting for your approval
-    List,
+    List {
+        /// Also list the notes of closed topics
+        #[arg(long)]
+        closed: bool,
+    },
     /// Show a note or draft
     Read { id: String },
     /// Write a draft yourself. The text comes from standard input
@@ -158,6 +163,9 @@ enum NotesCommand {
         /// The note this answers
         #[arg(long)]
         reply_to: Option<String>,
+        /// The feature, issue or milestone it is about
+        #[arg(long)]
+        topic: Option<String>,
         /// Your own note that this changes
         #[arg(long)]
         replaces: Option<String>,
@@ -190,6 +198,16 @@ enum ModelsCommand {
     Pause,
     /// End the pause
     Resume,
+    /// Let a project that you don't share use someone's models
+    Use {
+        /// Whose models
+        person: String,
+        /// The top folder of the project's git repository
+        folder: PathBuf,
+        /// What to call the project. Nobody else sees it
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -314,10 +332,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             settings,
             off: false,
         } => open_web_page(&store, port, settings)?,
-        Commands::Notes { command } => manage_notes(&store, command.unwrap_or(NotesCommand::List))?,
+        Commands::Notes { command } => {
+            manage_notes(&store, command.unwrap_or(NotesCommand::List { closed: false }))?
+        }
         Commands::Invite { own } => pair(&store, None, own.as_deref())?,
         Commands::Join { invite, own } => pair(&store, Some(Invite::parse(&invite)?), own.as_deref())?,
         Commands::Models { command: None } => show_models(&store)?,
+        Commands::Models {
+            command: Some(ModelsCommand::Use { person, folder, name }),
+        } => use_models(&store, &person, &folder, name)?,
         Commands::Models {
             command: Some(command),
         } => {
@@ -723,7 +746,7 @@ fn open_web_page(store: &Store, port: Option<u16>, settings: bool) -> Result<()>
 fn manage_notes(store: &Store, command: NotesCommand) -> Result<()> {
     let settings = store.settings()?;
     match command {
-        NotesCommand::List => return list_notes(store, &settings),
+        NotesCommand::List { closed } => return list_notes(store, &settings, closed),
         NotesCommand::Read { id } => {
             let all = notes::all(store, &settings)?;
             match (all.find(&id), notes::find_draft(store, &id)) {
@@ -744,6 +767,7 @@ fn manage_notes(store: &Store, command: NotesCommand) -> Result<()> {
         NotesCommand::Write {
             title,
             reply_to,
+            topic,
             replaces,
             folder,
         } => {
@@ -760,6 +784,8 @@ fn manage_notes(store: &Store, command: NotesCommand) -> Result<()> {
                 body: &body,
                 reply_to: reply_to.as_deref(),
                 replaces: replaces.as_deref(),
+                topic: topic.as_deref(),
+                ..NewDraft::default()
             };
             let id = notes::draft(store, &folder, new)?;
             let names = notes::share_freely(store, &id)?;
@@ -917,7 +943,7 @@ fn warn_agents() {
     }
 }
 
-fn list_notes(store: &Store, settings: &Settings) -> Result<()> {
+fn list_notes(store: &Store, settings: &Settings, closed: bool) -> Result<()> {
     warn_agents();
     let drafts = notes::drafts(store)?;
     if !drafts.is_empty() {
@@ -935,7 +961,11 @@ fn list_notes(store: &Store, settings: &Settings) -> Result<()> {
     let all = notes::all(store, settings)?;
     let replies = notes::replies(&all.notes);
     say_if_empty(all.notes.iter(), "There are no shared notes yet.");
-    for note in &all.notes {
+    let (away, listed): (Vec<_>, Vec<_>) = all
+        .notes
+        .iter()
+        .partition(|note| !closed && note.closed_by.is_some());
+    for note in listed {
         let hidden = if note.hidden {
             ", hidden from your agents"
         } else {
@@ -954,8 +984,12 @@ fn list_notes(store: &Store, settings: &Settings) -> Result<()> {
         );
         let author = note.author.as_deref().unwrap_or("You");
         say!(
-            "          {author}, {}{answers}{hidden}",
-            ago_from(note.written_at)
+            "          {author}, {}{answers}{hidden}{}",
+            ago_from(note.written_at),
+            note.topic
+                .as_ref()
+                .map(|topic| format!(", topic: {topic}"))
+                .unwrap_or_default()
         );
         if note.author.is_none() {
             let reasons = note.content.blocked(settings);
@@ -963,6 +997,12 @@ fn list_notes(store: &Store, settings: &Settings) -> Result<()> {
                 say!("          Not being sent: {}", reasons.join("; "));
             }
         }
+    }
+    if !away.is_empty() {
+        say!(
+            "\n{} in closed topics. `thisbe notes list --closed` shows them too.",
+            away.len()
+        );
     }
     if settings.notes_repo.is_some()
         && let Some(last) = repo::last_sync(store)?.filter(|last| last.problem.is_some())
@@ -998,6 +1038,20 @@ fn show_content(known: &[Listed], content: &Content) {
             .map(|n| n.content.title.as_str());
         say!(
             "Reply to: {} ({})",
+            title.unwrap_or("a note that is not here"),
+            notes::short(id)
+        );
+    }
+    if let Some(topic) = &content.topic {
+        say!("Topic: {topic}");
+    }
+    for id in &content.closes {
+        let title = known
+            .iter()
+            .find(|n| n.id == *id)
+            .map(|n| n.content.title.as_str());
+        say!(
+            "Closes: {} ({})",
             title.unwrap_or("a note that is not here"),
             notes::short(id)
         );
@@ -1140,6 +1194,47 @@ fn ago(seconds: u64) -> String {
         3600..86400 => format!("{} h ago", seconds / 3600),
         _ => format!("{} days ago", seconds / 86400),
     }
+}
+
+/// Lets a project that isn't shared use someone's models, also before they allow it.
+fn use_models(store: &Store, person: &str, folder: &Path, name: Option<String>) -> Result<()> {
+    let settings = store.settings()?;
+    let mut people = settings.people.iter();
+    let owner = people.find(|one| one.name.to_lowercase() == person.to_lowercase());
+    let owner = owner.with_context(|| format!("nobody connected is called {person:?}"))?;
+    let folder =
+        dunce::canonicalize(folder).with_context(|| format!("could not find {}", folder.display()))?;
+    let name = match name {
+        Some(name) => name,
+        None => {
+            let name = folder.file_name().and_then(|name| name.to_str());
+            name.context("give it a name with --name")?.to_owned()
+        }
+    };
+    let models: BTreeSet<_> = inbox::latest(store, &owner.machine)?
+        .models
+        .into_iter()
+        .map(|offer| offer.model)
+        .collect();
+    say!(
+        "Text and code from {} may then go to {}’s computer.",
+        folder.display(),
+        owner.name
+    );
+    say!("They see which model is used and how often, but not the project’s name.");
+    if !models.is_empty() {
+        let models: Vec<_> = models.iter().map(String::as_str).collect();
+        say!("Murmur may choose these by itself: {}", models.join(", "));
+    }
+    let question = format!("Let {name:?} use {}’s models?", owner.name);
+    change(store, &question, |s| {
+        s.borrow_private(owner.machine, &name, Some(&folder), models)
+    })?;
+    say!(
+        "Allowed here. It works as soon as {} allows it for projects you don’t share.",
+        owner.name
+    );
+    Ok(())
 }
 
 fn show_models(store: &Store) -> Result<()> {

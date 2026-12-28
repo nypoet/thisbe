@@ -63,6 +63,8 @@ otherwise.
   you don't share, while their computer
   works on it. That their Murmur doesn't save it is what it says, not something
   Thisbe can check.
+- **A connected person who closes a topic too early.** Their summary moves notes, also
+  yours, out of your agents' list. Nothing is deleted, and you can open the topic again.
 - **An agent that names the wrong project.** For shared models, Thisbe believes the
   folder that a program on your computer gives. One that gives the folder of an allowed
   project could send text from another.

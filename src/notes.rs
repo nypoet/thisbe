@@ -22,6 +22,9 @@ use crate::tasks;
 
 pub const MAX_TITLE: usize = 100;
 pub const MAX_BODY: usize = 8000;
+pub const MAX_TOPIC: usize = 60;
+/// How many notes one summary can close.
+const MAX_CLOSES: usize = 300;
 /// Per person, including removed ones.
 const MAX_NOTES: usize = 1000;
 const MAX_DRAFTS: usize = 50;
@@ -34,6 +37,8 @@ const MINE: &str = "notes/mine";
 const DRAFTS: &str = "notes/drafts";
 const RECEIVED: &str = "notes/received";
 const HIDDEN: &str = "notes/hidden.json";
+/// Summaries that don't close anything on this machine, because the person opened their topic again.
+const REOPENED: &str = "notes/reopened.json";
 const KEYS: &str = "keys.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +58,13 @@ pub struct Content {
     pub body: String,
     /// The id of the note this answers.
     pub reply_to: Option<String>,
+    /// The feature, issue or milestone it is about. An answer without one belongs to the topic of what it
+    /// answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// The ids of the notes that this one sums up. They move out of the way, but nothing is deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closes: Vec<String>,
 }
 
 /// Waiting for the person. Never leaves this machine.
@@ -81,6 +93,8 @@ impl Content {
             title: clean_line("the title", title, MAX_TITLE)?,
             body: clean_body(body)?,
             reply_to: None,
+            topic: None,
+            closes: Vec::new(),
         })
     }
 
@@ -94,7 +108,17 @@ impl Content {
             "extra spaces"
         );
         ensure!(clean_body(&self.body)? == self.body, "extra spaces");
-        self.reply_to.iter().try_for_each(|id| full_id(id))
+        if let Some(topic) = &self.topic {
+            ensure!(
+                clean_line("the topic", topic, MAX_TOPIC)? == *topic,
+                "extra spaces"
+            );
+        }
+        ensure!(self.closes.len() <= MAX_CLOSES, "it closes too many notes");
+        self.reply_to
+            .iter()
+            .chain(&self.closes)
+            .try_for_each(|id| full_id(id))
     }
 
     /// Why this can't be sent, or nothing if it can.
@@ -106,6 +130,8 @@ impl Content {
             title,
             body,
             reply_to: _,
+            topic,
+            closes: _,
         } = self;
         let mut reasons = Vec::new();
         match settings.projects.iter().find(|p| p.name == *project) {
@@ -113,13 +139,16 @@ impl Content {
             Some(shared) => {
                 if [title, body]
                     .into_iter()
+                    .chain(topic)
                     .any(|text| mentions_home_folder(text, shared))
                 {
                     reasons.push("it contains a full path on this machine".into());
                 }
             }
         }
-        for (field, text) in [("project", project), ("title", title), ("text", body)] {
+        let topic = topic.as_ref().map(|topic| ("topic", topic));
+        let rest = [("project", project), ("title", title), ("text", body)];
+        for (field, text) in rest.into_iter().chain(topic) {
             reasons.extend(
                 block_reasons(settings, field, text)
                     .iter()
@@ -200,6 +229,23 @@ pub fn draft(store: &Store, folder: &Path, new: NewDraft) -> Result<String> {
         replaces.is_none_or(|n| n.author.is_none()),
         "only the author can change a note"
     );
+    let mut closes = BTreeSet::new();
+    for id in new.closes {
+        let note = matching(&known, |n| &n.id, id)?;
+        ensure!(
+            note.content.project == project.name,
+            "a summary can only close notes of its own project"
+        );
+        closes.insert(note.id.clone());
+    }
+    ensure!(
+        closes.len() <= MAX_CLOSES,
+        "a summary can close at most {MAX_CLOSES} notes"
+    );
+    let topic = new.topic.map(str::trim).filter(|topic| !topic.is_empty());
+    let topic = topic
+        .map(|topic| clean_line("the topic", topic, MAX_TOPIC))
+        .transpose()?;
     let content = Content {
         project: project.name,
         title: clean_line("the title", new.title, MAX_TITLE)?,
@@ -208,6 +254,11 @@ pub fn draft(store: &Store, folder: &Path, new: NewDraft) -> Result<String> {
         reply_to: reply_to
             .map(|n| n.id.clone())
             .or_else(|| replaces?.content.reply_to.clone()),
+        topic: topic.or_else(|| replaces?.content.topic.clone()),
+        closes: match (closes.is_empty(), replaces) {
+            (true, Some(old)) => old.content.closes.clone(),
+            _ => closes.into_iter().collect(),
+        },
     };
     let reasons = content.blocked(&settings);
     ensure!(
@@ -232,13 +283,47 @@ pub fn draft(store: &Store, folder: &Path, new: NewDraft) -> Result<String> {
     Ok(id)
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Drafts the summary that closes a topic: every open note in it, and any others that are named.
+pub fn draft_summary(
+    store: &Store,
+    folder: &Path,
+    agent: &str,
+    topic: &str,
+    body: &str,
+    more: &[&str],
+) -> Result<String> {
+    let settings = store.settings()?;
+    let project = settings.projects.containing(folder);
+    let project = project.context("this folder is not in a shared project")?.name;
+    let topic = clean_line("the topic", topic, MAX_TOPIC)?;
+    let known = all(store, &settings)?.notes;
+    let in_topic = known.iter().filter(|note| {
+        note.closed_by.is_none() && note.content.project == project && note.is_about(Some(&topic))
+    });
+    let mut closes: Vec<&str> = in_topic.map(|note| note.id.as_str()).collect();
+    closes.extend(more);
+    ensure!(!closes.is_empty(), "there is no open note in the topic {topic:?}");
+    let new = NewDraft {
+        agent,
+        title: &format!("Closed: {topic}"),
+        body,
+        topic: Some(&topic),
+        closes: &closes,
+        ..NewDraft::default()
+    };
+    draft(store, folder, new)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct NewDraft<'a> {
     pub agent: &'a str,
     pub title: &'a str,
     pub body: &'a str,
     pub reply_to: Option<&'a str>,
     pub replaces: Option<&'a str>,
+    pub topic: Option<&'a str>,
+    /// For a summary: the notes it closes.
+    pub closes: &'a [&'a str],
 }
 
 /// Every draft with its id, oldest first.
@@ -656,6 +741,24 @@ pub struct Listed {
     /// Whether the author approved it themselves, and did not share it freely.
     pub approved: bool,
     pub hidden: bool,
+    /// Its own topic, or that of the note it answers.
+    pub topic: Option<String>,
+    /// The id of the summary that closed it, if one did.
+    pub closed_by: Option<String>,
+    /// Whether the person opened the topic again that this one sums up.
+    pub reopened: bool,
+}
+
+impl Listed {
+    /// Topics are the same whatever their capitals.
+    pub fn is_about(&self, topic: Option<&str>) -> bool {
+        self.topic.as_deref().map(str::to_lowercase) == topic.map(str::to_lowercase)
+    }
+
+    /// Whether it sums up notes that are closed.
+    pub fn is_summary(&self) -> bool {
+        !self.content.closes.is_empty() && !self.reopened
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -687,6 +790,9 @@ pub fn all(store: &Store, settings: &Settings) -> Result<All> {
             let Some(content) = note.content else { continue };
             all.notes.push(Listed {
                 hidden: hidden.contains(&note.id),
+                topic: None,
+                closed_by: None,
+                reopened: false,
                 id: note.id,
                 author: author.map(str::to_owned),
                 // A time in the future would keep a note at the top.
@@ -710,7 +816,62 @@ pub fn all(store: &Store, settings: &Settings) -> Result<All> {
         add(Some(&person.name), read_folder(store, &folder, &keys)?);
     }
     all.notes.sort_by_key(|n| std::cmp::Reverse(n.written_at));
+    let reopened: BTreeSet<String> = store.read(Path::new(REOPENED))?.unwrap_or_default();
+    sort_into_topics(&mut all.notes, &reopened);
     Ok(all)
+}
+
+/// Finds out which topic each note belongs to, and which summary closed it.
+fn sort_into_topics(notes: &mut [Listed], reopened: &BTreeSet<String>) {
+    let places: HashMap<String, usize> = notes.iter().zip(0..).map(|(n, i)| (n.id.clone(), i)).collect();
+    let topics: Vec<_> = (0..notes.len())
+        .map(|start| {
+            let mut note = &notes[start];
+            // Answers can go in a circle, because an author can change what a note answers.
+            for _ in 0..notes.len() {
+                if note.content.topic.is_some() {
+                    break;
+                }
+                let answered = note.content.reply_to.as_ref().and_then(|id| places.get(id));
+                match answered.map(|place| &notes[*place]) {
+                    Some(answered) if answered.content.project == note.content.project => note = answered,
+                    _ => break,
+                }
+            }
+            note.content.topic.clone()
+        })
+        .collect();
+    let mut closed = vec![None; notes.len()];
+    // Newest first, so the newest summary counts.
+    for summary in notes.iter().filter(|note| !reopened.contains(&note.id)) {
+        for place in summary.content.closes.iter().filter_map(|id| places.get(id)) {
+            let note = &notes[*place];
+            // What was changed after the summary is news again.
+            if note.id != summary.id
+                && note.content.project == summary.content.project
+                && note.written_at <= summary.written_at
+                && closed[*place].is_none()
+            {
+                closed[*place] = Some(summary.id.clone());
+            }
+        }
+    }
+    for ((note, topic), closed_by) in notes.iter_mut().zip(topics).zip(closed) {
+        note.topic = topic;
+        note.closed_by = closed_by;
+        note.reopened = reopened.contains(&note.id);
+    }
+}
+
+/// Shows the notes that a summary closed again, or closes them again. Only on this machine.
+pub fn reopen(store: &Store, id: &str, on: bool) -> Result<()> {
+    let _lock = store.lock(LOCK)?;
+    let mut reopened: BTreeSet<String> = store.read(Path::new(REOPENED))?.unwrap_or_default();
+    match on {
+        true => reopened.insert(id.to_owned()),
+        false => reopened.remove(id),
+    };
+    store.write(Path::new(REOPENED), &reopened)
 }
 
 /// Hides a note from this machine's agents, or shows it again.

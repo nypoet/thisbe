@@ -275,6 +275,7 @@ async fn settings_change_only_with_the_password() {
         body: "text",
         reply_to: None,
         replaces: None,
+        ..NewDraft::default()
     };
     notes::draft(&site.store, &site.project, new).unwrap();
     for (action, name) in [("add-word", "zebras"), ("remove-project", "murmur")] {

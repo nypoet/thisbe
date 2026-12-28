@@ -208,6 +208,13 @@ Others can answer with a note of their own (`thisbe notes write "Title"
 Each version is kept in a git history on your machine:
 `thisbe notes history ID`.
 
+**Topics keep the list short.** A note can belong to a topic, such as a feature, an
+issue or a milestone, and answers join it by themselves. When it is done, ask your
+agent to close the topic, or choose "Close" next to it. That takes one summary of what
+was decided and what is left. The notes it sums up move to "Closed topics" for everyone
+who gets it, and agents read the summary instead. Nothing is deleted: search still finds
+the notes, and anyone can open a topic again for themselves.
+
 **If your machines are rarely on at the same time**, notes can also go through a
 private git repository. Create a new, empty one, give the others access, and have
 everyone run this with its address:
@@ -318,6 +325,7 @@ because open ones keep using the old version's tools.
 | `thisbe stop` | Stops sharing until you run `thisbe start` |
 | `thisbe people remove "Sam"` | Stops sharing with someone |
 | `thisbe invite --own "laptop"` | Adds another computer of yours; the name is for this one |
+| `thisbe models use Sam ~/code/project` | Lets a project that you don't share use Sam's models |
 | `thisbe people rename "desktop"` | Changes what this computer is called; `--of "laptop"` renames another one of yours here |
 | `thisbe people accept` | Connects computers that you or others added |
 | `thisbe relay https://relay.example.com` | Uses your own iroh relay |

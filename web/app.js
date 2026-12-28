@@ -303,13 +303,73 @@ function noteList() {
           h("b", {}, item.draft.content.title), byline(`Draft by ${item.draft.agent}`, ago(item.draft.written_at))))))],
     h("div", { class: "heading" }, h("h2", {}, "Notes"), h("a", { class: "button", href: "#write/new" }, "Write a note")),
     state.notes.length
-      ? h("ul", { class: "rows" }, state.notes.map(noteRow))
+      ? openTopics().map(topicRows)
       : quiet("There are no shared notes yet. Write one, or ask your agent to draft one."),
+    summaries().length > 0 && h("p", {}, h("a", { href: "#closed/topics" }, `Closed topics (${summaries().length})`)),
     state.refused_notes > 0 && quiet(`${state.refused_notes} not shown, because the author’s signature does not match.`),
     state.last_sync?.problem && state.notes_repo && h("p", { class: "error" }, `The notes repository could not be synced: ${state.last_sync.problem}`),
     taskList(),
   ];
 }
+
+/** Notes that sum up a closed topic, unless a later one closed them too. */
+const summaries = () => state.notes.filter((note) => note.content.closes?.length && !note.closed_by && !note.reopened);
+
+/** The open notes by topic, with the newest first and those without a topic at the end. */
+function openTopics() {
+  const open = state.notes.filter((note) => !note.closed_by && !(note.content.closes?.length && !note.reopened));
+  const groups = Map.groupBy(open, ({ topic, content }) => JSON.stringify([content.project, topic?.toLowerCase() ?? null]));
+  return [...groups.values()].sort((a, b) => !a[0].topic - !b[0].topic);
+}
+
+const QUIET_DAYS = 14;
+
+function topicRows(notes, _, all) {
+  const [{ topic, content }] = notes;
+  const rows = h("ul", { class: "rows" }, notes.map(noteRow));
+  // Without any topics it is just a list.
+  if (!topic && all.length === 1) return notes.length > 4 ? [rows, closeLink("Sort old notes away", content.project, "")] : rows;
+  const old = topic && state.now - notes[0].written_at > QUIET_DAYS * 86400;
+  return [h("div", { class: "heading topic" }, h("h3", {}, topic ?? "Without a topic"), closeLink("Close", content.project, topic ?? "")),
+    old && quiet("Nothing new for two weeks. Is it done?"), rows];
+}
+
+const closeLink = (label, project, topic) => h("a", { class: "button", href: `#close/${encodeURIComponent(JSON.stringify([project, topic]))}` }, label);
+
+/** Writes the summary that closes a topic. */
+function closePane(place) {
+  let project, topic;
+  try { [project, topic] = JSON.parse(decodeURIComponent(place)); } catch { return null; }
+  const open = state.notes.filter((note) => !note.closed_by && note.content.project === project);
+  const inTopic = (note) => topic !== "" && note.topic?.toLowerCase() === topic.toLowerCase();
+  const values = unsaved[`close/${place}`] ?? { topic, closes: open.filter(inTopic).map((note) => note.id) };
+  const choices = open.filter((note) => inTopic(note) || !note.topic);
+  if (choices.length === 0) return null;
+  return {
+    from: [choices.map((note) => note.id)],
+    make: () => [h("h1", {}, topic ? `Close “${topic}”` : "Close old notes"),
+      h("p", {}, "Write down what was decided, what was done and what is left. The notes you tick move to “Closed topics” for everyone who gets your summary. Nothing is deleted."),
+      quiet("Your agent can do this too: ask it to close the topic."),
+      form([field("topic", "Topic", { maxlength: 60, value: values.topic }),
+        h("label", { for: "field-text" }, "Summary"),
+        h("textarea", { id: "field-text", name: "text", required: true, maxlength: 8000 }, values.text),
+        h("fieldset", {}, h("legend", {}, "Notes to close"), choices.map((note) => tick("closes", `${note.content.title} (${note.author ?? "You"})`, values.closes.includes(note.id), note.id)))],
+      "Continue", async (written) => {
+        if (!written.closes?.length) throw new Error("Choose at least one note.");
+        const answer = await act("draft", { ...written, name: project, title: `Closed: ${written.topic.trim()}` });
+        return () => { delete unsaved[`close/${place}`]; go("draft", answer.id); };
+      }, button("Cancel", () => { delete unsaved[`close/${place}`]; go("notes"); }))],
+  };
+}
+
+const closedPane = () => ({
+  from: [Math.floor(state.now / 60), summaries()],
+  make: () => [h("h1", {}, "Closed topics"), quiet("Your agents only see these summaries, unless they search."),
+    h("ul", { class: "rows" }, summaries().map(noteRow))],
+});
+
+/** The notes that a summary closes. */
+const closedNotes = (content) => (content.closes ?? []).map(findNote).filter(Boolean);
 
 function noteRow(note) {
   const replies = state.notes.filter((other) => other.content.reply_to === note.id).length;
@@ -462,9 +522,11 @@ function notePane(id) {
   const mine = !note.author;
   const free = freeFor(content.project);
   return {
-    from: [Math.floor(state.now / 60), note, free, replies, content.reply_to && findNote(content.reply_to)],
+    from: [Math.floor(state.now / 60), note, free, replies, content.reply_to && findNote(content.reply_to), closedNotes(content)],
     make: () => [h("h1", {}, content.title),
       byline(note.author ?? "You", content.project, ago(note.written_at), !note.approved && (mine ? "shared freely" : `shared freely, not checked by ${note.author}`)), answerTo(content),
+      note.topic && quiet(`Topic: ${note.topic}`),
+      note.closed_by && findNote(note.closed_by) && h("p", { class: "quiet" }, "Summed up in ", h("a", { href: `#note/${note.closed_by}` }, findNote(note.closed_by).content.title)),
       h("div", { class: "text" }, content.body),
       mine && !note.approved && quiet(free.length ? `Only ${free.join(", ")} can read it.` : "It is no longer sent to anyone. Those who have it keep it."),
       h("div", { class: "actions" },
@@ -478,7 +540,13 @@ function notePane(id) {
         !mine && button(note.hidden ? "Show to my agents" : "Hide from my agents", async () => {
           await act(note.hidden ? "unhide" : "hide", { id }).catch(() => {});
           refresh();
+        }),
+        content.closes?.length > 0 && button(note.reopened ? "Close the topic again" : "Open the topic again", async () => {
+          await act("reopen-topic", { id, on: !note.reopened }).catch(() => {});
+          refresh();
         })),
+      note.reopened && quiet("You opened this topic again on this computer."),
+      closedNotes(content).length > 0 && [h("h2", {}, "Notes it sums up"), h("ul", { class: "rows" }, closedNotes(content).map(noteRow))],
       replies.length > 0 && [h("h2", {}, "Replies"), h("ul", { class: "rows" }, replies.map(noteRow))]],
   };
 }
@@ -501,9 +569,10 @@ function draftPane(id) {
     refresh();
   });
   return {
-    from: [item, names, free],
+    from: [item, names, free, closedNotes(content)],
     make: () => [h("h1", {}, content.title),
-      byline(`Draft by ${agent}`, content.project, replaces && "a new version of your note"), answerTo(content),
+      byline(`Draft by ${agent}`, content.project, content.topic && `topic: ${content.topic}`, replaces && "a new version of your note"), answerTo(content),
+      content.closes?.length > 0 && [h("p", {}, "These notes move to “Closed topics” for everyone who gets this:"), h("ul", {}, closedNotes(content).map((note) => h("li", {}, note.content.title)))],
       h("div", { class: "text exact" }, content.body),
       item.blocked.length > 0
         ? [h("p", { class: "error" }, `This can’t be sent: ${item.blocked.join("; ")}`), h("div", { class: "actions" }, discard)]
@@ -544,7 +613,7 @@ function writePane(kind, id) {
   if (kind !== "write" && (!note || (kind === "change" && note.author))) return null;
   const names = note ? [note.content.project] : state.projects.map((item) => item.name);
   const place = `${kind}/${id}`;
-  const values = unsaved[place] ?? (kind === "change" ? { title: note.content.title, text: note.content.body } : {});
+  const values = unsaved[place] ?? (kind === "change" ? { title: note.content.title, text: note.content.body, topic: note.topic ?? "" } : {});
   const title = kind === "write" ? "Write a note" : kind === "reply" ? `Reply to “${note.content.title}”` : "Change your note";
   return {
     from: [names],
@@ -554,6 +623,8 @@ function writePane(kind, id) {
         h("label", { for: "field-name" }, "Project"),
         h("select", { id: "field-name", name: "name" }, names.map((name) => h("option", { selected: name === values.name }, name))),
         ...field("title", "Title", { maxlength: 100, value: values.title }),
+        kind !== "reply" && [field("topic", "Topic, such as a feature, issue or milestone (optional)", { maxlength: 60, required: false, list: "topics", value: values.topic }),
+          h("datalist", { id: "topics" }, [...new Set(state.notes.map((note) => note.topic).filter(Boolean))].map((name) => h("option", { value: name })))],
         h("label", { for: "field-text" }, "Text"),
         h("textarea", { id: "field-text", name: "text", required: true, maxlength: 8000 }, values.text),
         quiet("Leave out private names, passwords and keys. You see the final text once more before it is shared."),
@@ -566,13 +637,14 @@ function writePane(kind, id) {
 }
 
 const panes = {
-  start: startPane, task: taskPane, send: sendPane, person: personPane, note: notePane, draft: draftPane, history: historyPane,
+  start: startPane, task: taskPane, send: sendPane, person: personPane, note: notePane, draft: draftPane, history: historyPane, close: closePane, closed: closedPane,
   write: (id) => writePane("write", id), reply: (id) => writePane("reply", id), change: (id) => writePane("change", id),
 };
 
 $("pane").addEventListener("input", (event) => {
   const written = event.target.form?.elements;
-  if (written?.text && current) unsaved[current.join("/")] = { name: written.name.value, person: written.person?.value, title: written.title.value, text: written.text.value };
+  if (written?.text && current) unsaved[current.join("/")] = { name: written.name?.value, person: written.person?.value, title: written.title?.value, text: written.text.value, topic: written.topic?.value,
+    closes: [...event.currentTarget.querySelectorAll("input[name=closes]:checked")].map((input) => input.value) };
 });
 
 // Approving

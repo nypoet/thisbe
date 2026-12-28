@@ -95,6 +95,7 @@ input[type="password"] { max-width: 22rem; }
 textarea { min-height: 13rem; resize: vertical; }
 .choice { display: flex; gap: .6rem; font-weight: 400; font-size: 1rem; }
 .choice input { width: auto; margin: .3rem 0 0; accent-color: var(--mulberry); }
+.heading.topic { margin: 1.1rem 0 .4rem; }
 .heading.later { margin-top: 1.6rem; }
 .diff { max-height: 34rem; overflow: auto; margin: .8rem 0; padding: .7rem 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--page); font-size: .85rem; }
 .diff span { display: block; min-width: max-content; padding: 0 .9rem; }
