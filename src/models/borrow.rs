@@ -1,7 +1,6 @@
-//! The asker's side: a small web service, for programs on this computer only, that looks like any other
-//! server with models.
+//! A local service for asking for models and seeing who can use our models.
 //!
-//! It runs while at least one project may use someone's models. Its address and key are in a file that
+//! It runs while there is a lending or borrowing grant. Its address and key are in a file that
 //! only this user can read. Nothing leaves before the project, the permission and the text were checked.
 
 use std::collections::BTreeMap;
@@ -80,11 +79,11 @@ struct Service {
     key: String,
 }
 
-/// Runs the service whenever a project may use someone's models. Problems here never stop sharing.
+/// Runs the service while models are shared in either direction. Problems here never stop sharing.
 pub(crate) async fn serve(store: Store, endpoint: Endpoint, mut current: watch::Receiver<Arc<Current>>) {
     let mut last_problem = String::new();
     loop {
-        let off = |now: &Arc<Current>| now.models.borrow.is_empty();
+        let off = |now: &Arc<Current>| now.models.borrow.is_empty() && now.models.lend.is_empty();
         if off(&current.borrow_and_update()) {
             let _ = std::fs::remove_file(store.path(FILE));
             if current.wait_for(|now| !off(now)).await.is_err() {
@@ -100,7 +99,7 @@ pub(crate) async fn serve(store: Store, endpoint: Endpoint, mut current: watch::
         };
         let problem = result.err().map(|error| format!("{error:#}")).unwrap_or_default();
         if problem != last_problem {
-            eprintln!("Other people's models can't be used: {problem}");
+            eprintln!("The local model service is unavailable: {problem}");
         }
         last_problem = problem;
         sleep(LOOK_AGAIN).await;
@@ -135,6 +134,7 @@ async fn listen(store: Store, endpoint: Endpoint, current: watch::Receiver<Arc<C
         key: access.key,
     });
     let router = Router::new()
+        .route("/v1/lending", get(lending))
         .route("/v1/peers", get(peers))
         .route("/v1/peers/{id}/chat/completions", post(chat))
         .layer(DefaultBodyLimit::max(MAX_REQUEST))
@@ -174,6 +174,18 @@ impl IntoResponse for Refusal {
         let error = json!({"error": {"message": self.text(), "type": "thisbe", "param": null, "code": self}});
         let status = StatusCode::from_u16(self.status()).expect("a usual status");
         (status, Json(error)).into_response()
+    }
+}
+
+async fn lending(Shared(service): Shared<Arc<Service>>) -> Response {
+    let listed = tokio::task::spawn_blocking(move || {
+        let current = service.current.borrow().clone();
+        super::lend::presence(&service.store, &current)
+    })
+    .await;
+    match listed {
+        Ok(Ok(peers)) => Json(json!({ "peers": peers })).into_response(),
+        _ => Refusal::Unavailable.into_response(),
     }
 }
 

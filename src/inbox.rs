@@ -42,6 +42,9 @@ pub struct ReceivedStatus {
 /// The latest from one machine.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Latest {
+    /// First verified heartbeat in this uninterrupted period of presence, by our clock.
+    #[serde(default)]
+    pub connected_at: u64,
     pub last_seen: u64,
     /// The Thisbe it runs, if it said so.
     #[serde(default)]
@@ -60,6 +63,18 @@ pub struct HistoryEntry {
 }
 
 impl Latest {
+    /// A short gap between updates does not start a new session. Older files only
+    /// have a last-seen time, so that's the earliest contact we can confirm.
+    pub(crate) fn online_since(&self, at: u64) -> Option<u64> {
+        if self.last_seen == 0 || at.checked_sub(self.last_seen)? >= OFFLINE_SECONDS {
+            return None;
+        }
+        Some(match self.connected_at {
+            t if t > 0 && t <= self.last_seen => t,
+            _ => self.last_seen,
+        })
+    }
+
     /// Who should update, if the versions differ: `Less` means the other person.
     pub fn compared_to_mine(&self) -> Option<Ordering> {
         self.version.as_ref()?.compare(version::this())
@@ -144,10 +159,12 @@ pub fn save(
                 .write_all(&lines)?;
         }
     }
+    let last_seen = now();
     store.write(
         &latest_file(machine),
         &Latest {
-            last_seen: now(),
+            connected_at: before.online_since(last_seen).unwrap_or(last_seen),
+            last_seen,
             version,
             sessions,
             models,
@@ -223,4 +240,20 @@ fn latest_file(machine: &EndpointId) -> PathBuf {
 
 fn history_file(machine: &EndpointId) -> PathBuf {
     Path::new(FOLDER).join(format!("{machine}.history.jsonl"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn online_since_handles_old_files_heartbeat_gaps_and_clock_changes() {
+        let mut latest: Latest = serde_json::from_str(r#"{"last_seen":1000,"sessions":[]}"#).unwrap();
+        assert_eq!(latest.online_since(1001), Some(1000));
+        latest.connected_at = 900;
+        assert_eq!(latest.online_since(1000 + OFFLINE_SECONDS - 1), Some(900));
+        assert_eq!(latest.online_since(1000 + OFFLINE_SECONDS), None);
+        assert_eq!(latest.online_since(999), None);
+        assert_eq!(Latest::default().online_since(1), None);
+    }
 }

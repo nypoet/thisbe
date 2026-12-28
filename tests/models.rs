@@ -266,6 +266,21 @@ impl Pair {
         first["models"].as_array().cloned().unwrap_or_default()
     }
 
+    async fn lending(&self) -> Option<Value> {
+        let access = borrow::access(&self.owner.store).unwrap()?;
+        let response = self
+            .client
+            .get(format!("{}/v1/lending", access.url))
+            .bearer_auth(access.key)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .ok()?;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        Some(serde_json::from_slice(&response.bytes().await.unwrap()).unwrap())
+    }
+
     async fn ask_in(&self, folder: Option<&Path>, model: &str, text: &str) -> reqwest::Response {
         let access = borrow::access(&self.asker.store).unwrap().unwrap();
         let body = json!({"model": model, "stream": true, "user": "alex",
@@ -327,6 +342,8 @@ async fn a_lent_model_answers_and_only_what_is_needed_is_sent() {
     let (headers, body) = pair.murmur.asked.lock().unwrap().pop().unwrap();
     assert_eq!(headers["x-murmur-private"], "1");
     assert_eq!(headers["x-murmur-peer"], "Alex");
+    assert_eq!(headers["x-murmur-peer-nodes"], "1");
+    assert_eq!(headers["x-murmur-peer-models"], "4");
     let expected = json!({"model": "gpu/fast", "stream": true,
         "messages": [{"role": "user", "content": "a question"}]});
     assert_eq!(body, expected);
@@ -345,6 +362,124 @@ async fn a_lent_model_answers_and_only_what_is_needed_is_sent() {
             assert!(found.stdout.is_empty(), "{found:?}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_counts_only_working_models_lent_to_this_machine_for_this_project() {
+    let pair = Pair::new().await;
+    let alex = pair.asker.id();
+    let other = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    pair.owner.approve(|s| {
+        let private = pair.owner.project.with_file_name("private");
+        s.projects.add("other", &private).unwrap();
+        s.people
+            .add(Person::new("Alex".into(), other, String::new()))
+            .unwrap();
+        for (machine, project, model) in [(other, "murmur", "gpu/busy"), (alex, "other", "gpu/broken")] {
+            s.models
+                .lend(Lend {
+                    machine,
+                    project: project.into(),
+                    models: BTreeSet::from([model.into()]),
+                    per_day: 0,
+                    hours: None,
+                })
+                .unwrap();
+        }
+    });
+    pair.owner
+        .lend(&pair.asker, &["gpu/fast", "gpu/slow", "gpu/gone"], 0);
+    pair.asker.borrow(&pair.owner, true);
+    pair.wait("two working models", async || {
+        pair.models()
+            .await
+            .iter()
+            .filter(|m| m["available"] == true)
+            .count()
+            == 2
+    })
+    .await;
+    let check = async |count: &str| {
+        let answer = pair.ask("gpu/fast", "hi").await;
+        assert_eq!(answer.status(), 200);
+        assert!(!answer.headers().contains_key("x-murmur-peer-models"));
+        assert_eq!(answer.text().await.unwrap(), PARTS.concat());
+        let (headers, _) = pair.murmur.asked.lock().unwrap().pop().unwrap();
+        assert_eq!(headers["x-murmur-peer-nodes"], "1");
+        assert_eq!(headers["x-murmur-peer-models"], count);
+    };
+    check("2").await;
+    pair.owner.lend(&pair.asker, &["gpu/fast"], 0);
+    pair.wait("a smaller grant", async || pair.models().await.len() == 1)
+        .await;
+    check("1").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lender_sees_the_connected_peer_between_requests_and_until_revocation() {
+    let pair = Pair::new().await;
+    pair.owner.lend(&pair.asker, &["gpu/fast", "gpu/gone"], 0);
+    pair.asker.borrow(&pair.owner, true);
+    // Only lending on the owner's side. No inference request is needed to establish presence.
+    pair.wait("the owner's view of the idle peer", async || {
+        pair.lending()
+            .await
+            .is_some_and(|body| body["peers"][0]["grants"][0]["state"] == "ready")
+    })
+    .await;
+    let body = pair.lending().await.unwrap();
+    let peer = &body["peers"][0];
+    let since = peer["connected_at"].as_u64().unwrap();
+    let seen = peer["last_seen"].as_u64().unwrap();
+    assert!(since > 0 && since <= seen && seen <= thisbe::store::now());
+    assert_eq!(
+        body,
+        json!({"peers": [{
+            "person": "Alex", "connected_at": since, "last_seen": seen,
+            "grants": [
+                {"project": "murmur", "model": "gpu/fast", "state": "ready"},
+                {"project": "murmur", "model": "gpu/gone", "state": "unavailable"}
+            ]
+        }]})
+    );
+
+    let access = borrow::access(&pair.owner.store).unwrap().unwrap();
+    let url = format!("{}/v1/lending", access.url);
+    let get = || pair.client.get(&url).timeout(Duration::from_secs(2));
+    let status = async |request: reqwest::RequestBuilder| request.send().await.unwrap().status();
+    assert_eq!(status(get()).await, 401);
+    assert_eq!(status(get().bearer_auth("wrong")).await, 401);
+    let signed = || get().bearer_auth(&access.key);
+    assert_eq!(status(signed().header("origin", "http://example.com")).await, 403);
+    assert_eq!(status(signed().header("host", "example.com")).await, 403);
+
+    pair.owner.lend(&pair.asker, &["gpu/fast"], 0);
+    for (paused, state) in [(true, "paused"), (false, "ready")] {
+        models::pause(&pair.owner.store, paused).unwrap();
+        pair.wait(state, async || {
+            let Some(body) = pair.lending().await else {
+                return false;
+            };
+            let peer = &body["peers"][0];
+            peer["connected_at"] == since
+                && peer["grants"] == json!([{"project": "murmur", "model": "gpu/fast", "state": state}])
+        })
+        .await;
+    }
+
+    // Keep the listener running in the opposite direction so removal must yield an empty list.
+    pair.owner.borrow(&pair.asker, true);
+    pair.owner.lend(&pair.asker, &[], 0);
+    pair.wait("the peer's removal", async || {
+        pair.lending().await == Some(json!({"peers": []}))
+    })
+    .await;
+    pair.owner.borrow(&pair.asker, false);
+    pair.wait("the listener to stop", async || {
+        borrow::access(&pair.owner.store).unwrap().is_none()
+    })
+    .await;
+    assert_eq!(pair.murmur.asked(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

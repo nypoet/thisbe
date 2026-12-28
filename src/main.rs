@@ -61,6 +61,9 @@ enum Commands {
         /// Use another port
         #[arg(long)]
         port: Option<u16>,
+        /// Open the sharing settings directly
+        #[arg(long, conflicts_with = "off")]
+        settings: bool,
         /// Turn the page off again
         #[arg(long, conflicts_with = "port")]
         off: bool,
@@ -306,7 +309,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             web::turn_off(&store)?;
             say!("Turned off. `thisbe web` turns it on again, with a new link.");
         }
-        Commands::Web { port, off: false } => open_web_page(&store, port)?,
+        Commands::Web {
+            port,
+            settings,
+            off: false,
+        } => open_web_page(&store, port, settings)?,
         Commands::Notes { command } => manage_notes(&store, command.unwrap_or(NotesCommand::List))?,
         Commands::Invite { own } => pair(&store, None, own.as_deref())?,
         Commands::Join { invite, own } => pair(&store, Some(Invite::parse(&invite)?), own.as_deref())?,
@@ -641,7 +648,7 @@ fn open(store: &Store) -> Result<()> {
         start(store, None)?;
     }
     web::suggest(store, &std::env::current_dir()?)?;
-    open_web_page(store, None)
+    open_web_page(store, None, false)
 }
 
 fn start(store: &Store, home: Option<&Path>) -> Result<()> {
@@ -664,7 +671,7 @@ fn start(store: &Store, home: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn open_web_page(store: &Store, port: Option<u16>) -> Result<()> {
+fn open_web_page(store: &Store, port: Option<u16>, settings: bool) -> Result<()> {
     ensure!(
         daemon::is_running(store)?,
         "Thisbe is not running; run `thisbe start` first"
@@ -681,7 +688,10 @@ fn open_web_page(store: &Store, port: Option<u16>) -> Result<()> {
         "the page did not start; is another program using port {}? Try --port",
         access.port
     );
-    let link = access.link();
+    let mut link = access.link();
+    if settings {
+        link.push_str("/settings");
+    }
     say!("{link}\n");
     say!("This link signs you in, so don't share it.");
     if std::env::var_os("SSH_CONNECTION").is_some() {

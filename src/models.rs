@@ -397,8 +397,14 @@ impl Ask {
 
 // This computer's Murmur
 
+struct PrivateRequest {
+    body: Vec<u8>,
+    person: String,
+    available: usize,
+}
+
 /// Sends one request to a program on this computer. Dropping the answer cancels it.
-async fn ask_murmur(port: u16, path: &str, body: Option<(Vec<u8>, &str)>) -> Result<Response<Incoming>> {
+async fn ask_murmur(port: u16, path: &str, body: Option<PrivateRequest>) -> Result<Response<Incoming>> {
     let connect = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
     let stream = timeout(Duration::from_secs(3), connect).await?;
     let stream = stream.context("Murmur is not running on this computer")?;
@@ -410,12 +416,15 @@ async fn ask_murmur(port: u16, path: &str, body: Option<(Vec<u8>, &str)>) -> Res
         .header("host", format!("127.0.0.1:{port}"));
     let request = match body {
         None => request.body(Full::default()),
-        Some((body, person)) => request
+        Some(chat) => request
             .method("POST")
             .header("content-type", "application/json")
             .header("x-murmur-private", "1")
-            .header("x-murmur-peer", person)
-            .body(Full::new(Bytes::from(body))),
+            .header("x-murmur-peer", chat.person)
+            // Only this computer's own models can be lent. Counts are for its local Swarm display.
+            .header("x-murmur-peer-nodes", "1")
+            .header("x-murmur-peer-models", chat.available)
+            .body(Full::new(Bytes::from(chat.body))),
     };
     Ok(sender.send_request(request?).await?)
 }
