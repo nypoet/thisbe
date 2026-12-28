@@ -65,6 +65,10 @@ pub struct Content {
     /// The ids of the notes that this one sums up. They move out of the way, but nothing is deleted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closes: Vec<String>,
+    /// Versions seen when drafting, in the same order as closes. Older summaries have no list.
+    /// A missing note when revising a summary has no known version and stays open if it returns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub close_versions: Vec<Option<u64>>,
 }
 
 /// Waiting for the person. Never leaves this machine.
@@ -95,6 +99,7 @@ impl Content {
             reply_to: None,
             topic: None,
             closes: Vec::new(),
+            close_versions: Vec::new(),
         })
     }
 
@@ -115,6 +120,10 @@ impl Content {
             );
         }
         ensure!(self.closes.len() <= MAX_CLOSES, "it closes too many notes");
+        ensure!(
+            self.close_versions.is_empty() || self.close_versions.len() == self.closes.len(),
+            "the summary has a different number of notes and versions"
+        );
         self.reply_to
             .iter()
             .chain(&self.closes)
@@ -132,6 +141,7 @@ impl Content {
             reply_to: _,
             topic,
             closes: _,
+            close_versions: _,
         } = self;
         let mut reasons = Vec::new();
         match settings.projects.iter().find(|p| p.name == *project) {
@@ -217,13 +227,24 @@ pub fn draft(store: &Store, folder: &Path, new: NewDraft) -> Result<String> {
         .containing(folder)
         .context("this folder is not in a shared project")?;
     let known = all(store, &settings)?.notes;
+    draft_from(store, &settings, project.name, &known, new)
+}
+
+/// Match IDs and record versions from the same view that selected the notes in a topic.
+fn draft_from(
+    store: &Store,
+    settings: &Settings,
+    project: String,
+    known: &[Listed],
+    new: NewDraft,
+) -> Result<String> {
     let reply_to = new
         .reply_to
-        .map(|id| matching(&known, |n| &n.id, id))
+        .map(|id| matching(known, |n| &n.id, id))
         .transpose()?;
     let replaces = new
         .replaces
-        .map(|id| matching(&known, |n| &n.id, id))
+        .map(|id| matching(known, |n| &n.id, id))
         .transpose()?;
     ensure!(
         replaces.is_none_or(|n| n.author.is_none()),
@@ -231,9 +252,9 @@ pub fn draft(store: &Store, folder: &Path, new: NewDraft) -> Result<String> {
     );
     let mut closes = BTreeSet::new();
     for id in new.closes {
-        let note = matching(&known, |n| &n.id, id)?;
+        let note = matching(known, |n| &n.id, id)?;
         ensure!(
-            note.content.project == project.name,
+            note.content.project == project,
             "a summary can only close notes of its own project"
         );
         closes.insert(note.id.clone());
@@ -242,25 +263,35 @@ pub fn draft(store: &Store, folder: &Path, new: NewDraft) -> Result<String> {
         closes.len() <= MAX_CLOSES,
         "a summary can close at most {MAX_CLOSES} notes"
     );
-    let topic = new.topic.map(str::trim).filter(|topic| !topic.is_empty());
-    let topic = topic
+    let closes: Vec<_> = match (closes.is_empty(), replaces) {
+        (true, Some(old)) => old.content.closes.clone(),
+        _ => closes.into_iter().collect(),
+    };
+    let close_versions = closes
+        .iter()
+        .map(|id| known.iter().find(|n| n.id == *id).map(|n| n.version))
+        .collect();
+    // Omitting a topic keeps it on an edit. Clearing the optional field removes it.
+    let topic = new
+        .topic
+        .or_else(|| replaces?.content.topic.as_deref())
+        .map(str::trim)
+        .filter(|topic| !topic.is_empty())
         .map(|topic| clean_line("the topic", topic, MAX_TOPIC))
         .transpose()?;
     let content = Content {
-        project: project.name,
+        project,
         title: clean_line("the title", new.title, MAX_TITLE)?,
         body: clean_body(new.body)?,
         // A new version stays an answer to the same note.
         reply_to: reply_to
             .map(|n| n.id.clone())
             .or_else(|| replaces?.content.reply_to.clone()),
-        topic: topic.or_else(|| replaces?.content.topic.clone()),
-        closes: match (closes.is_empty(), replaces) {
-            (true, Some(old)) => old.content.closes.clone(),
-            _ => closes.into_iter().collect(),
-        },
+        topic,
+        closes,
+        close_versions,
     };
-    let reasons = content.blocked(&settings);
+    let reasons = content.blocked(settings);
     ensure!(
         reasons.is_empty(),
         "Blocked, and not saved: {}",
@@ -311,7 +342,7 @@ pub fn draft_summary(
         closes: &closes,
         ..NewDraft::default()
     };
-    draft(store, folder, new)
+    draft_from(store, &settings, project, &known, new)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -734,6 +765,7 @@ pub fn tidy(store: &Store, settings: &Settings) -> Result<()> {
 #[derive(Debug, Clone)]
 pub struct Listed {
     pub id: String,
+    pub version: u64,
     /// `None` for the person's own notes.
     pub author: Option<String>,
     pub written_at: u64,
@@ -794,6 +826,7 @@ pub fn all(store: &Store, settings: &Settings) -> Result<All> {
                 closed_by: None,
                 reopened: false,
                 id: note.id,
+                version: note.version,
                 author: author.map(str::to_owned),
                 // A time in the future would keep a note at the top.
                 written_at: note.written_at.min(now()),
@@ -844,15 +877,20 @@ fn sort_into_topics(notes: &mut [Listed], reopened: &BTreeSet<String>) {
     let mut closed = vec![None; notes.len()];
     // Newest first, so the newest summary counts.
     for summary in notes.iter().filter(|note| !reopened.contains(&note.id)) {
-        for place in summary.content.closes.iter().filter_map(|id| places.get(id)) {
-            let note = &notes[*place];
-            // What was changed after the summary is news again.
-            if note.id != summary.id
+        for (i, id) in summary.content.closes.iter().enumerate() {
+            let Some(&place) = places.get(id) else { continue };
+            let note = &notes[place];
+            // Only close what was summarised. Edits can arrive before approval or in the same second.
+            let covered = match summary.content.close_versions.get(i) {
+                Some(version) => *version == Some(note.version),
+                None => note.written_at <= summary.written_at,
+            };
+            if covered
+                && note.id != summary.id
                 && note.content.project == summary.content.project
-                && note.written_at <= summary.written_at
-                && closed[*place].is_none()
+                && closed[place].is_none()
             {
-                closed[*place] = Some(summary.id.clone());
+                closed[place] = Some(summary.id.clone());
             }
         }
     }

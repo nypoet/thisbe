@@ -369,7 +369,8 @@ const closedPane = () => ({
 });
 
 /** The notes that a summary closes. */
-const closedNotes = (content) => (content.closes ?? []).map(findNote).filter(Boolean);
+const closedNotes = (content) => (content.closes ?? []).map(findNote)
+  .filter((note, index) => note && (!content.close_versions || content.close_versions[index] === note.version));
 
 function noteRow(note) {
   const replies = state.notes.filter((other) => other.content.reply_to === note.id).length;
@@ -572,7 +573,8 @@ function draftPane(id) {
     from: [item, names, free, closedNotes(content)],
     make: () => [h("h1", {}, content.title),
       byline(`Draft by ${agent}`, content.project, content.topic && `topic: ${content.topic}`, replaces && "a new version of your note"), answerTo(content),
-      content.closes?.length > 0 && [h("p", {}, "These notes move to “Closed topics” for everyone who gets this:"), h("ul", {}, closedNotes(content).map((note) => h("li", {}, note.content.title)))],
+      closedNotes(content).length > 0 && [h("p", {}, "These notes move to “Closed topics” for everyone who gets this:"), h("ul", {}, closedNotes(content).map((note) => h("li", {}, note.content.title)))],
+      content.closes?.length > closedNotes(content).length && quiet("Some notes have changed or disappeared since this draft. Newer versions stay open."),
       h("div", { class: "text exact" }, content.body),
       item.blocked.length > 0
         ? [h("p", { class: "error" }, `This can’t be sent: ${item.blocked.join("; ")}`), h("div", { class: "actions" }, discard)]
@@ -613,7 +615,7 @@ function writePane(kind, id) {
   if (kind !== "write" && (!note || (kind === "change" && note.author))) return null;
   const names = note ? [note.content.project] : state.projects.map((item) => item.name);
   const place = `${kind}/${id}`;
-  const values = unsaved[place] ?? (kind === "change" ? { title: note.content.title, text: note.content.body, topic: note.topic ?? "" } : {});
+  const values = unsaved[place] ?? (kind === "change" ? { title: note.content.title, text: note.content.body, topic: note.content.topic ?? "" } : {});
   const title = kind === "write" ? "Write a note" : kind === "reply" ? `Reply to “${note.content.title}”` : "Change your note";
   return {
     from: [names],

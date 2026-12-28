@@ -799,6 +799,7 @@ fn signed(approver: &Approver, id: &str, version: u64, title: &str) -> Signed {
         reply_to: None,
         topic: None,
         closes: Vec::new(),
+        close_versions: Vec::new(),
     };
     let note = Note {
         id: id.into(),
@@ -964,6 +965,7 @@ fn a_summary_closes_its_topic_for_everyone_and_nothing_is_lost() {
             reply_to: reply_to.map(Into::into),
             topic: topic.map(Into::into),
             closes,
+            close_versions: Vec::new(),
         };
         let note = Note {
             id: id.into(),
@@ -1101,17 +1103,85 @@ fn a_summary_does_not_close_what_changed_later_or_is_elsewhere() {
     let summary = notes::approve(&alex.store, &alex.owner, &alex.approver, &id, &draft).unwrap();
     let closed = |id: &str| alex.notes().find(id).unwrap().closed_by.clone();
     assert_eq!(closed(&note), Some(summary.id.clone()));
-    std::thread::sleep(Duration::from_millis(1100));
     alex.note("Changed", None, Some(&note));
     assert_eq!(closed(&note), None);
     // Changing the summary closes the same notes again.
-    std::thread::sleep(Duration::from_millis(1100));
     alex.note("Better summary", None, Some(&summary.id));
     assert_eq!(closed(&note), Some(summary.id.clone()));
     assert_eq!(
         alex.notes().find(&summary.id).unwrap().topic.as_deref(),
         Some("Topic")
     );
+}
+
+#[test]
+fn a_summary_keeps_the_versions_seen_when_drafting_even_if_the_clocks_disagree() {
+    let (alex, sam) = (Machine::new("Alex"), Machine::new("Sam"));
+    alex.pair("Alex", &sam, "Sam");
+    let person = alex
+        .store
+        .settings()
+        .unwrap()
+        .people
+        .iter()
+        .next()
+        .unwrap()
+        .clone();
+    let receive = |id, version| {
+        // Sam's clock always reads zero, even for a change sent after the summary.
+        let message = Message::Note(signed(&sam.approver, id, version, "Sam's note"));
+        notes::receive(&alex.store, &person, message).unwrap();
+    };
+    let [first, second] = ["11", "22"].map(|id| id.repeat(16));
+    receive(&first, 1);
+    receive(&second, 3);
+    let ids = [second.as_str(), first.as_str(), first.as_str()];
+    let id = notes::draft_summary(&alex.store, &alex.project, "Agent", "Topic", "Done", &ids).unwrap();
+    let (id, draft) = notes::find_draft(&alex.store, &id).unwrap();
+    assert_eq!(draft.content.close_versions, [Some(1), Some(3)]);
+
+    let mut invalid = draft.clone();
+    invalid.content.close_versions.pop();
+    assert!(notes::approve(&alex.store, &alex.owner, &alex.approver, &id, &invalid).is_err());
+    receive(&first, 2);
+    let summary = notes::approve(&alex.store, &alex.owner, &alex.approver, &id, &draft).unwrap();
+    let closed = |id: &str| alex.notes().find(id).unwrap().closed_by.clone();
+    assert_eq!(closed(&first), None);
+    assert_eq!(closed(&second), Some(summary.id.clone()));
+    receive(&second, 4);
+    assert_eq!(closed(&second), None);
+
+    // The summary still travels through normal note sharing with its original version list.
+    let mut outgoing = notes::outgoing(&alex.store, &alex.store.settings().unwrap()).unwrap();
+    let sent = outgoing.pop().unwrap();
+    assert_eq!(sent.note().content.as_ref(), Some(&draft.content));
+    let mut legacy = serde_json::to_value(&draft.content).unwrap();
+    legacy.as_object_mut().unwrap().remove("close_versions");
+    let original: Content = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(original).unwrap(), legacy);
+}
+
+#[test]
+fn an_omitted_topic_is_kept_and_a_cleared_topic_is_removed() {
+    let alex = Machine::new("Alex");
+    let edit = |topic, replaces| {
+        let new = NewDraft {
+            agent: "Agent",
+            title: "Title",
+            body: "Text",
+            topic,
+            replaces,
+            ..NewDraft::default()
+        };
+        let id = notes::draft(&alex.store, &alex.project, new).unwrap();
+        let (id, draft) = notes::find_draft(&alex.store, &id).unwrap();
+        notes::approve(&alex.store, &alex.owner, &alex.approver, &id, &draft).unwrap()
+    };
+    let note = edit(Some("Feature"), None);
+    edit(None, Some(&note.id));
+    assert_eq!(alex.notes().find(&note.id).unwrap().topic.as_deref(), Some("Feature"));
+    edit(Some("  "), Some(&note.id));
+    assert_eq!(alex.notes().find(&note.id).unwrap().topic, None);
 }
 
 #[test]

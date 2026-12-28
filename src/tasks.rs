@@ -223,6 +223,7 @@ impl Task {
             reply_to: None,
             topic: None,
             closes: Vec::new(),
+            close_versions: Vec::new(),
         }
     }
 
