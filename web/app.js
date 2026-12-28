@@ -945,8 +945,9 @@ async function lendModels(person, rule) {
 }
 
 /** Without a project, it is for a private one that isn't on the list yet. */
-function borrowModels(person, project, offers, rule) {
+function borrowModels(person, project, offers, rule, early) {
   confirm(`Use ${person}’s models for ${project ?? "a private project"}`, `Text and code from this project may then go to ${person}’s computers.`, "Save", "borrow-models", { person, on: true, ...(project && { name: project }) }, [
+    early && h("p", {}, `${person} hasn’t allowed this yet. Nothing is sent until they do, and then it works without asking you again.`),
     !project && [
       field("name", "Name that only you see", { maxlength: 40 }),
       field("folder", "Folder on this computer, the top of its git repository", { placeholder: "/home/you/code/project" }),
@@ -974,13 +975,17 @@ function modelSettings() {
     const names = ({ model, state: now }) => (states[now] ? `${model} (${states[now]})` : model);
     const forPrivate = theirs.get(PRIVATE);
     theirs.delete(PRIVATE);
-    const more = forPrivate && under(`Projects you don’t share: you may use ${person}’s`, [forPrivate.map(names).join(", ")],
-      button("Choose a project", () => borrowModels(person, null, forPrivate)));
+    // Projects can be chosen before the owner allows it. Nothing is sent until then.
+    const likely = [...new Set([...theirs.values()].flat().map(({ model }) => model))].sort().map((model) => ({ model }));
+    const more = forPrivate ? under(`Projects you don’t share: you may use ${person}’s`, [forPrivate.map(names).join(", ")],
+      button("Choose a project", () => borrowModels(person, null, forPrivate)))
+      : likely.length > 0 && under("Projects you don’t share", [`${person} hasn’t allowed this yet, but you can already choose yours`],
+        button("Choose a project", () => borrowModels(person, null, likely, null, true)));
     return [...new Set([...theirs.keys(), ...used.keys()])].sort().map((project) => {
       const list = (isPrivate(project) ? forPrivate : theirs.get(project)) ?? [];
       const rule = used.get(project)?.[0];
       return under(`${project}${isPrivate(project) ? " (private)" : ""}: you ${rule ? "use" : "may use"} ${person}’s`,
-        [list.map(names).join(", ") || "Nothing is shared at the moment", rule && today(rule.today)],
+        [list.map(names).join(", ") || (isPrivate(project) ? `Waits until ${person} allows models for projects you don’t share` : "Nothing is shared at the moment"), rule && today(rule.today)],
         list.length > 0 && button(rule ? "Change" : "Use them", () => borrowModels(person, project, list, rule), rule ? "" : "main"),
         rule && button("Stop", () => confirm(`Stop using ${person}’s models?`, "A request that is running ends at once.", "Stop", "borrow-models", { person, name: project, on: false })));
     }).concat(more || []);

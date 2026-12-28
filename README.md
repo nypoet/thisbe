@@ -261,7 +261,7 @@ off until both of you allow it under Settings, for each project:
 
 You can also use them for **projects that you don't share**. The owner allows
 "projects they don't share with me", with its own limit, and you choose the folder of each
-project under Settings. The owner sees which model you used and how often, but not the
+project under Settings, also before the owner allows it. The owner sees which model you used and how often, but not the
 project's name, status or files. Their computer still has to read what you send, so
 don't use this for work that nobody else may see.
 
