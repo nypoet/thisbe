@@ -88,17 +88,21 @@ function render() {
   $("welcome").replaceChildren();
   const { now, ...rest } = state;
   const minute = Math.floor(now / 60);
-  const settings = location.hash === "#settings";
+  const settings = /^#settings(\/|$)/.test(location.hash);
   $("home").hidden = settings;
   $("settings").hidden = !settings;
-  for (const link of document.querySelectorAll("nav a")) {
-    if ((link.hash === "#settings") === settings) link.setAttribute("aria-current", "page");
+  for (const link of document.querySelectorAll("#nav a")) {
+    if (link.hash.startsWith("#settings") === settings) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
   $("lock").hidden = !unlocked;
   if (unlocked) $("lock").textContent = `Lock (${Math.ceil((unlocked.until - performance.now()) / 60000)} min)`;
   document.title = waiting() ? `(${waiting()}) Thisbe` : "Thisbe";
-  if (settings) return draw("settings", rest, settingsPage);
+  if (settings) {
+    const [, page, name] = location.hash.split("/");
+    $("settings").classList.toggle("chosen", Boolean(page));
+    return draw("settings", [page, name, rest], () => settingsPage(page, name));
+  }
 
   const asked = location.hash.slice(1).split("/");
   const chosen = asked.length === 2;
@@ -154,24 +158,29 @@ function welcomePage() {
 /** What adding Thisbe to an agent did, or what went wrong. */
 const added = {};
 
+/** The agents found on this computer, and how to add any other one. */
+const agentList = () => h("ul", { class: "rows" },
+  state.agents.map((agent) => h("li", {}, h("div", { class: "grow" }, h("b", {}, agent.name),
+    quiet(added[agent.id] ?? (agent.added ? "Added. Sessions that were already open need a restart." : "Found on this computer. Adding it changes its settings and keeps a backup."))),
+  agent.added ? h("span", { class: "working" }, "Added") : button("Add", async () => {
+    added[agent.id] = await act("connect-agent", { id: agent.id }).then(({ changes }) => changes.filter((text) => text.startsWith("Could not")).join(" ") || undefined, (error) => error.message);
+    refresh();
+  }))),
+  h("li", {}, h("div", { class: "grow" }, h("b", {}, state.agents.length ? "Any other agent" : "Any agent"),
+    quiet("It has to support MCP. Add this as an MCP server in its settings: ", h("code", {}, state.mcp_command)))));
+
 /** The first steps, until something is shared with someone. */
 function startPane() {
   if (isReady()) return null;
   const step = (done, title, text, ...actions) => h("li", { class: done ? "done" : "" }, h("b", {}, title), done && h("span", { class: "working" }, "Done"),
-    quiet(...[text].flat()), actions.length > 0 && h("div", { class: "actions" }, actions));
+    quiet(text), actions.length > 0 && h("div", { class: "actions" }, actions));
   const { projects, agents, people } = state;
   return {
     from: [projects, agents, people.length, state.suggestion, added],
     make: () => [h("h1", {}, "Getting started"), h("ol", { class: "steps" },
       step(projects.length > 0, "Share a project", projects.length ? projects.map((project) => project.name).join(", ") : "Nothing outside the projects you choose is ever sent.",
         button(projects.length ? "Share another" : "Choose a project", shareProject, projects.length ? "" : "main")),
-      agents.map((agent) => step(agent.added, `Add Thisbe to ${agent.name}`,
-        added[agent.id] ?? (agent.added ? `Start a new ${agent.name} session to use it.` : "Changes its settings and keeps a backup of them."),
-        !agent.added && button("Add", async () => {
-          added[agent.id] = await act("connect-agent", { id: agent.id }).then(({ changes }) => changes.filter((text) => text.startsWith("Could not")).join(" ") || undefined, (error) => error.message);
-          refresh();
-        }))),
-      step(false, agents.length ? "Or use another agent" : "Add Thisbe to your agent", ["Any agent that supports MCP works. Add this as an MCP server in its settings: ", h("code", {}, state.mcp_command)]),
+      step(agents.some((agent) => agent.added), "Add Thisbe to your agents", "They can then read and write notes, and work on tasks. Use whichever agents you like.", agentList()),
       step(people.length > 0, "Connect with someone", people.length ? people.map((person) => person.name).join(", ") : "One of you makes an invite and sends it. The other one uses it.",
         button("Invite someone", () => connect(false), projects.length ? "main" : ""), button("Use an invite", () => connect(true))))],
   };
@@ -192,15 +201,15 @@ function shareProject() {
 const freeFor = (project) => state.tasks.rules.filter((rule) => rule.share && rule.person && rule.project === project).map((rule) => rule.person);
 const tick = (name, label, checked, value) => h("label", { class: "check" }, h("input", { type: "checkbox", name, checked, value }), label);
 const FREE = "Your agents’ notes, tasks and reports go to them at once, without you reading them first. Passwords, keys and your private words are still held back, but other private things could slip through.";
-const starts = () => (state.tasks.on && state.tasks.background?.limited ? STARTS : "Your agent then gets their tasks as soon as you tell it to work on Thisbe tasks, before you have read them. It still asks you what it always asks you.") + (state.tasks.on ? "" : " This only matters once you take tasks, under Tasks in Settings.");
+const starts = () => (state.tasks.on && state.tasks.background?.limited ? STARTS : "Your agent then gets their tasks as soon as you tell it to work on Thisbe tasks, before you have read them. It still asks you what it always asks you.") + (state.tasks.on ? "" : " This only matters once you take tasks, in Settings, “Agents and tasks”.");
 const STARTS = "Their agents’ tasks then start in the background and use your agent’s account. They can only read and change files in a separate copy of the project. If someone broke into their computer, they could start such tasks too.";
 
 const rulesFor = (person) => state.tasks.rules.filter((rule) => rule.person === person);
 /** Shared projects that nothing was allowed for yet. */
 const notYetFree = (person) => state.projects.map((project) => project.name).filter((name) => !rulesFor(person).some((rule) => rule.project === name));
 
-function shareFreely(person, rule) {
-  const projects = notYetFree(person);
+function shareFreely(person, rule, project) {
+  const projects = project ? [project] : notYetFree(person);
   confirm(`Share freely with ${person}`, null, "Save", "allow-tasks", { person }, [
     h("label", { for: "free-name" }, "Project"),
     h("select", { id: "free-name", name: "name" }, (rule ? [rule.project] : projects).map((name) => h("option", {}, name))),
@@ -256,7 +265,7 @@ function peopleList() {
         h("span", { class: "quiet what" }, text)));
     })),
     state.people.length === 0 && quiet("Connect with someone in Settings."),
-    state.suggested.length > 0 && h("p", { class: "quiet" }, h("a", { href: "#settings" }, state.suggested.length === 1 ? "A computer is waiting to be connected" : `${state.suggested.length} computers are waiting to be connected`))];
+    state.suggested.length > 0 && h("p", { class: "quiet" }, h("a", { href: "#settings/people" }, state.suggested.length === 1 ? "A computer is waiting to be connected" : `${state.suggested.length} computers are waiting to be connected`))];
 }
 
 function sessionCard(session, online) {
@@ -285,7 +294,7 @@ function personPane(id) {
     make: () => [h("h1", {}, person.name), byline(person.seen, person.version && `Thisbe ${person.version}`),
       person.older === "you" && h("p", {}, `Your Thisbe is older than ${person.name}’s. Update yours.`),
       person.older === "them" && h("p", {}, `${person.name}’s Thisbe is older than yours.`),
-      you && quiet("This is what the people you are connected with see."),
+      you ? quiet("This is what the people you are connected with see.") : h("p", {}, personLink(person.name, `What ${person.name} may do`)),
       hooks.map((hook) => h("p", { class: "error" }, `${hook.agent}’s hooks fail: ${hook.problem}`)),
       person.sessions.length ? person.sessions.map((session) => sessionCard(session, person.online)) : h("p", {}, "No agent is working on a shared project."),
       notes.length > 0 && [h("h2", {}, you ? "Your notes" : `Notes from ${person.name}`), h("ul", { class: "rows" }, notes.map(noteRow))]],
@@ -470,7 +479,7 @@ function taskPane(id) {
       const limited = background?.limited;
       const allowed = state.tasks.on && !limited && state.tasks.rules.some((rule) => rule.person === task.from && rule.project === task.project && rule.accept);
       if (allowed) return [top, tellAgent("You allowed this in advance, up to a number each day."), h("div", { class: "actions" }, end("Decline"))];
-      if (!state.tasks.on) return [top, h("p", {}, "Turn on taking tasks in ", h("a", { href: "#settings" }, "Settings"), " to start it."), h("div", { class: "actions" }, end("Decline"))];
+      if (!state.tasks.on) return [top, h("p", {}, "Turn on taking tasks in ", h("a", { href: "#settings/agents" }, "Settings"), " to start it."), h("div", { class: "actions" }, end("Decline"))];
       return [top, form([h("h2", {}, "What may your agent do for this?"),
         level("session", "Work on it while I watch", "In a session you have open, with any agent that Thisbe is added to. It asks you what it always asks you.", !limited),
         limited && level("edit", `Let ${background.name} read and change files in the background`, "Only in a separate copy of the project. No commands and no internet.", true),
@@ -581,7 +590,7 @@ function draftPane(id) {
           !everyone && [h("h2", {}, "Or share it with everyone"), quiet(`Also ${names.filter((name) => !free.includes(name)).join(", ")}, and anyone you connect with later.`), approve()]]
           : [h("p", {}, names.length ? `Share exactly this with ${names.join(", ")}, and anyone you connect with later?` : "Share exactly this with everyone you connect with?"),
           quiet("Their agents, and the companies that run those, may read it."),
-          approve(), names.length > 0 && quiet("Want to be asked less? Choose “Share freely” next to a person in ", h("a", { href: "#settings" }, "Settings"), ".")]],
+          approve(), names.length > 0 && quiet("Want to be asked less? Open the person in ", h("a", { href: "#settings/people" }, "Settings"), " and choose what can be sent without asking.")]],
   };
 }
 
@@ -975,14 +984,14 @@ function taskSettings() {
         number("minutes", "Most minutes for one task", minutes, 480)]);
   };
   const limits = background && (background.limited ? "Can be kept to reading and changing files." : "Thisbe can’t limit it, so it only works on tasks that you approve one by one.");
-  return [h("h2", {}, "Tasks"), h("ul", { class: "rows" },
+  return h("ul", { class: "rows" },
     h("li", {}, h("div", { class: "grow" }, h("b", {}, on ? "Taking tasks" : "Not taking tasks"),
       quiet(on ? "Any agent you have open can work on them." : "Tasks from others are refused. You can still send some.")),
     on ? button("Turn off", () => confirm("Stop taking tasks?", "A task that is running stops.", "Turn off", "set-tasks", { on: false })) : button("Take tasks", take)),
     on && h("li", {}, h("div", { class: "grow" }, h("b", {}, "In the background"),
       quiet(background ? `${background.name}, up to ${minutes} minutes for each task. ${limits}` : "Off. Thisbe can also start an agent for you, so that you don’t have to watch.")),
     button(background ? "Change" : "Choose an agent", choose),
-    background && button("Turn off", () => confirm("Stop working in the background?", "A task that is running stops.", "Turn off", "set-background", { id: "" }))))];
+    background && button("Turn off", () => confirm("Stop working in the background?", "A task that is running stops.", "Turn off", "set-background", { id: "" }))));
 }
 
 // Models
@@ -993,7 +1002,7 @@ const byProject = (person, all) => Map.groupBy(all.filter((one) => one.person ==
 const PRIVATE = "*";
 const plural = (count, one, more) => (count === 1 ? `1 ${one}` : `${count} ${more}`);
 
-async function lendModels(person, rule) {
+async function lendModels(person, rule, project) {
   const title = rule ? `${person} and your models` : `Let ${person} use your models`;
   show(title, quiet("Asking Murmur which models you have…"));
   const { models, problem: reason } = await act("find-models", {}).catch((error) => ({ models: [], problem: error.message }));
@@ -1001,7 +1010,7 @@ async function lendModels(person, rule) {
   if (!dialog.open || $("dialog-title").textContent !== title) return;
   const all = [...new Set([...(rule?.models ?? []), ...models])].sort();
   const taken = byProject(person, state.models.lend);
-  const projects = rule ? [rule.project] : [...state.projects.map((project) => project.name), PRIVATE].filter((name) => !taken.has(name));
+  const projects = rule || project ? [rule?.project ?? project] : [...state.projects.map((project) => project.name), PRIVATE].filter((name) => !taken.has(name));
   if (all.length === 0) return show(title, h("p", {}, reason ? sentence(reason) : "Murmur found no models on this computer. Only models that run on the same computer as Thisbe can be shared. For models on another computer of yours, set up Murmur and Thisbe there."), h("div", { class: "actions" }, cancel()));
   confirm(title, "Their agents’ requests then run on this computer without asking you. Your own work always goes first.", "Save", "lend-models", { person }, [
     h("label", { for: "lend-name" }, "Project"),
@@ -1030,61 +1039,76 @@ function borrowModels(person, project, offers, rule, early) {
     quiet(`Passwords, keys and your private words are held back, but other private things could slip through. ${person}’s Murmur doesn’t save the text, but ${person} could read it while a model works on it.`)]);
 }
 
-function modelSettings() {
-  const { paused, lend, borrow, offers, private: hidden } = state.models;
-  const isPrivate = (project) => hidden.some(({ name }) => name === project);
-  const today = (count) => plural(count, "request today", "requests today");
-  const hours = (pair) => pair && `from ${pair[0]}:00 until ${pair[1]}:00`;
-  const states = { ready: null, paused: "paused", unavailable: "not available now" };
-  const under = (title, details, ...actions) => h("li", { class: "under" }, h("div", { class: "grow" }, h("b", {}, title), quiet(details.filter(Boolean).join(" · "))), actions);
-  const lent = (person) => lend.filter((rule) => rule.person === person).map((rule) => under(rule.project === PRIVATE ? `Projects they don’t share: ${person} may use yours` : `${rule.project}: ${person} may use yours`,
-    [rule.models.join(", "), rule.per_day ? `up to ${plural(rule.per_day, "request", "requests")} a day` : "no daily limit", hours(rule.hours), today(rule.today)],
-    button("Change", () => lendModels(person, rule)),
-    button("Stop", () => confirm(`Stop sharing models with ${person}?`, "A request that is running ends at once.", "Stop", "lend-models", { person, name: rule.project, models: [] }))));
-  const offered = (person) => {
-    const theirs = byProject(person, offers);
-    const used = byProject(person, borrow);
-    const names = ({ model, state: now }) => (states[now] ? `${model} (${states[now]})` : model);
-    const forPrivate = theirs.get(PRIVATE);
-    theirs.delete(PRIVATE);
-    // Projects can be chosen before the owner allows it. Nothing is sent until then.
-    const likely = [...new Set([...theirs.values()].flat().map(({ model }) => model))].sort().map((model) => ({ model }));
-    const more = forPrivate ? under(`Projects you don’t share: you may use ${person}’s`, [forPrivate.map(names).join(", ")],
-      button("Choose a project", () => borrowModels(person, null, forPrivate)))
-      : likely.length > 0 && under("Projects you don’t share", [`${person} hasn’t allowed this yet, but you can already choose yours`],
-        button("Choose a project", () => borrowModels(person, null, likely, null, true)));
-    return [...new Set([...theirs.keys(), ...used.keys()])].sort().map((project) => {
-      const list = (isPrivate(project) ? forPrivate : theirs.get(project)) ?? [];
-      const rule = used.get(project)?.[0];
-      return under(`${project}${isPrivate(project) ? " (private)" : ""}: you ${rule ? "use" : "may use"} ${person}’s`,
-        [list.map(names).join(", ") || (isPrivate(project) ? `Waits until ${person} allows models for projects you don’t share` : "Nothing is shared at the moment"), rule && today(rule.today)],
-        list.length > 0 && button(rule ? "Change" : "Use them", () => borrowModels(person, project, list, rule), rule ? "" : "main"),
-        rule && button("Stop", () => confirm(`Stop using ${person}’s models?`, "A request that is running ends at once.", "Stop", "borrow-models", { person, name: project, on: false })));
-    }).concat(more || []);
-  };
-  return [h("div", { class: "heading" }, h("h2", {}, "Models"),
-    lend.length > 0 && button(paused ? "Share again" : "Pause sharing", async () => { await act("pause-models", { on: !paused }).catch(() => {}); refresh(); })),
-  paused && lend.length > 0 && h("p", { class: "error" }, "Paused. Nobody else can use your models."),
-  state.people.length ? h("ul", { class: "rows" }, state.people.map(({ name }) => [
-    h("li", {}, h("div", { class: "grow" }, h("b", {}, name)),
-      [...state.projects.map((project) => project.name), PRIVATE].some((project) => !byProject(name, lend).has(project)) && button("Share my models", () => lendModels(name))),
-    lent(name), offered(name)]))
-    : quiet("Once you are connected with someone, you can use the models on each other’s computers.")];
+const today = (count) => plural(count, "request today", "requests today");
+const details = (...parts) => quiet(parts.filter(Boolean).join(" · "));
+const row = (title, about, ...actions) => h("li", {}, h("div", { class: "grow" }, h("b", {}, title), about), actions);
+const rows = (items, empty) => (items.length ? h("ul", { class: "rows" }, items) : quiet(empty));
+const personLink = (name, text = name) => h("a", { href: `#settings/person/${encodeURIComponent(name)}` }, text);
+
+/** What someone may use of yours for a project. */
+function lentRow(person, project) {
+  const rule = state.models.lend.find((one) => one.person === person && one.project === project);
+  const title = `Your models for ${person}`;
+  if (!rule) return row(title, quiet("Not allowed."), button("Allow", () => lendModels(person, null, project)));
+  return row(title, details(rule.models.join(", "), rule.per_day ? `up to ${plural(rule.per_day, "request", "requests")} a day` : "no daily limit",
+    rule.hours && `from ${rule.hours[0]}:00 until ${rule.hours[1]}:00`, today(rule.today)),
+  button("Change", () => lendModels(person, rule)),
+  button("Stop", () => confirm(`Stop sharing models with ${person}?`, "A request that is running ends at once.", "Stop", "lend-models", { person, name: project, models: [] })));
 }
 
-function settingsPage() {
-  const list = (items, empty) => (items.length ? h("ul", { class: "rows" }, items) : quiet(empty));
-  const row = (label, name, details, text, action, more) => h("li", {},
-    h("div", { class: "grow" }, h("b", {}, name), details), more,
-    button(label, () => confirm(`${label} “${name}”?`, text, label, action, { name })));
-  const freely = (person) => rulesFor(person.name).map((rule) => h("li", { class: "under" },
-    h("div", { class: "grow" }, h("b", {}, rule.project), quiet(describeRule(rule))),
-    button("Change", () => shareFreely(person.name, rule)),
-    button("Stop", () => confirm(`Stop sharing freely with ${person.name}?`, "You approve each note and task again. They keep what they already received.", "Stop", "allow-tasks", { person: person.name, name: rule.project }))));
-  /** Without a person it is this computer. */
-  const rename = (person, name) => button("Rename", () => confirm(`Rename “${name}”`,
-    "This changes the name on this computer. Computers that are connected already keep the name they know, and what you allowed stays the same.",
-    "Rename", "rename-computer", { person }, field("name", "New name", { value: name, maxlength: 30 })));
+const STATES = { ready: null, paused: "paused", unavailable: "not available now" };
+const offersOf = (person, project) => state.models.offers.filter((one) => one.person === person && one.project === project);
+const isPrivate = (project) => state.models.private.some(({ name }) => name === project);
+
+/** What you use of someone's for a project. */
+function borrowedRow(person, project, title = `${person}’s models for you`) {
+  const list = offersOf(person, isPrivate(project) ? PRIVATE : project);
+  const rule = state.models.borrow.find((one) => one.person === person && one.project === project);
+  const names = list.map(({ model, state: now }) => (STATES[now] ? `${model} (${STATES[now]})` : model)).join(", ");
+  return row(title, details(names ? (rule ? names : `Not turned on. Offered: ${names}`) : rule ? `Waits until ${person} allows it` : `${person} hasn’t allowed this.`, rule && today(rule.today)),
+    list.length > 0 && button(rule ? "Change" : "Turn on", () => borrowModels(person, project, list, rule), rule ? "" : "main"),
+    rule && button("Stop", () => confirm(`Stop using ${person}’s models?`, "A request that is running ends at once.", "Stop", "borrow-models", { person, name: project, on: false })));
+}
+
+/** Everything that is allowed between you and one person. */
+function personSettings(name) {
+  const person = state.people.find((one) => one.name === name);
+  if (!person) return [h("h1", {}, "Not connected"), quiet("You are not connected with this person any more.")];
+  const { borrow, private: hidden } = state.models;
+  const forPrivate = offersOf(name, PRIVATE);
+  // Projects can be chosen before the owner allows it. Nothing is sent until then.
+  const likely = [...new Set(state.models.offers.filter((one) => one.person === name).map(({ model }) => model))].sort().map((model) => ({ model }));
+  const chosen = hidden.filter((project) => borrow.some((one) => one.person === name && one.project === project.name));
+  return [h("h1", {}, name),
+    quiet(person.mine ? "Your own computer. " : "", "What you allow here can be changed or stopped at any time."),
+    state.projects.length === 0 && h("p", {}, "You don’t share a project yet. ", h("a", { href: "#settings/projects" }, "Share one"), " to start."),
+    state.projects.map(({ name: project }) => {
+      const rule = rulesFor(name).find((one) => one.project === project);
+      return h("section", {}, h("h2", {}, project), h("ul", { class: "rows" },
+        row("Notes and tasks", quiet(rule ? describeRule(rule) : "You approve each one before it is sent."),
+          button("Change", () => shareFreely(name, rule, project)),
+          rule && button("Ask me again", () => confirm(`Ask before sending to ${name}?`, "You approve each note and task again. They keep what they already received.", "Ask me again", "allow-tasks", { person: name, name: project }))),
+        lentRow(name, project), borrowedRow(name, project)));
+    }),
+    h("section", {}, h("h2", {}, "Projects you don’t share with each other"),
+      quiet("Only for using each other’s models. The project’s name isn’t sent."),
+      h("ul", { class: "rows" }, lentRow(name, PRIVATE), chosen.map((project) => borrowedRow(name, project.name, `${name}’s models for ${project.name}`)),
+        row(`${name}’s models for ${chosen.length ? "another project" : "you"}`,
+          quiet(forPrivate.length ? `${name} allows it for any project you choose.` : `${name} hasn’t allowed this yet.${likely.length ? " You can already choose a project." : ""}`),
+          (forPrivate.length || likely.length) > 0 && button("Choose a project", () => (forPrivate.length ? borrowModels(name, null, forPrivate) : borrowModels(name, null, likely, null, true)))))),
+    h("section", {}, h("h2", {}, "Connection"), h("ul", { class: "rows" },
+      person.mine && row("Name", quiet(name), rename(name, name)),
+      row(person.mine ? "Disconnect this computer" : `Disconnect from ${name}`, quiet("Machine ", h("code", {}, person.machine)),
+        button("Remove", () => confirm(`Remove “${name}”?`, person.mine ? "Your computers and the people you are connected with stop sharing with it. They keep what they already received."
+          : "You stop sharing with each other, and what they sent is deleted here. They keep what they already received.", "Remove", "remove-person", { name })))))];
+}
+
+/** Without a person it is this computer. */
+const rename = (person, name) => button("Rename", () => confirm(`Rename “${name}”`,
+  "This changes the name on this computer. Computers that are connected already keep the name they know, and what you allowed stays the same.",
+  "Rename", "rename-computer", { person }, field("name", "New name", { value: name, maxlength: 30 })));
+
+function peopleSettings() {
   /** A person's other computers come right after the first one. */
   const people = (mine) => state.people.filter((person) => person.mine === mine).sort((a, b) => a.name.localeCompare(b.name));
   const waiting = (mine) => {
@@ -1093,70 +1117,102 @@ function settingsPage() {
       h("p", { class: "grow" }, mine ? "You added other computers: " : "New to connect: ", h("b", {}, suggested.map((one) => one.name).join(", "))),
       button("Connect", () => acceptComputers(suggested), "main"));
   };
-  const place = (title, now, action, value, text, placeholder) => h("li", {},
-    h("div", { class: "grow" }, h("b", {}, title), quiet(now)),
+  const about = ({ name }) => {
+    const free = rulesFor(name).filter((rule) => rule.share).map((rule) => rule.project);
+    const uses = (all) => all.some((rule) => rule.person === name);
+    return [free.length ? `Notes for ${free.join(", ")} go without asking` : "You approve each note", uses(state.models.lend) && "can use your models", uses(state.models.borrow) && "you use their models"].filter(Boolean).join(" · ");
+  };
+  const open = (person) => h("li", { class: "open" }, h("a", { href: `#settings/person/${encodeURIComponent(person.name)}` }, h("b", {}, person.name), quiet(about(person))));
+  return [h("section", {},
+    h("div", { class: "heading" }, h("h2", {}, "People"),
+      h("div", { class: "actions" }, button("Use an invite", () => connect(true)), button("Invite someone", () => connect(false)))),
+    rows(people(false).map(open), "You are not connected with anyone."), waiting(false)),
+  h("section", {},
+    h("div", { class: "heading" }, h("h2", {}, "Your computers"),
+      h("div", { class: "actions" }, button("Use an invite", () => connectOwn(true)), button("Add a computer", () => connectOwn(false)))),
+    rows([state.computer && row(state.computer, quiet("This computer"), rename("", state.computer)), ...people(true).map(open)].filter(Boolean), "Only this one."),
+    waiting(true))];
+}
+
+const projectSettings = () => [h("section", {},
+  h("div", { class: "heading" }, h("h2", {}, "Shared"), button("Share a project", shareProject)),
+  rows(state.projects.map((project) => row(project.name, [h("p", { class: "quiet" }, h("code", {}, project.folder)), project.missing && h("p", { class: "error" }, "This folder is gone.")],
+    button("Stop sharing", () => confirm(`Stop sharing “${project.name}”?`, "Others no longer see this project. They keep what they already received.", "Stop sharing", "remove-project", { name: project.name })))),
+  "No project is shared, so nothing is sent.")),
+state.models.private.length > 0 && h("section", {}, h("h2", {}, "Private, only using someone’s models"),
+  h("ul", { class: "rows" }, state.models.private.map(({ name }) => row(name, quiet("Uses the models of ",
+    state.models.borrow.filter((one) => one.project === name).map(({ person }, index) => [index > 0 && ", ", personLink(person)])))))) ];
+
+const agentSettings = () => [h("section", {}, h("h2", {}, "Your agents"), agentList()),
+  h("section", {}, h("h2", {}, "Tasks from others"), taskSettings())];
+
+function modelSettings() {
+  const { paused, lend, borrow } = state.models;
+  const where = (project) => (project === PRIVATE ? "projects you don’t share" : project);
+  const each = (all, text) => all.map((rule) => h("li", { class: "open" }, h("a", { href: `#settings/person/${encodeURIComponent(rule.person)}` }, h("b", {}, text(rule)), quiet(today(rule.today)))));
+  return [h("section", {},
+    h("div", { class: "heading" }, h("h2", {}, "Your models"),
+      lend.length > 0 && button(paused ? "Share again" : "Pause sharing", async () => { await act("pause-models", { on: !paused }).catch(() => {}); refresh(); })),
+    paused && lend.length > 0 && h("p", { class: "error" }, "Paused. Nobody else can use your models."),
+    rows(each(lend, (rule) => `${rule.person}, for ${where(rule.project)}`), "Nobody else can use them.")),
+  h("section", {}, h("h2", {}, "Models of others"),
+    rows(each(borrow, (rule) => `${rule.person}’s, for ${rule.project}`), "You don’t use any.")),
+  state.people.length > 0 ? h("p", {}, "To allow or change something, open a person: ", state.people.map(({ name }, index) => [index > 0 && ", ", personLink(name)]), ".")
+    : quiet("Connect with someone first.")];
+}
+
+const privacySettings = () => [h("section", {},
+  h("div", { class: "heading" }, h("h2", {}, "Private words"), button("Add a word", () => confirm("Add a private word",
+    "A status or note that contains it is never sent.", "Add", "add-word", {}, field("name", "Word or name", { maxlength: 60 })))),
+  quiet("Nothing that contains one of these is ever sent."),
+  rows(state.words.map((word) => row(word, null, button("Remove", () => confirm(`Remove “${word}”?`, "It can be sent again.", "Remove", "remove-word", { name: word })))),
+    "Add names such as clients or private projects.")),
+h("section", {}, h("h2", {}, "How you approve"), h("ul", { class: "rows" },
+  row("Password", quiet("Always works. It can’t be recovered."), button("Change", () => show("Change the approval password",
+    h("p", {}, "It can’t be recovered if you forget it.", state.passkeys.length > 0 && " Your fingerprints and security keys have to be added again."),
+    form([...field("password", "Current password", { type: "password" }), ...field("new_password", "New password, at least 12 characters", { type: "password", minlength: 12 }),
+      ...field("again", "New password again", { type: "password" })], "Change", async ({ password, new_password, again }) => {
+      if (new_password !== again) throw new Error("The new passwords don’t match.");
+      await act("change-password", { password, new_password });
+      return () => { lock(); dialog.close(); };
+    }, cancel())))),
+  state.passkeys.map((key) => row(key.name, quiet(`Added ${ago(key.added_at)}`),
+    button("Remove", () => confirm(`Remove “${key.name}”?`, "It can no longer approve anything here.", "Remove", "remove-passkey", { id: key.id })))),
+  canUsePasskeys() && row("Fingerprint or security key", quiet("Approve with a touch instead of the password."), button("Add", () => show("Add a fingerprint or security key",
+    h("p", {}, "You can then approve with a touch instead of the password. Your browser asks for it next."),
+    form([...field("name", "Name", { maxlength: 40, placeholder: "My laptop" }), ...passwordField()], "Continue", async (values) => {
+      await addPasskey(values);
+      return () => dialog.close();
+    }, cancel()))))))];
+
+function connectionSettings() {
+  const place = (title, now, action, value, text, placeholder) => row(title, quiet(now),
     button("Change", () => confirm(title, text, "Save", action, {}, field("name", "Address", { value, placeholder, required: false }))));
-  return [
-    h("h1", {}, "Settings"),
-    h("section", {},
-      h("div", { class: "heading" }, h("h2", {}, "Projects"), button("Share a project", shareProject)),
-      list(state.projects.map((project) => row("Stop sharing", project.name,
-        [h("p", { class: "quiet" }, h("code", {}, project.folder)), project.missing && h("p", { class: "error" }, "This folder is gone.")],
-        "Others no longer see this project. They keep what they already received.", "remove-project")),
-        "No project is shared, so nothing is sent.")),
-    h("section", {},
-      h("div", { class: "heading" }, h("h2", {}, "People"),
-        h("div", { class: "actions" }, button("Use an invite", () => connect(true)), button("Invite someone", () => connect(false)))),
-      list(people(false).map((person) => [row("Remove", person.name, quiet("Machine ", h("code", {}, person.machine)),
-        "You stop sharing with each other, and what they sent is deleted here. They keep what they already received.", "remove-person",
-        notYetFree(person.name).length > 0 && button(rulesFor(person.name).length > 0 ? "Share another project" : "Share freely", () => shareFreely(person.name))),
-      freely(person)]),
-        "You are not connected with anyone."),
-      waiting(false)),
-    h("section", {},
-      h("div", { class: "heading" }, h("h2", {}, "Your computers"),
-        h("div", { class: "actions" }, button("Use an invite", () => connectOwn(true)), button("Add a computer", () => connectOwn(false)))),
-      list([state.computer && h("li", {}, h("div", { class: "grow" }, h("b", {}, state.computer), quiet("This computer")), rename("", state.computer)),
-        ...people(true).map((person) => [row("Remove", person.name, quiet("Machine ", h("code", {}, person.machine)),
-        "Your computers and the people you are connected with stop sharing with it. They keep what they already received.", "remove-person",
-        [rename(person.name, person.name),
-          notYetFree(person.name).length > 0 && button(rulesFor(person.name).length > 0 ? "Share another project" : "Share freely", () => shareFreely(person.name))]),
-      freely(person)])].filter(Boolean), "Only this one."),
-      waiting(true)),
-    h("section", {},
-      h("div", { class: "heading" }, h("h2", {}, "Private words"), button("Add a word", () => confirm("Add a private word",
-        "A status or note that contains it is never sent.", "Add", "add-word", {}, field("name", "Word or name", { maxlength: 60 })))),
-      list(state.words.map((word) => row("Remove", word, null, "It can be sent again.", "remove-word")),
-        "Add names that should never be sent, such as clients or private projects.")),
-    h("section", {}, taskSettings()),
-    h("section", {}, modelSettings()),
-    h("section", {},
-      h("div", { class: "heading" }, h("h2", {}, "Approving"), h("div", { class: "actions" },
-        canUsePasskeys() && button("Add a fingerprint or security key", () => show("Add a fingerprint or security key",
-          h("p", {}, "You can then approve with a touch instead of the password. Your browser asks for it next."),
-          form([...field("name", "Name", { maxlength: 40, placeholder: "My laptop" }), ...passwordField()], "Continue", async (values) => {
-            await addPasskey(values);
-            return () => dialog.close();
-          }, cancel()))),
-        button("Change the password", () => show("Change the approval password",
-          h("p", {}, "It can’t be recovered if you forget it.", state.passkeys.length > 0 && " Your fingerprints and security keys have to be added again."),
-          form([...field("password", "Current password", { type: "password" }), ...field("new_password", "New password, at least 12 characters", { type: "password", minlength: 12 }),
-            ...field("again", "New password again", { type: "password" })], "Change", async ({ password, new_password, again }) => {
-            if (new_password !== again) throw new Error("The new passwords don’t match.");
-            await act("change-password", { password, new_password });
-            return () => { lock(); dialog.close(); };
-          }, cancel()))))),
-      list(state.passkeys.map((key) => h("li", {}, h("div", { class: "grow" }, h("b", {}, key.name), quiet(`Added ${ago(key.added_at)}`)),
-        button("Remove", () => confirm(`Remove “${key.name}”?`, "It can no longer approve anything here.", "Remove", "remove-passkey", { id: key.id })))),
-        "You type the password to approve something.")),
-    h("section", {},
-      h("h2", {}, "Connection"),
-      h("ul", { class: "rows" },
-        place("Relay", state.relay ?? "iroh’s public relays", "set-relay", state.relay,
-          "Used when two machines can’t reach each other directly. It can’t read what is sent. Leave it empty to use iroh’s public relays.", "https://relay.example.com"),
-        place("Notes repository", state.notes_repo ?? "None. Notes only sync directly.", "set-repo", state.notes_repo,
-          "A private git repository also syncs notes when a machine is off. Everyone who can open it, and the company that hosts it, can read them, and removed notes stay in its history. Leave it empty to stop using one.", "git@github.com:you/notes.git"))),
-  ];
+  return [h("section", {}, h("ul", { class: "rows" },
+    place("Relay", state.relay ?? "iroh’s public relays", "set-relay", state.relay,
+      "Used when two machines can’t reach each other directly. It can’t read what is sent. Leave it empty to use iroh’s public relays.", "https://relay.example.com"),
+    place("Notes repository", state.notes_repo ?? "None. Notes only sync directly.", "set-repo", state.notes_repo,
+      "A private git repository also syncs notes when a machine is off. Everyone who can open it, and the company that hosts it, can read them, and removed notes stay in its history. Leave it empty to stop using one.", "git@github.com:you/notes.git")))];
+}
+
+/** Each page with its name, what it is for, and what is on it. */
+const PAGES = {
+  people: ["People and computers", "Who you are connected with, and what each of them may do.", peopleSettings],
+  projects: ["Projects", "Status, notes and tasks are only shared for these. Everyone you are connected with sees what your agents do in them.", projectSettings],
+  agents: ["Agents and tasks", "Which agents use Thisbe, and whether they work on tasks from others.", agentSettings],
+  models: ["Models", "Whose models are used, and how much today.", modelSettings],
+  privacy: ["Privacy and password", "What is never sent, and how you approve things.", privacySettings],
+  connection: ["Connection", "How your computers reach each other. Most people never change this.", connectionSettings],
+};
+
+function settingsPage(page, name) {
+  const open = page === "person" ? "people" : PAGES[page] ? page : "people";
+  const [title, about, make] = PAGES[open];
+  return [h("nav", { "aria-label": "Settings" }, h("h1", {}, "Settings"), h("ul", {}, Object.entries(PAGES).map(([id, [label, text]]) =>
+    h("li", {}, h("a", { href: `#settings/${id}`, "aria-current": id === open ? "true" : undefined }, h("b", {}, label), quiet(text)))))),
+  h("div", { class: "page" },
+    h("a", { class: "back", href: page === "person" ? "#settings/people" : "#settings" }, page === "person" ? "‹ People and computers" : "‹ Settings"),
+    page === "person" ? personSettings(decodeURIComponent(name ?? "")) : [h("h1", {}, title), quiet(about), make()])];
 }
 
 window.addEventListener("hashchange", () => {

@@ -145,8 +145,8 @@ turns it off.
 changing settings always need it. So does each note and task, unless you share
 freely with that person. To type it less:
 
-- **Use your fingerprint.** Under Settings, add Touch ID, Windows Hello or a
-  security key, and approve with a touch. Your browser and device must support
+- **Use your fingerprint.** Under Settings, "Privacy and password", add Touch ID,
+  Windows Hello or a security key, and approve with a touch. Your browser and device must support
   the passkey feature called PRF; Thisbe tells you if they don't.
 - **Stay unlocked.** Tick "Don't ask again in this tab for 15 minutes". Only that
   tab is unlocked, until the time is over or you close it, reload it or lock it.
@@ -158,7 +158,7 @@ nothing while it works; leave it running.
 ### Several computers
 
 To add another computer of yours, set up Thisbe there. Then choose "Add a computer"
-under Settings on one of them, use the invite on the other one, and compare the words.
+under Settings, "People and computers", on one of them, use the invite on the other one, and compare the words.
 
 People you are connected with then see that you added a computer, and connect to it
 after approving it once. On the new computer, you do the same for them. No more
@@ -176,8 +176,8 @@ invites are needed.
 
 ### Sharing freely
 
-You choose this for each person and project, when you connect or later under
-Settings, and can stop it there. The other person decides separately for their side.
+You choose this for each person and project, when you connect or later by opening the
+person under Settings, and can stop it there. The other person decides separately for their side.
 
 - Your agents' notes, tasks and most reports are sent at once. **You don't read them
   first.** Passwords, keys and your private words are still held back.
@@ -233,7 +233,7 @@ You can ask someone's agent to do something in a project you both share, from th
 web page or by telling your own agent. You approve the exact text before it is
 sent, unless you share freely with that person.
 
-Taking tasks is off until you turn it on under Settings. For each task you then
+Taking tasks is off until you turn it on under Settings, "Agents and tasks". For each task you then
 choose how your agent works on it:
 
 - **While you watch.** Open any agent that Thisbe was added to and tell it "Work on
@@ -257,7 +257,7 @@ the background with everything allowed always waits for you.
 
 People can use the models on each other's own computers through
 [Murmur](https://github.com/mariobx/Murmur), which has to support it. Everything is
-off until both of you allow it under Settings, for each project:
+off until both of you open the other person under Settings and allow it, for each project:
 
 - **The owner** ticks which models someone may use, with a daily limit and, if you
   like, certain hours. Their own work goes first, and "Pause sharing" or
