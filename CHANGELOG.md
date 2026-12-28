@@ -51,3 +51,9 @@ All notable changes to this project are documented here. The format follows
   Its parts can be resized, and the reading area can be closed.
 - Approving in the web page with a fingerprint or security key, or for 15 minutes
   after typing the password once.
+
+### Fixed
+
+- New summaries close only the versions of notes seen when drafting. Later edits
+  stay visible, even if they arrive before approval or within the same second.
+- Clearing the topic field while editing a note now removes its explicit topic.

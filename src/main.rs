@@ -1046,11 +1046,15 @@ fn show_content(known: &[Listed], content: &Content) {
     if let Some(topic) = &content.topic {
         say!("Topic: {topic}");
     }
-    for id in &content.closes {
-        let title = known
-            .iter()
-            .find(|n| n.id == *id)
-            .map(|n| n.content.title.as_str());
+    for (index, id) in content.closes.iter().enumerate() {
+        let note = known.iter().find(|n| n.id == *id);
+        if let Some(version) = content.close_versions.get(index)
+            && *version != note.map(|n| n.version)
+        {
+            say!("Newer versions of {} stay open.", notes::short(id));
+            continue;
+        }
+        let title = note.map(|n| n.content.title.as_str());
         say!(
             "Closes: {} ({})",
             title.unwrap_or("a note that is not here"),

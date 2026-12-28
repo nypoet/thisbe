@@ -350,7 +350,7 @@ fn everything(store: &Store) -> Result<Value> {
             Vec::new()
         };
         json!({
-            "id": note.id, "author": note.author, "written_at": note.written_at,
+            "id": note.id, "author": note.author, "written_at": note.written_at, "version": note.version,
             "content": note.content, "approved": note.approved, "hidden": note.hidden, "blocked": blocked,
             "topic": note.topic, "closed_by": note.closed_by,
             "reopened": note.reopened,
@@ -561,8 +561,7 @@ struct Input {
     text: String,
     reply_to: Option<String>,
     replaces: Option<String>,
-    #[serde(default)]
-    topic: String,
+    topic: Option<String>,
     /// The notes that a summary closes.
     #[serde(default)]
     closes: Vec<String>,
@@ -643,7 +642,7 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
                 body: &input.text,
                 reply_to: input.reply_to.as_deref(),
                 replaces: input.replaces.as_deref(),
-                topic: Some(&input.topic),
+                topic: input.topic.as_deref(),
                 closes: &input.closes.iter().map(String::as_str).collect::<Vec<_>>(),
             };
             let id = notes::draft(store, &project.context("choose a shared project")?.root, new)?;

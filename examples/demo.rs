@@ -152,6 +152,7 @@ fn note(title: &str, body: &str, reply_to: Option<String>, minutes: u64) -> Resu
         reply_to,
         topic: None,
         closes: Vec::new(),
+        close_versions: Vec::new(),
     };
     let id = format!("{}{}", sessions::label(title), sessions::label(body));
     Ok(Note {
