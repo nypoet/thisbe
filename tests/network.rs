@@ -765,7 +765,9 @@ async fn notes_follow_a_changed_password() {
 
     let (new_owner, new_approver) = Owner::create("another long password").unwrap();
     let mut settings = alex.store.settings().unwrap();
-    settings.change_key(&alex.owner, PASSWORD, &new_owner).unwrap();
+    settings
+        .change_key(&alex.owner, &alex.owner.unlock(PASSWORD).unwrap(), &new_owner)
+        .unwrap();
     alex.store.save(&new_owner, &new_approver, &settings).unwrap();
     notes::sign_again(&alex.store, &settings, &new_approver).unwrap();
     let old_approver = std::mem::replace(&mut alex.approver, new_approver);

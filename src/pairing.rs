@@ -8,6 +8,10 @@
 //! first sends a hash that fixes its half, then the inviting side shows its half, then the joining
 //! side reveals its own. So nobody in the middle can try many keys until the words happen to match:
 //! they get one attempt, with a chance of 1 in 4 billion.
+//!
+//! A new computer of the same person has nothing of its own yet. Once the words match, the other one
+//! tells it their name, whom they know, and how their approval password is checked. They type that
+//! password at the new computer, and only then is anything saved.
 
 use std::time::Duration;
 
@@ -30,6 +34,7 @@ const INVITE_PREFIX: &str = "thisbe1";
 /// For another computer of the same person. Older versions don't take it.
 const OWN_PREFIX: &str = "thisbeown1";
 const MAX_MESSAGE: usize = 4096;
+const MAX_WELCOME: usize = 64 * 1024;
 const PATIENCE: Duration = Duration::from_secs(30);
 pub(crate) const PATIENCE_FOR_PEOPLE: Duration = Duration::from_secs(5 * 60);
 
@@ -111,6 +116,27 @@ pub struct Me {
     machine: SecretKey,
     card: Card,
     own: bool,
+    /// For a new computer of the same person.
+    welcome: Option<Welcome>,
+    /// The name of this computer, if it is that new one.
+    new: Option<String>,
+}
+
+/// What a new computer of the same person is told.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Welcome {
+    /// The person's name.
+    pub(crate) person: String,
+    pub(crate) owner: Owner,
+    /// Everyone they are connected with.
+    pub(crate) list: Signed,
+}
+
+/// A new computer, once its person typed their approval password.
+pub struct Joined {
+    pub(crate) other: Person,
+    pub(crate) welcome: Welcome,
+    pub(crate) approver: Approver,
 }
 
 /// Who someone is, approved with their password.
@@ -134,6 +160,9 @@ struct Hello {
     invite: String,
     /// Hash of the [`Reveal`] that will follow.
     commitment: String,
+    /// It is a new computer that wants a [`Welcome`].
+    #[serde(default)]
+    new: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,6 +180,21 @@ struct Proof {
 #[derive(Serialize, Deserialize)]
 struct Answer {
     words_match: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    welcome: Option<Welcome>,
+    /// A new computer's card, now with the person's real approval key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    card: Option<Card>,
+}
+
+impl Answer {
+    fn new(words_match: bool) -> Self {
+        Answer {
+            words_match,
+            welcome: None,
+            card: None,
+        }
+    }
 }
 
 impl Me {
@@ -175,6 +219,38 @@ impl Me {
                 approved,
             },
             own: computer.is_some(),
+            welcome: None,
+            new: None,
+        })
+    }
+
+    /// Also lets a computer join that isn't set up yet.
+    #[must_use]
+    pub fn with_welcome(self, welcome: Welcome) -> Self {
+        Me {
+            welcome: Some(welcome),
+            ..self
+        }
+    }
+
+    /// This computer, if it isn't set up yet and belongs to someone who has another one.
+    fn new_computer(computer: &str, machine: SecretKey) -> Result<Self> {
+        let computer = clean_name(computer)?;
+        let (approval_key, approver) = Approver::temporary()?;
+        let content = CardContent {
+            name: computer.clone(),
+            machine: machine.public(),
+            computer: Some(computer.clone()),
+        };
+        Ok(Me {
+            card: Card {
+                approval_key,
+                approved: approver.sign(Purpose::Machine, &content)?,
+            },
+            machine,
+            own: true,
+            welcome: None,
+            new: Some(computer),
         })
     }
 
@@ -196,6 +272,31 @@ pub trait Meet {
     fn show_invite(&self, code: &str);
     /// Asks whether the other side shows the same words.
     fn confirm(&self, name: &str, words: &str) -> impl Future<Output = Result<bool>> + Send;
+    /// Asks for the approval password of the person's other computer, until it is right.
+    fn unlock(&self, _name: &str, _owner: &Owner) -> impl Future<Output = Result<Approver>> + Send {
+        async { bail!("Thisbe is already set up on this computer") }
+    }
+}
+
+/// Connects this computer, which isn't set up yet, with another one of the same person.
+pub async fn join_as_new(
+    network: &Network,
+    invite: Invite,
+    computer: &str,
+    machine: SecretKey,
+    person: &impl Meet,
+) -> Result<Joined> {
+    let me = Me::new_computer(computer, machine)?;
+    let endpoint = network.endpoint(SecretKey::generate(), &[PROTOCOL]).await?;
+    let result = join_with(&endpoint, &invite, &me, person).await;
+    endpoint.close().await;
+    let (other, welcomed) = result?;
+    let (welcome, approver) = welcomed.context("the other computer sent nothing to set this one up with")?;
+    Ok(Joined {
+        other,
+        welcome,
+        approver,
+    })
 }
 
 /// Uses the invite, or makes one and waits, on a connection only for this.
@@ -256,21 +357,28 @@ pub async fn invite(endpoint: &Endpoint, invite: &Invite, me: &Me, person: &impl
         "the other side changed its half; do not trust it"
     );
     let session = session_hash(invite, connection.remote_id(), &mine, &theirs)?;
-    finish(
+    let link = Link {
         connection,
         tx,
         rx,
-        me,
-        &theirs.card,
-        &session,
-        ("inviting", "joining"),
-        person,
-    )
-    .await
+        session,
+        roles: ("inviting", "joining"),
+        guest_is_new: hello.new,
+    };
+    Ok(finish(link, me, &theirs.card, person).await?.0)
 }
 
 /// Uses an invite from someone else.
 pub async fn join(endpoint: &Endpoint, invite: &Invite, me: &Me, person: &impl Meet) -> Result<Person> {
+    Ok(join_with(endpoint, invite, me, person).await?.0)
+}
+
+async fn join_with(
+    endpoint: &Endpoint,
+    invite: &Invite,
+    me: &Me,
+    person: &impl Meet,
+) -> Result<(Person, Welcomed)> {
     invite.check_kind(me)?;
     let connecting = endpoint.connect(invite.meeting_point, PROTOCOL);
     let connection = tokio::time::timeout(PATIENCE, connecting)
@@ -285,6 +393,7 @@ pub async fn join(endpoint: &Endpoint, invite: &Invite, me: &Me, person: &impl M
         &Hello {
             invite: invite.proof(),
             commitment: commitment(&mine)?,
+            new: me.new.is_some(),
         },
     )
     .await?;
@@ -293,31 +402,41 @@ pub async fn join(endpoint: &Endpoint, invite: &Invite, me: &Me, person: &impl M
         .context("the invite was not accepted")?;
     send(&mut tx, &mine).await?;
     let session = session_hash(invite, endpoint.id(), &theirs, &mine)?;
-    finish(
+    let link = Link {
         connection,
         tx,
         rx,
-        me,
-        &theirs.card,
-        &session,
-        ("joining", "inviting"),
-        person,
-    )
-    .await
+        session,
+        roles: ("joining", "inviting"),
+        guest_is_new: me.new.is_some(),
+    };
+    finish(link, me, &theirs.card, person).await
 }
 
-/// The part that is the same for both sides. `roles` is (ours, theirs).
-#[expect(clippy::too_many_arguments)]
-async fn finish(
+struct Link {
     connection: Connection,
-    mut tx: SendStream,
-    mut rx: RecvStream,
-    me: &Me,
-    card: &Card,
-    session: &[u8; 32],
-    roles: (&str, &str),
-    person: &impl Meet,
-) -> Result<Person> {
+    tx: SendStream,
+    rx: RecvStream,
+    session: [u8; 32],
+    /// Ours and theirs.
+    roles: (&'static str, &'static str),
+    guest_is_new: bool,
+}
+
+/// What a new computer got.
+type Welcomed = Option<(Welcome, Approver)>;
+
+/// The part that is the same for both sides.
+async fn finish(link: Link, me: &Me, card: &Card, person: &impl Meet) -> Result<(Person, Welcomed)> {
+    let Link {
+        connection,
+        mut tx,
+        mut rx,
+        session,
+        roles,
+        guest_is_new,
+    } = link;
+    let session = &session;
     let them: CardContent = open_signed(&card.approval_key, Purpose::Machine, &card.approved)?;
     let name = match me.own {
         true => clean_name(&them.computer.context("the other computer has no name")?)?,
@@ -342,26 +461,72 @@ async fn finish(
         .map_err(|_| anyhow::anyhow!("the other side does not hold the key it claims; do not trust it"))?;
 
     let words_match = person.confirm(&name, &words(session)).await?;
-    send(&mut tx, &Answer { words_match }).await?;
+    let mut answer = Answer::new(words_match);
+    let mut welcomed = None;
+    let mut approval_key = card.approval_key.clone();
+    if words_match && let Some(computer) = &me.new {
+        // They answer first, and we once the person typed their password here.
+        let theirs = their_answer(&mut rx).await?;
+        let welcome = (theirs.welcome).context("update Thisbe on your other computer first")?;
+        ensure!(
+            welcome.owner.public_key() == card.approval_key,
+            "the other computer sent someone else's approval key"
+        );
+        let approver = person.unlock(&name, &welcome.owner).await?;
+        let machine = me.machine.clone();
+        let real = Me::new(
+            &welcome.person,
+            Some(computer),
+            &welcome.owner,
+            &approver,
+            machine,
+        )?;
+        answer.card = Some(real.card);
+        welcomed = Some((welcome, approver));
+    } else if words_match && guest_is_new {
+        let welcome = me.welcome.clone();
+        answer.welcome = Some(welcome.context("this invite is not for a new computer")?);
+    }
+    send(&mut tx, &answer).await?;
     let _ = tx.finish();
     if !words_match {
         let _ = tokio::time::timeout(Duration::from_secs(3), tx.stopped()).await;
         connection.close(1u32.into(), b"words differ");
         bail!("the words did not match, so nothing was saved");
     }
-    let answer: Answer = receive(&mut rx, MAX_MESSAGE, PATIENCE_FOR_PEOPLE)
+    if me.new.is_none() {
+        let theirs = their_answer(&mut rx).await?;
+        if guest_is_new {
+            // It shows that the person's own password was typed there.
+            let card = theirs
+                .card
+                .context("the new computer did not get your password")?;
+            let real: CardContent = open_signed(&me.card.approval_key, Purpose::Machine, &card.approved)?;
+            ensure!(
+                real.machine == them.machine,
+                "the new computer answered for another one"
+            );
+            approval_key = me.card.approval_key.clone();
+        }
+    }
+    // Make sure our answer arrived before the connection goes away.
+    let _ = tokio::time::timeout(Duration::from_secs(5), tx.stopped()).await;
+    let other = Person {
+        mine: me.own,
+        ..Person::new(name, them.machine, approval_key)
+    };
+    Ok((other, welcomed))
+}
+
+async fn their_answer(rx: &mut RecvStream) -> Result<Answer> {
+    let answer: Answer = receive(rx, MAX_WELCOME, PATIENCE_FOR_PEOPLE)
         .await
         .context("the other person did not confirm, so nothing was saved")?;
     ensure!(
         answer.words_match,
         "the other person said the words did not match, so nothing was saved"
     );
-    // Make sure our answer arrived before the connection goes away.
-    let _ = tokio::time::timeout(Duration::from_secs(5), tx.stopped()).await;
-    Ok(Person {
-        mine: me.own,
-        ..Person::new(name, them.machine, card.approval_key.clone())
-    })
+    Ok(answer)
 }
 
 fn commitment(reveal: &Reveal) -> Result<String> {

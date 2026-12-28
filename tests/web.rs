@@ -72,6 +72,25 @@ impl Site {
         site
     }
 
+    /// Where Thisbe isn't set up yet.
+    async fn empty(network: Network) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("home"));
+        let free = StdListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let link = web::turn_on(&store, Some(free.port())).unwrap().link();
+        let task = tokio::spawn(daemon::run(store.clone(), network, std::future::pending()));
+        let site = Site {
+            project: temp.path().join("work"),
+            _temp: temp,
+            store,
+            port: free.port(),
+            key: link.split_once('#').unwrap().1.to_owned(),
+            task,
+        };
+        site.wait(true).await;
+        site
+    }
+
     async fn wait(&self, on: bool) {
         for _ in 0..100 {
             if TcpStream::connect(("127.0.0.1", self.port)).await.is_ok() == on {
@@ -527,21 +546,7 @@ async fn relay_and_repository_change_only_when_approved() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_page_sets_everything_up() {
-    let temp = tempfile::tempdir().unwrap();
-    let store = Store::new(temp.path().join("home"));
-    let free = StdListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let link = web::turn_on(&store, Some(free.port())).unwrap().link();
-    let network = Network::Private(MemoryLookup::new());
-    let task = tokio::spawn(daemon::run(store.clone(), network, std::future::pending()));
-    let site = Site {
-        project: temp.path().to_owned(),
-        _temp: temp,
-        store,
-        port: free.port(),
-        key: link.split_once('#').unwrap().1.to_owned(),
-        task,
-    };
-    site.wait(true).await;
+    let site = Site::empty(Network::Private(MemoryLookup::new())).await;
     assert_eq!(site.state().await["new"], true);
     let new = |password: &str| json!({"name": "Alex", "new_password": password});
     assert_eq!(site.act("set-up", new("short")).await.0, 400);
@@ -556,6 +561,109 @@ async fn the_page_sets_everything_up() {
     assert_eq!(site.act("add-word", word).await.0, 200);
     assert!(!site.task.is_finished());
     site.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_computer_is_set_up_like_the_other_one() {
+    let network = Network::Private(MemoryLookup::new());
+    let laptop = Site::on(network.clone(), "Alex").await;
+    let sam = Site::on(network.clone(), "Sam").await;
+    let proof = json!({"password": PASSWORD});
+    let same = json!({"same": true});
+    let (_, started) = laptop.act("meet", proof.clone()).await;
+    let invite = laptop.meeting(&started, "waiting").await["invite"].clone();
+    let (_, joined) = sam.act("meet", with(&proof, json!({"text": invite}))).await;
+    for (site, ticket) in [(&laptop, &started), (&sam, &joined)] {
+        site.meeting(ticket, "compare").await;
+        site.act("meeting-answer", with(ticket, same.clone())).await;
+    }
+    laptop.meeting(&started, "done").await;
+
+    // Not with an invite from someone else, and not where Thisbe is set up.
+    let new = Site::empty(network).await;
+    let ask = |invite: &Value| json!({"text": invite, "computer": "desktop"});
+    assert_eq!(new.act("set-up-like", ask(&invite)).await.0, 400);
+    let (_, started) = laptop
+        .act("meet", with(&proof, json!({"computer": "laptop"})))
+        .await;
+    let invite = laptop.meeting(&started, "waiting").await["invite"].clone();
+    assert_eq!(sam.act("set-up-like", ask(&invite)).await.0, 400);
+    let (code, joined) = new.act("set-up-like", ask(&invite)).await;
+    assert_eq!(code, 200, "{joined}");
+    let words = laptop.meeting(&started, "compare").await["words"].clone();
+    assert_eq!(new.meeting(&joined, "compare").await["words"], words);
+    assert_eq!(
+        new.act(
+            "meeting-password",
+            with(&joined, json!({"new_password": PASSWORD}))
+        )
+        .await
+        .0,
+        400
+    );
+    for (site, ticket) in [(&new, &joined), (&laptop, &started)] {
+        site.act("meeting-answer", with(ticket, same.clone())).await;
+    }
+
+    // Nothing is saved on either side before the password is right.
+    assert_eq!(new.meeting(&joined, "password").await["tries"], 0);
+    new.act(
+        "meeting-password",
+        with(&joined, json!({"new_password": "not the right one"})),
+    )
+    .await;
+    for _ in 0..200 {
+        let now = new.act("meeting", joined.clone()).await.1;
+        if now["tries"] == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(new.meeting(&joined, "password").await["tries"], 1);
+    assert_eq!(new.state().await["new"], true);
+    assert_eq!(laptop.state().await["people"].as_array().unwrap().len(), 1);
+    new.act(
+        "meeting-password",
+        with(&joined, json!({"new_password": PASSWORD})),
+    )
+    .await;
+    new.meeting(&joined, "done").await;
+    laptop.meeting(&started, "done").await;
+
+    let state = new.state().await;
+    let names = |state: &Value| -> Vec<Value> {
+        state["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].clone())
+            .collect()
+    };
+    assert_eq!(
+        (&state["person"], &state["computer"]),
+        (&json!("Alex"), &json!("desktop"))
+    );
+    assert_eq!(names(&state), ["laptop", "Sam"]);
+    assert_eq!(state["people"][0]["password"], "same");
+    assert_eq!(state["people"][1]["password"], Value::Null);
+    // Nothing is shared or allowed by being added.
+    assert_eq!(
+        (&state["projects"], &state["tasks"]["rules"]),
+        (&json!([]), &json!([]))
+    );
+    assert_eq!(
+        (&state["models"]["lend"], &state["models"]["borrow"]),
+        (&json!([]), &json!([]))
+    );
+    let state = laptop.state().await;
+    assert_eq!(names(&state), ["Sam", "desktop"]);
+    assert_eq!(state["people"][1]["password"], "same");
+    assert_eq!(
+        new.act("add-word", with(&proof, json!({"name": "Secret"})))
+            .await
+            .0,
+        200
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

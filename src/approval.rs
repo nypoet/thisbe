@@ -22,9 +22,9 @@ const FORMAT: u32 = 1;
 
 /// What this machine stores to check approvals. The password itself is never stored.
 ///
-/// Only [`Owner::public_key`] may be shared: together with the salt it would let someone guess at the
-/// password on their own computer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Other people only get [`Owner::public_key`]: together with the salt it would let someone guess at the
+/// password on their own computer. The person's own computers get all of it, to use the same password.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Owner {
     format: u32,
     salt: String,
@@ -173,6 +173,14 @@ fn sealing_cipher(secret: &[u8; 32]) -> Result<Aes256Gcm> {
 }
 
 impl Approver {
+    /// A key that no password leads to, for a computer that has none yet. Returns its public half too.
+    pub(crate) fn temporary() -> Result<(String, Self)> {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *seed).context("could not get random data from the system")?;
+        let key = SigningKey::from_bytes(&seed);
+        Ok((to_hex(key.verifying_key().as_bytes()), Approver(key)))
+    }
+
     /// Encrypts the approval key, so that only someone with the secret can approve.
     pub(crate) fn seal(&self, secret: &[u8; 32]) -> Result<String> {
         let mut nonce = [0u8; 12];

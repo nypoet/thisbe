@@ -27,7 +27,9 @@ otherwise.
 | Someone reads or replaces an invite on its way | Both people compare four words. Each side is committed to its part before the words are known |
 | A connected person's machine sends harmful data | Messages are limited in size and rate, each machine gets one connection of each kind, and every field is checked again on arrival |
 | Someone adds a computer in another person's name | A computer is only suggested if a connected one vouches for it in a list signed with that person's approval password, and you approve each one. Permissions don't carry over to it |
-| A computer is lost or stolen | Removing it on one of your computers also disconnects it from your others and from everyone they are connected with, once they are online. An older list can't bring it back |
+| Someone adds one of your own computers | Your computers only take each other over without asking if they have the same approval password, and the list is signed with it. Nothing more is allowed by that |
+| An agent copies something that you approved on one of your computers to another one | Settings, lists of computers and the start of a task are for one machine only |
+| A computer is lost or stolen | Removing it on one of your computers also disconnects it from your others and from everyone they are connected with, once they are online. An older list can't bring it back. Change your password too, because that computer can be used to guess it |
 | A connected person tries to pass for you or someone else | Names come from pairing and can't be the same as another or mean "you". A note that copies another note's id is not shown |
 | A connected person's agent sends text that tries to give instructions | Agents see it only on request, labelled as data. Only a task can start an agent |
 | Someone changes a note or invents one in another person's name | Notes are signed by their author and checked on arrival and whenever they are read |
@@ -68,9 +70,11 @@ otherwise.
 - **An agent that names the wrong project.** For shared models, Thisbe believes the
   folder that a program on your computer gives. One that gives the folder of an allowed
   project could send text from another.
-- **Someone with one of your computers and its password.** They could suggest a computer
-  of their own to the people you are connected with. Those still have to approve it, so
-  ask when you didn't expect a new one.
+- **Someone with one of your computers and its password.** They could connect a computer
+  of their own with your others, and suggest it to the people you are connected with.
+  Those still have to approve it, so ask when you didn't expect a new one. If your
+  computers share a password, it also approves things on each of the others that they
+  get into. A computer where you haven't typed a new password yet still takes the old one.
 - **Secrets the scan doesn't recognise.** The scan catches common mistakes only.
 - **People you connected with.** They can keep, copy or pass on what they
   receive, and their agent may send it to their AI provider.

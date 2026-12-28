@@ -324,12 +324,218 @@ fn a_renamed_computer_stays_connected_with_what_was_allowed() {
     assert!(renamed.mine);
     assert_eq!(after.tasks.rules, before.tasks.rules);
 
-    // Nobody disconnects it, and people who connect later get the new name.
+    // Nobody disconnects it, and everyone gets the new names.
     desktop.hear(&laptop).unwrap();
-    assert_eq!(desktop.names(), ["desktop"]);
+    assert_eq!(desktop.names(), ["laptop"]);
+    assert_eq!(desktop.settings().computer.as_deref(), Some("Tower"));
     sam.approve(|s| s.people.add(laptop.person("Alex")).map(drop).unwrap());
     sam.hear(&laptop).unwrap();
     assert_eq!(sam.suggested(), ["Alex (Tower)"]);
+    sam.accept(&desktop).unwrap();
+    sam.approve(|s| s.tasks.allow(Rule::free(desktop.id(), "murmur".into(), true)));
+
+    // The newest name wins, wherever it was given.
+    let old = laptop.list(true);
+    desktop.approve(|s| computers::rename(s, None, "studio").unwrap());
+    laptop.hear(&desktop).unwrap();
+    assert_eq!(laptop.names(), ["studio", "Sam"]);
+    computers::receive(
+        &desktop.store,
+        &desktop.settings().people.iter().next().unwrap().clone(),
+        &old,
+    )
+    .unwrap();
+    assert_eq!(desktop.settings().computer.as_deref(), Some("studio"));
+    laptop.approve(|_| {});
+    sam.hear(&laptop).unwrap();
+    assert_eq!(sam.names(), ["Alex", "Alex (studio)"]);
+    assert!(sam.settings().tasks.shares_freely(&desktop.id(), "murmur"));
+
+    // A name that is taken here is not used for someone else.
+    sam.approve(|s| {
+        s.people
+            .add(Machine::new("Kim").person("Alex (box)"))
+            .map(drop)
+            .unwrap()
+    });
+    laptop.approve(|s| computers::rename(s, Some("studio"), "box").unwrap());
+    sam.hear(&laptop).unwrap();
+    assert_eq!(sam.names(), ["Alex", "Alex (studio)", "Alex (box)"]);
+}
+
+/// Tells a computer everything about another one's password, as if both had been online.
+fn learn(to: &Machine, from: &Machine) {
+    let settings = to.settings();
+    let person = settings.people.with_machine(&from.id()).unwrap();
+    let changes = thisbe::notes::Message::KeyChanges(from.settings().key_changes);
+    thisbe::notes::receive(&to.store, person, changes).unwrap();
+    let owner = serde_json::to_vec(&from.store.owner().unwrap()).unwrap();
+    let home = to.project.parent().unwrap().join("home/inbox");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join(format!("{}.owner.json", from.id())), owner).unwrap();
+    to.hear(from).unwrap();
+}
+
+fn password(on: &Machine, of: &Machine) -> computers::Password {
+    let settings = on.settings();
+    let person = settings.people.with_machine(&of.id()).unwrap();
+    computers::password_of(&on.store, &settings, person).unwrap()
+}
+
+#[test]
+fn computers_can_use_the_same_password() {
+    use computers::Password;
+    let [laptop, desktop, server] = [(); 3].map(|()| Machine::new("Alex"));
+    let (sam, second) = (Machine::new("Sam"), "another long password");
+    meet(&laptop, "Alex", &sam, "Sam");
+    join_own(&laptop, "laptop", &desktop, "desktop");
+    join_own(&laptop, "laptop", &server, "server");
+    sam.hear(&laptop).unwrap();
+    sam.accept(&desktop).unwrap();
+    // Their own passwords are different keys, even if the text is the same.
+    assert_eq!(password(&desktop, &laptop), Password::Unknown);
+    learn(&desktop, &laptop);
+    assert_eq!(password(&desktop, &laptop), Password::Other);
+    laptop.store.change_password(PASSWORD, second).unwrap();
+    learn(&desktop, &laptop);
+    assert_eq!(password(&desktop, &laptop), Password::Other);
+    let (owner, approver) = desktop.store.unlock(PASSWORD).unwrap();
+    let take = |password| {
+        desktop
+            .store
+            .use_password_of(&owner, &approver, "laptop", password)
+    };
+    assert!(take("not the right one").is_err());
+    assert_eq!(desktop.names(), ["laptop"]);
+    take(second).unwrap();
+
+    // It is one person now: who is known there is known here, and the old password is gone.
+    assert_eq!(password(&desktop, &laptop), Password::Same);
+    assert_eq!(desktop.names(), ["laptop", "Sam", "server"]);
+    assert!(desktop.settings().tasks.rules.is_empty());
+    assert!(desktop.store.unlock(PASSWORD).is_err());
+    learn(&laptop, &desktop);
+    assert_eq!(password(&laptop, &desktop), Password::Same);
+    // Sam follows the change, and still takes the desktop's list.
+    let changes = thisbe::notes::Message::KeyChanges(desktop.settings().key_changes);
+    let settings = sam.settings();
+    thisbe::notes::receive(
+        &sam.store,
+        settings.people.with_machine(&desktop.id()).unwrap(),
+        changes,
+    )
+    .unwrap();
+    sam.hear(&desktop).unwrap();
+
+    // A computer that is added on one of them is connected on the others without asking.
+    let new = Machine::new("Alex");
+    laptop
+        .store
+        .unlock(second)
+        .and_then(|(owner, approver)| {
+            let person = Person {
+                mine: true,
+                ..new.person("new")
+            };
+            laptop
+                .store
+                .change(&owner, &approver, |s| computers::add_own(s, "laptop", person))
+        })
+        .unwrap();
+    learn(&desktop, &laptop);
+    assert_eq!(desktop.names(), ["laptop", "Sam", "server", "new"]);
+    // One with its own password asks first, and Sam always does.
+    learn(&server, &laptop);
+    assert_eq!(server.names(), ["laptop"]);
+    assert!(server.suggested().contains(&"new".to_owned()));
+
+    // Changed once more: the other one takes it when it is typed there, and not before.
+    let third = "a third long password";
+    desktop.store.change_password(second, third).unwrap();
+    assert!(laptop.store.unlock(third).is_err());
+    learn(&laptop, &desktop);
+    assert_eq!(
+        (password(&laptop, &desktop), password(&desktop, &laptop)),
+        (Password::Newer, Password::Older)
+    );
+    assert!(laptop.store.unlock("neither of them").is_err());
+    assert!(laptop.store.unlock(second).is_ok());
+    laptop.store.unlock(third).unwrap();
+    assert!(laptop.store.unlock(second).is_err());
+    assert_eq!(password(&laptop, &desktop), Password::Same);
+    assert_eq!(laptop.names(), ["Sam", "desktop", "server", "new"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_password_reaches_the_others_without_any_notes() {
+    use computers::Password;
+    let (laptop, desktop) = (Machine::new("Alex"), Machine::new("Alex"));
+    join_own(&laptop, "laptop", &desktop, "desktop");
+    let network = Network::Private(MemoryLookup::new());
+    for machine in [&laptop, &desktop] {
+        let (store, network) = (machine.store.clone(), network.clone());
+        tokio::spawn(daemon::run(store, network, std::future::pending()));
+    }
+    wait("the password check", || {
+        password(&desktop, &laptop) == Password::Other
+    })
+    .await;
+    let (owner, approver) = desktop.store.unlock(PASSWORD).unwrap();
+    let take = |name| desktop.store.use_password_of(&owner, &approver, name, PASSWORD);
+    assert!(take("tower").is_err());
+    take("laptop").unwrap();
+    wait("the desktop's change", || {
+        password(&laptop, &desktop) == Password::Same
+    })
+    .await;
+
+    let new = "another long password";
+    laptop.store.change_password(PASSWORD, new).unwrap();
+    wait("the new password", || {
+        password(&desktop, &laptop) == Password::Newer
+    })
+    .await;
+    desktop.store.unlock(new).unwrap();
+    wait("the same again", || password(&laptop, &desktop) == Password::Same).await;
+}
+
+#[test]
+fn what_was_approved_on_one_computer_does_not_count_on_another() {
+    let (laptop, desktop) = (Machine::new("Alex"), Machine::new("Alex"));
+    join_own(&laptop, "laptop", &desktop, "desktop");
+    learn(&desktop, &laptop);
+    let (owner, approver) = desktop.store.unlock(PASSWORD).unwrap();
+    desktop
+        .store
+        .use_password_of(&owner, &approver, "laptop", PASSWORD)
+        .unwrap();
+    desktop.settings();
+
+    // Both have the same approval key, so only the machine's id tells their files apart.
+    let settings = |machine: &Machine| machine.project.parent().unwrap().join("home/settings.json");
+    let own = std::fs::read(settings(&desktop)).unwrap();
+    std::fs::copy(settings(&laptop), settings(&desktop)).unwrap();
+    let error = desktop.store.settings().unwrap_err();
+    assert!(format!("{error:#}").contains("another computer"), "{error:#}");
+    std::fs::write(settings(&desktop), own).unwrap();
+
+    let person = laptop.settings().people.iter().next().unwrap().clone();
+    let laptops = laptop.list(true);
+    assert!(computers::receive(&laptop.store, &person, &laptops).is_err());
+
+    // A password check that doesn't fit the known key is not used.
+    let stranger = Machine::new("Kim");
+    let owner = serde_json::to_vec(&stranger.store.owner().unwrap()).unwrap();
+    let file = format!("home/inbox/{}.owner.json", desktop.id());
+    std::fs::create_dir_all(laptop.project.parent().unwrap().join("home/inbox")).unwrap();
+    std::fs::write(laptop.project.parent().unwrap().join(file), owner).unwrap();
+    let (owner, approver) = laptop.store.unlock(PASSWORD).unwrap();
+    assert!(
+        laptop
+            .store
+            .use_password_of(&owner, &approver, "desktop", PASSWORD)
+            .is_err()
+    );
 }
 
 #[test]

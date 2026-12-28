@@ -63,33 +63,68 @@ impl Store {
         );
         let settings = Settings::new(name)?;
         let (owner, approver) = Owner::create(password)?;
-        let key = Zeroizing::new(to_hex(&SecretKey::generate().to_bytes()));
+        self.save_first(&SecretKey::generate(), &owner, &approver, &settings)
+    }
+
+    /// Sets this computer up like another one of the same person, with its approval password.
+    pub(crate) fn set_up_like(
+        &self,
+        machine: &SecretKey,
+        owner: &Owner,
+        approver: &Approver,
+        settings: &Settings,
+    ) -> Result<()> {
+        let _lock = self.lock("settings")?;
+        ensure!(!self.is_set_up(), "Thisbe was set up here meanwhile");
+        self.save_first(machine, owner, approver, settings)
+    }
+
+    fn save_first(
+        &self,
+        machine: &SecretKey,
+        owner: &Owner,
+        approver: &Approver,
+        settings: &Settings,
+    ) -> Result<()> {
+        let key = Zeroizing::new(to_hex(&machine.to_bytes()));
         self.write_bytes(Path::new(MACHINE_KEY), key.as_bytes())?;
-        self.save(&owner, &approver, &settings)
+        self.save(owner, approver, settings)
     }
 
     pub fn owner(&self) -> Result<Owner> {
         Ok(self.settings_file()?.owner)
     }
 
-    /// The settings, only if they are exactly what the person approved. Computers that their owner took
-    /// away are left out.
+    /// The settings, only if they are exactly what the person approved here, with what they approved on
+    /// their other computers since: computers that were added, renamed or taken away.
     pub fn settings(&self) -> Result<Settings> {
         let mut settings = self.settings_as_saved()?;
         computers::drop_removed(self, &mut settings)?;
+        computers::catch_up(self, &mut settings)?;
         Ok(settings)
     }
 
     /// Like [`Store::settings`], but still with computers that their owner took away since.
     pub(crate) fn settings_as_saved(&self) -> Result<Settings> {
         let file = self.settings_file()?;
-        file.owner
+        let refusing = || format!("refusing to use {}", self.dir.join(SETTINGS).display());
+        let mut settings: Settings = file
+            .owner
             .open(Purpose::Settings, &file.approved)
-            .with_context(|| format!("refusing to use {}", self.dir.join(SETTINGS).display()))
+            .with_context(refusing)?;
+        let machine = self.machine_key()?.public();
+        // Settings from older versions don't say it.
+        ensure!(
+            *settings.machine.get_or_insert(machine) == machine,
+            "{}: these are the settings of another computer",
+            refusing()
+        );
+        Ok(settings)
     }
 
     pub fn save(&self, owner: &Owner, approver: &Approver, settings: &Settings) -> Result<()> {
         let mut settings = settings.clone();
+        settings.machine = Some(self.machine_key()?.public());
         settings.lists = Lists::new(&settings, approver)?;
         let approved = approver.sign(Purpose::Settings, &settings)?;
         self.write(
@@ -120,16 +155,70 @@ impl Store {
         Ok(result)
     }
 
+    /// Checks the approval password. If it was changed on another computer of the person, the new one is
+    /// taken over here once they type it.
+    pub fn unlock(&self, password: &str) -> Result<(Owner, Approver)> {
+        let owner = self.owner()?;
+        let wrong = match owner.unlock(password) {
+            Ok(approver) => return Ok((owner, approver)),
+            Err(error) => error,
+        };
+        for (new, changes) in computers::newer_passwords(self, &self.settings()?)? {
+            if let Ok(approver) = new.unlock(password) {
+                self.replace_key(&owner, &new, &approver, |settings| {
+                    settings.key_changes.extend(changes);
+                    Ok(())
+                })?;
+                return Ok((new, approver));
+            }
+        }
+        Err(wrong)
+    }
+
     /// Passkeys have to be added again afterwards, because they hold the old key.
     pub fn change_password(&self, old: &str, new: &str) -> Result<()> {
+        let (owner, approver) = self.unlock(old)?;
+        let (new_owner, new_approver) = Owner::create(new)?;
+        self.replace_key(&owner, &new_owner, &new_approver, |settings| {
+            settings.change_key(&owner, &approver, &new_owner)
+        })
+    }
+
+    /// From now on, the approval password here is that of another computer of the person. The people they
+    /// connected with there are connected here too.
+    pub fn use_password_of(
+        &self,
+        owner: &Owner,
+        approver: &Approver,
+        computer: &str,
+        password: &str,
+    ) -> Result<()> {
+        let theirs = computers::owner_of(self, &self.settings()?, computer)?;
+        let new_approver = (theirs.unlock(password))
+            .with_context(|| format!("that is not the approval password of {computer:?}"))?;
+        self.replace_key(owner, &theirs, &new_approver, |settings| {
+            settings.change_key(owner, approver, &theirs)?;
+            computers::accept_all_from_own(self, settings)
+        })
+    }
+
+    fn replace_key(
+        &self,
+        old: &Owner,
+        new: &Owner,
+        approver: &Approver,
+        edit: impl FnOnce(&mut Settings) -> Result<()>,
+    ) -> Result<()> {
         let _lock = self.lock("settings")?;
-        let owner = self.owner()?;
+        ensure!(
+            self.owner()?.public_key() == old.public_key(),
+            "the approval password changed meanwhile; try again"
+        );
         let mut settings = self.settings()?;
-        let (new_owner, approver) = Owner::create(new)?;
-        settings.change_key(&owner, old, &new_owner)?;
-        self.save(&new_owner, &approver, &settings)?;
+        edit(&mut settings)?;
+        self.save(new, approver, &settings)?;
         passkeys::remove_all(self)?;
-        notes::sign_again(self, &settings, &approver)
+        notes::sign_again(self, &settings, approver)
             .context("the password was changed, but your notes were not signed again; change it once more")
     }
 

@@ -23,7 +23,9 @@ All notable changes to this project are documented here. The format follows
   a separate copy of the project.
 - Several computers for one person. People who are connected approve a new one once,
   without another invite, and removing it on one computer disconnects it everywhere.
-  Your own computers can be renamed.
+  A new one is set up with one invite and your password, and gets your name and the
+  people you know. Your computers can all have the same password, and a new name for
+  one of them shows up everywhere.
 - Using the models on each other's own computers through Murmur. Off by default, and
   allowed by both people for each project. Projects that aren't shared can use them too,
   without others learning their names.
@@ -60,3 +62,6 @@ All notable changes to this project are documented here. The format follows
 - A line break in a request for someone's model no longer makes ordinary text look
   like a password. Passwords that contain quotes are now always recognised by the
   name of their field.
+- A new approval password now also reaches others if you have no shared notes. Until
+  then they ignored which computers you added or removed.
+- Settings and approved tasks that were copied from another computer are refused.

@@ -655,9 +655,14 @@ pub fn for_session(store: &Store, folder: &Path) -> Result<Vec<Received>> {
     let project = settings.projects.containing(folder);
     let project = project.context("this folder is not in a shared project")?;
     let owner = store.owner()?;
+    let me = store.machine_key()?.public();
     let mut all = all_received(store)?;
     let allowed = |one: &Received| {
-        if one.task.project != project.name || settings.people.with_machine(&one.from).is_none() {
+        // What was approved on another computer of the person doesn't start here.
+        if one.task.to != me
+            || one.task.project != project.name
+            || settings.people.with_machine(&one.from).is_none()
+        {
             return false;
         }
         // Checked again, so that editing the file approves nothing.
@@ -835,8 +840,11 @@ pub(crate) fn start_next(store: &Store) -> Result<Option<(Received, Level)>> {
         return Ok(None);
     }
     let owner = store.owner()?;
+    let me = store.machine_key()?.public();
     let _lock = store.lock(LOCK)?;
     let mut all = all_received(store)?;
+    // What was approved on another computer of the person doesn't start here.
+    all.retain(|one| one.task.to == me);
     all.sort_by_key(|one| one.received_at);
     let allowed = |one: &Received| -> Option<(Level, bool)> {
         settings.people.with_machine(&one.from)?;

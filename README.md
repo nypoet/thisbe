@@ -157,13 +157,16 @@ nothing while it works; leave it running.
 
 ### Several computers
 
-To add another computer of yours, set up Thisbe there. Then choose "Add a computer"
-under Settings, "People and computers", on one of them, use the invite on the other one, and compare the words.
+On a computer that you use Thisbe on, open Settings, "People and computers", and choose
+"Add a computer". Install and run Thisbe on the new one, click "I use Thisbe on another
+computer" there, and paste the invite. Compare the words and type your password.
 
-People you are connected with then see that you added a computer, and connect to it
-after approving it once. On the new computer, you do the same for them. No more
-invites are needed.
+The new computer then has the same name and password, and is connected with everyone
+you know. They see that you added it, and connect to it after approving it once.
 
+- **One password.** If you change it, type the new one once on each of your other
+  computers. Until then the old one still works there. A computer that was set up with
+  its own password can take over the one of another under "Your computers".
 - **Permissions are for one computer.** Sharing freely, tasks and models are allowed
   for each computer separately, also between your own.
 - **Removing one is enough.** If you remove a computer on one of yours, the others and
@@ -171,8 +174,8 @@ invites are needed.
   They have to be online to learn about it.
 - **Who learns what.** People you are connected with learn the names of your computers.
   Only your own computers learn who else you are connected with.
-- **Renaming.** You can change a computer's name under Settings. Computers that are
-  connected already keep the name they know, so rename it there too if you like.
+- **Renaming.** You can change the name of each of your computers on any of them. The
+  others, and the people you know, use the new name once they are online.
 
 ### Sharing freely
 
@@ -330,11 +333,12 @@ because open ones keep using the old version's tools.
 | `thisbe stop` | Stops sharing until you run `thisbe start` |
 | `thisbe people remove "Sam"` | Stops sharing with someone |
 | `thisbe invite --own "laptop"` | Adds another computer of yours; the name is for this one |
+| `thisbe join --own "desktop" INVITE` | Uses that invite, also on a computer where Thisbe isn't set up yet |
 | `thisbe models use Sam ~/code/project` | Lets a project that you don't share use Sam's models |
-| `thisbe people rename "desktop"` | Changes what this computer is called; `--of "laptop"` renames another one of yours here |
+| `thisbe people rename "desktop"` | Changes what this computer is called; `--of "laptop"` renames another one of yours |
 | `thisbe people accept` | Connects computers that you or others added |
 | `thisbe relay https://relay.example.com` | Uses your own iroh relay |
-| `thisbe password` | Changes your approval password |
+| `thisbe password` | Changes your approval password; `--of "laptop"` uses the one of that computer of yours here |
 
 ## How it works
 

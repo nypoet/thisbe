@@ -382,8 +382,10 @@ fn a_new_password_keeps_the_settings_and_proves_the_change() {
     let old = s.store.owner().unwrap();
     let mut settings = s.store.settings().unwrap();
     let (new, approver) = Owner::create("a brand new password").unwrap();
-    assert!(settings.change_key(&old, "wrong password here", &new).is_err());
-    settings.change_key(&old, PASSWORD, &new).unwrap();
+    assert!(old.unlock("wrong password here").is_err());
+    settings
+        .change_key(&old, &old.unlock(PASSWORD).unwrap(), &new)
+        .unwrap();
     s.store.save(&new, &approver, &settings).unwrap();
 
     assert!(s.store.owner().unwrap().unlock(PASSWORD).is_err());

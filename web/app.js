@@ -152,7 +152,16 @@ function welcomePage() {
       if (new_password !== again) throw new Error("The passwords don’t match.");
       stayUnlocked(await act("set-up", { name, new_password }));
       return () => go("notes");
-    })];
+    }, button("I use Thisbe on another computer", joinAsNew))];
+}
+
+/** Sets this computer up like another one of the same person. */
+function joinAsNew() {
+  show("Set up like your other computer",
+    h("p", {}, "This computer gets the same name and password, and connects with the people you know. On your other computer, open Settings, “People and computers”, and click “Add a computer”."),
+    quiet("Sharing models, and sending notes and tasks without asking, stay off here until you allow them."),
+    form([...field("text", "The invite from your other computer"),
+      ...field("computer", "What to call this computer", { placeholder: "laptop", maxlength: 30 })], "Connect", (values) => startMeeting(values, "set-up-like"), cancel()));
 }
 
 /** What adding Thisbe to an agent did, or what went wrong. */
@@ -823,25 +832,28 @@ dialog.addEventListener("close", () => {
   dialog.replaceChildren();
   if (meeting) act("meeting-end", meeting).catch(() => {});
   meeting = null;
+  typed = null;
 });
 
 // Connecting with someone
 
 /** The ticket of the connection that is being made in this tab. */
 let meeting = null;
+/** The password typed for a new computer, until it is set up. */
+let typed = null;
 
 /** Connects with someone, or with another computer of the person here. */
 function connectOwn(joining) {
   show(joining ? "Connect this computer to your others" : "Add a computer of yours",
-    h("p", {}, joining ? "Make the invite on your other computer, under Settings, “Add a computer”." : "Set up Thisbe on the other computer first. Then use the invite there, under Settings, “Your computers”."),
+    h("p", {}, joining ? "Make the invite on your other computer, under Settings, “Add a computer”." : "Install Thisbe on the other computer and run it. You then use the invite there."),
     quiet("Your computers tell each other who you are connected with. Those people learn the names of your computers, and connect to a new one after approving it once."),
     form([joining ? field("text", "The invite from your other computer") : [],
       field("computer", "What to call this computer", { value: state.computer ?? "", placeholder: "laptop", maxlength: 30 }),
       approval()], joining ? "Connect" : "Make an invite", startMeeting, cancel()));
 }
 
-async function startMeeting(values) {
-  const started = await act("meet", values);
+async function startMeeting(values, action = "meet") {
+  const started = await act(action, values);
   // The person may have closed the dialog meanwhile.
   if (!dialog.open) { act("meeting-end", started).catch(() => {}); return undefined; }
   meeting = started;
@@ -879,7 +891,7 @@ const stages = {
   finishing: () => ["Almost done", [quiet("Waiting for the other side to compare the words too.")]],
   waiting: ({ invite }) => [invite.startsWith("thisbeown") ? "Use this invite on your other computer" : "Send this invite to one person", [
     h("p", { class: "text exact" }, h("code", {}, invite.startsWith("thisbeown") ? invite : `thisbe join ${invite}`)),
-    h("p", {}, invite.startsWith("thisbeown") ? "Paste it in the Thisbe page there under Settings, “Your computers”, “Use an invite”."
+    h("p", {}, invite.startsWith("thisbeown") ? "Run Thisbe there, click “I use Thisbe on another computer” and paste it. If Thisbe is already set up there, paste it under Settings, “Your computers”, “Use an invite”."
       : "They run it in a terminal, or paste it in their Thisbe page under Settings, “Use an invite”."),
     quiet("It works once, for 10 minutes, while this stays open."),
     h("div", { class: "actions" }, button("Copy", (event) => {
@@ -891,6 +903,13 @@ const stages = {
     h("p", {}, "If the words differ, someone may be in the middle."),
     h("div", { class: "actions" }, [[true, "They are the same", "main"], [false, "They differ"]].map(([same, label, kind]) =>
       button(label, () => act("meeting-answer", { ...meeting, same }).catch(() => {}), kind)))]],
+  password: ({ name, tries }) => [`Type the password of your ${name}`, [
+    h("p", {}, "From now on it is also the password of this computer."),
+    tries > 0 && h("p", { class: "error", role: "alert" }, "That was not the right password."),
+    form(field("new_password", "Approval password", { type: "password" }), "Set up this computer", async ({ new_password }) => {
+      typed = new_password;
+      await act("meeting-password", { ...meeting, new_password });
+    }, cancel())]],
   done: ({ name }) => [`Connected with ${name}`, [
     h("p", {}, "You now see what each other’s agents are doing in shared projects."),
     h("div", { class: "actions" }, button("Done", () => dialog.close(), "main"))]],
@@ -909,10 +928,16 @@ async function follow(ticket) {
       now = { stage: "failed", error: error.message };
     }
     if (meeting !== ticket) return;
-    if (now.stage !== last) {
-      last = now.stage;
+    // The same step can come again, after a wrong password.
+    if (JSON.stringify(now) !== last) {
+      last = JSON.stringify(now);
       show(...stages[now.stage](now));
-      if (now.stage === "done") refresh();
+      if (now.stage === "done") {
+        // They just typed it, and the next steps need it too.
+        if (typed) await act("unlock", { password: typed }).then(stayUnlocked, () => {});
+        typed = null;
+        refresh();
+      }
       if (now.stage === "done" || now.stage === "failed") return;
     }
     await new Promise((resolve) => { setTimeout(resolve, 700); });
@@ -1107,7 +1132,7 @@ function personSettings(name) {
 
 /** Without a person it is this computer. */
 const rename = (person, name) => button("Rename", () => confirm(`Rename “${name}”`,
-  "This changes the name on this computer. Computers that are connected already keep the name they know, and what you allowed stays the same.",
+  "Your other computers, and the people you know, see the new name once they are online. What you allowed stays the same.",
   "Rename", "rename-computer", { person }, field("name", "New name", { value: name, maxlength: 30 })));
 
 function peopleSettings() {
@@ -1124,6 +1149,27 @@ function peopleSettings() {
     const uses = (all) => all.some((rule) => rule.person === name);
     return [free.length ? `Notes for ${free.join(", ")} go without asking` : "You approve each note", uses(state.models.lend) && "can use your models", uses(state.models.borrow) && "you use their models"].filter(Boolean).join(" · ");
   };
+  /** One password for all of the person's computers. */
+  const passwords = () => {
+    const having = (kind) => state.people.filter((person) => person.password === kind).map((person) => person.name);
+    const [newer, other, older] = ["newer", "other", "older"].map(having);
+    return [
+      newer.length > 0 && h("div", { class: "box waiting" }, h("p", { class: "grow" }, "You changed your password on ", h("b", {}, newer.join(", ")), ". Type the new one here once."),
+        button("Type it", () => show("Type your new password", h("p", {}, "It then replaces the old one on this computer.", state.passkeys.length > 0 && " Your fingerprints and security keys have to be added again."),
+          form(passwordField(), "Continue", async (values) => {
+            stayUnlocked(await act("unlock", values));
+            return () => dialog.close();
+          }, cancel())), "main")),
+      other.length > 0 && h("div", { class: "box waiting" }, h("p", { class: "grow" }, "This computer has its own password. You can use the same one everywhere."),
+        other.map((name) => button(`Use the password of ${name}`, () => show(`Use the password of ${name} here`,
+          h("p", {}, "It replaces the password of this computer, which then also connects with everyone you are connected with there.", state.passkeys.length > 0 && " Your fingerprints and security keys have to be added again."),
+          quiet("Someone who learns the password and gets into one of your computers could then approve things on each of them that they get into."),
+          form([...field("password", "Current password of this computer", { type: "password" }), ...field("new_password", `Password of ${name}`, { type: "password" })], "Use it here", async (values) => {
+            await act("use-password", { ...values, person: name });
+            return () => { lock(); dialog.close(); };
+          }, cancel()))))),
+      older.length > 0 && quiet(`${older.join(", ")} still ${older.length === 1 ? "uses" : "use"} your old password. Type the new one there once.`)];
+  };
   const open = (person) => h("li", { class: "open" }, h("a", { href: `#settings/person/${encodeURIComponent(person.name)}` }, h("b", {}, person.name), quiet(about(person))));
   return [h("section", {},
     h("div", { class: "heading" }, h("h2", {}, "People"),
@@ -1133,7 +1179,7 @@ function peopleSettings() {
     h("div", { class: "heading" }, h("h2", {}, "Your computers"),
       h("div", { class: "actions" }, button("Use an invite", () => connectOwn(true)), button("Add a computer", () => connectOwn(false)))),
     rows([state.computer && row(state.computer, quiet("This computer"), rename("", state.computer)), ...people(true).map(open)].filter(Boolean), "Only this one."),
-    waiting(true))];
+    passwords(), waiting(true))];
 }
 
 const projectSettings = () => [h("section", {},

@@ -17,7 +17,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::approval::Signed;
+use crate::approval::{Owner, Signed};
 use crate::computers::{self, Lists};
 use crate::inbox::{self, MAX_SESSIONS, ReceivedStatus};
 use crate::models::lend::{Lender, Working, keep_working};
@@ -66,6 +66,9 @@ struct Outgoing {
     /// The person's other computers.
     #[serde(skip_serializing_if = "Option::is_none")]
     computers: Option<Signed>,
+    /// For the person's own computers, so that they can have the same approval password.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<Owner>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +81,8 @@ struct IncomingMessage {
     models: Vec<Offer>,
     #[serde(default)]
     computers: Option<Signed>,
+    #[serde(default)]
+    owner: Option<Owner>,
 }
 
 /// What may be sent right now, and to whom.
@@ -98,6 +103,7 @@ pub(crate) struct Current {
     tasks: Vec<(EndpointId, tasks::Message)>,
     key_changes: Vec<KeyChange>,
     lists: Option<Lists>,
+    owner: Option<Owner>,
     relay: Option<RelayUrl>,
     notes_repo: Option<String>,
 }
@@ -249,8 +255,8 @@ fn look(
     tidy: bool,
     working: BTreeSet<String>,
 ) -> (Check, Result<Option<Current>>) {
-    let read = || -> Result<_> { Ok((store.settings()?, sessions::reports(store)?)) };
-    let (settings, reports) = match read() {
+    let read = || -> Result<_> { Ok((store.owner()?, store.settings()?, sessions::reports(store)?)) };
+    let (owner, settings, reports) = match read() {
         Ok(read) => read,
         Err(error) => return (None, Err(error)),
     };
@@ -292,6 +298,7 @@ fn look(
         notes: notes.clone(),
         key_changes: settings.key_changes,
         lists: settings.lists,
+        owner: Some(owner),
         relay: settings.relay,
         notes_repo: settings.notes_repo,
     };
@@ -391,9 +398,12 @@ async fn send_to(
     let mut pause = Duration::from_secs(5);
     while is_connected(&current, &machine) {
         if protocol == NOTES_PROTOCOL {
-            // No need for a connection until there is something to send.
+            // No need for a connection until there is something to send. A new approval key is, even without
+            // notes: the lists of computers are signed with it.
             let ready = |c: &Arc<Current>| {
-                c.notes.iter().any(|note| note.is_for(&machine)) || c.people.with_machine(&machine).is_none()
+                !c.key_changes.is_empty()
+                    || c.notes.iter().any(|note| note.is_for(&machine))
+                    || c.people.with_machine(&machine).is_none()
             };
             if current.wait_for(ready).await.is_err() {
                 return;
@@ -440,6 +450,7 @@ async fn send_updates(
             sessions: now.sessions.clone(),
             models: models::offers(&now.models, machine, now.paused, &now.working),
             computers: now.lists.as_ref().map(|lists| lists.for_person(person).clone()),
+            owner: now.owner.clone().filter(|_| person.mine),
         };
         while serde_json::to_vec(&message)?.len() > MAX_MESSAGE {
             message.sessions.pop();
@@ -631,6 +642,11 @@ async fn receive_updates(
                     && let Err(error) = computers::receive(&store, &person, list)
                 {
                     eprintln!("Ignored a list of computers from {:?}: {error:#}", person.name);
+                }
+                if person.mine
+                    && let Some(owner) = &message.owner
+                {
+                    computers::receive_owner(&store, &person, owner)?;
                 }
                 inbox::save(
                     &store,

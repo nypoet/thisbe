@@ -7,8 +7,8 @@ use anyhow::{Context, Result, ensure};
 use iroh::{EndpointId, RelayUrl};
 use serde::{Deserialize, Serialize};
 
-use crate::approval::{Owner, Purpose, Signed};
-use crate::computers::Lists;
+use crate::approval::{Approver, Owner, Purpose, Signed};
+use crate::computers::{Lists, Named};
 use crate::models::{self, ModelSettings};
 use crate::projects::Projects;
 use crate::scan::{Allowed, PrivateWords};
@@ -17,6 +17,10 @@ use crate::tasks::TaskSettings;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    /// The machine they are for. Several computers of one person can have the same approval password, and
+    /// what was approved on one doesn't count on another.
+    #[serde(default)]
+    pub machine: Option<EndpointId>,
     /// The name other people see.
     pub person: String,
     pub projects: Projects,
@@ -35,6 +39,9 @@ pub struct Settings {
     /// What this computer is called among the person's own ones.
     #[serde(default)]
     pub computer: Option<String>,
+    /// When each of the person's computers got its name, so that the newest one wins everywhere.
+    #[serde(default)]
+    pub names: Vec<Named>,
     /// The person's own computers that were taken away.
     #[serde(default)]
     pub removed: Vec<EndpointId>,
@@ -55,6 +62,7 @@ pub struct KeyChange {
 impl Settings {
     pub fn new(person: &str) -> Result<Self> {
         Ok(Settings {
+            machine: None,
             person: clean_line("your name", person, 40)?,
             projects: Projects::default(),
             allowed: Allowed::new()?,
@@ -65,6 +73,7 @@ impl Settings {
             tasks: TaskSettings::default(),
             models: ModelSettings::default(),
             computer: None,
+            names: Vec::new(),
             removed: Vec::new(),
             lists: None,
             key_changes: Vec::new(),
@@ -138,10 +147,8 @@ impl Settings {
     }
 
     /// Records the change from one approval key to the next.
-    pub fn change_key(&mut self, old: &Owner, old_password: &str, new: &Owner) -> Result<()> {
-        let new_key = old
-            .unlock(old_password)?
-            .sign(Purpose::KeyChange, &new.public_key())?;
+    pub fn change_key(&mut self, old: &Owner, approver: &Approver, new: &Owner) -> Result<()> {
+        let new_key = approver.sign(Purpose::KeyChange, &new.public_key())?;
         self.key_changes.push(KeyChange {
             old_key: old.public_key().to_owned(),
             new_key,

@@ -697,6 +697,21 @@ pub(crate) fn keys_of(store: &Store, person: &Person) -> Result<Vec<String>> {
     (0..=changes.len()).map(known).collect()
 }
 
+/// The changes that lead from one approval key to the newest one of someone, if any do.
+pub(crate) fn key_changes_since(store: &Store, person: &Person, key: &str) -> Result<Vec<KeyChange>> {
+    let file = received_folder(&person.machine).join(KEYS);
+    let changes: Vec<KeyChange> = store.read(&file)?.unwrap_or_default();
+    let mut key = key.to_owned();
+    let mut found = Vec::new();
+    for change in changes {
+        if change.old_key == key {
+            key = open_signed(&key, Purpose::KeyChange, &change.new_key)?;
+            found.push(change);
+        }
+    }
+    Ok(found)
+}
+
 /// The person's approval key today, starting from the one they had when we paired.
 fn current_key(person: &Person, changes: &[KeyChange]) -> Result<String> {
     ensure!(changes.len() <= MAX_KEY_CHANGES, "too many key changes");

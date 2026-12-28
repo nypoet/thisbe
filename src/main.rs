@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
-use iroh::RelayUrl;
+use iroh::{RelayUrl, SecretKey};
 use thisbe::approval::{Approver, MIN_PASSWORD_CHARS, Owner};
 use thisbe::computers;
 use thisbe::connect::{Known, Way};
@@ -126,7 +126,11 @@ enum Commands {
         text: String,
     },
     /// Change your approval password
-    Password,
+    Password {
+        /// Use the password of this other computer of yours here, instead of a new one
+        #[arg(long, value_name = "COMPUTER")]
+        of: Option<String>,
+    },
     /// Use your own iroh relay, or "public" for iroh's public ones
     Relay { address: String },
     /// Connect an agent on this machine to Thisbe
@@ -391,7 +395,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             change(&store, &format!("Call {which} {name:?}?"), |s| {
                 computers::rename(s, of.as_deref(), &name)
             })?;
-            say!("Renamed here. Computers that are connected already keep the name they know.");
+            say!("Renamed. Your other computers, and the people you know, see it once they are online.");
         }
         Commands::People(PeopleCommand::Remove { name }) => {
             change(&store, &format!("Stop sharing with {name:?}?"), |s| {
@@ -483,12 +487,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
             })?;
             say!("Allowed.");
         }
-        Commands::Password => {
-            let old = ask("Current approval password: ")?;
-            store.owner()?.unlock(&old)?;
+        Commands::Password { of } => {
             let had_passkeys = !passkeys::all(&store)?.is_empty();
-            store.change_password(&old, &ask_new_password()?)?;
-            say!("Changed.");
+            let old = ask("Current approval password of this computer: ")?;
+            let (owner, approver) = store.unlock(&old)?;
+            if let Some(other) = of {
+                let theirs = ask(&format!("Approval password of {other}: "))?;
+                store.use_password_of(&owner, &approver, &other, &theirs)?;
+                say!("From now on, that password is also for this computer.");
+            } else {
+                store.change_password(&old, &ask_new_password()?)?;
+                say!(
+                    "Changed. Your other computers with the same password take the new one once you type it there."
+                );
+            }
             if had_passkeys {
                 say!("Add your fingerprint or security key again in the web page.");
             }
@@ -549,9 +561,7 @@ fn change(store: &Store, question: &str, edit: impl FnOnce(&mut Settings) -> Res
 }
 
 fn unlock(store: &Store) -> Result<(Owner, Approver)> {
-    let owner = store.owner()?;
-    let approver = owner.unlock(&ask("Approval password: ")?)?;
-    Ok((owner, approver))
+    store.unlock(&ask("Approval password: ")?)
 }
 
 fn ask_new_password() -> Result<Zeroizing<String>> {
@@ -602,6 +612,33 @@ impl Meet for AskPerson<'_> {
         })
         .await?
     }
+
+    async fn unlock(&self, name: &str, owner: &Owner) -> Result<Approver> {
+        let (name, owner) = (name.to_owned(), owner.clone());
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..5 {
+                match owner.unlock(&ask(&format!("Approval password of {name}: "))?) {
+                    Ok(approver) => return Ok(approver),
+                    Err(error) => say!("{error:#}"),
+                }
+            }
+            bail!("the password was wrong too often; make a new invite")
+        })
+        .await?
+    }
+}
+
+/// Sets this computer up like another one of the same person, with the same name and password.
+fn set_up_like(store: &Store, invite: Invite, computer: &str) -> Result<()> {
+    say!("Connecting…");
+    let machine = SecretKey::generate();
+    let network = Network::Public { relay: None };
+    let person = AskPerson { own: Some(computer) };
+    let joined = pairing::join_as_new(&network, invite, computer, machine.clone(), &person);
+    let joined = async_runtime()?.block_on(joined)?;
+    let name = computers::set_up(store, &machine, computer, joined)?;
+    say!("Set up like {name:?}, with the same name and password. Run `thisbe start` if you have not yet.");
+    Ok(())
 }
 
 fn pair(store: &Store, invite: Option<Invite>, own: Option<&str>) -> Result<()> {
@@ -617,6 +654,12 @@ fn pair(store: &Store, invite: Option<Invite>, own: Option<&str>) -> Result<()> 
             None => "this invite is for another computer of yours; add --own and a name for this one",
         }
     );
+    if let (false, Some(computer)) = (store.is_set_up(), own) {
+        let invite = invite.context(
+            "Thisbe is not set up here yet; make the invite on your other computer and use it on this one",
+        )?;
+        return set_up_like(store, invite, computer);
+    }
     let settings = store.settings()?;
     say!("The person you connect with will see the status of every project you share:");
     settings
@@ -626,6 +669,7 @@ fn pair(store: &Store, invite: Option<Invite>, own: Option<&str>) -> Result<()> 
     say_if_empty(settings.projects.iter(), "  (none yet)");
     let (owner, approver) = unlock(store)?;
     let me = Me::new(&settings.person, own, &owner, &approver, store.machine_key()?)?;
+    let me = me.with_welcome(computers::welcome(&settings, &owner, &approver)?);
 
     if invite.is_some() {
         say!("Connecting…");

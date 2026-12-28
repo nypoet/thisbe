@@ -309,6 +309,7 @@ fn everything(store: &Store) -> Result<Value> {
         people.push(json!({
             "name": person.name,
             "mine": person.mine,
+            "password": person.mine.then(|| computers::password_of(store, &settings, person)).transpose()?,
             "via": person.via.and_then(|via| settings.people.with_machine(&via)).map(|via| &via.name),
             "machine": person.machine.fmt_short().to_string(),
             "last_seen": latest.last_seen,
@@ -600,8 +601,7 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
     let store = &page.store;
     let with_password = || -> Result<(Owner, Arc<Approver>)> {
         let password = input.password.as_ref();
-        let owner = store.owner()?;
-        let approver = owner.unlock(password.context("the approval password is missing")?)?;
+        let (owner, approver) = store.unlock(password.context("the approval password is missing")?)?;
         Ok((owner, Arc::new(approver)))
     };
     let unlock = || -> Result<(Owner, Arc<Approver>)> {
@@ -659,6 +659,27 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             let owner = store.owner()?;
             let approver = Arc::new(owner.unlock(password)?);
             return keep_unlocked(page, owner, approver);
+        }
+        // Another computer of theirs already knows the person, so this one is set up like it.
+        "set-up-like" => {
+            ensure!(!store.is_set_up(), "Thisbe is already set up here");
+            let invite = Invite::parse(&input.text)?;
+            ensure!(
+                invite.is_own(),
+                "this invite is from someone else; make one on your other computer with Add a computer"
+            );
+            let computer = computers::clean_name(&input.computer)?;
+            let ticket = random()?;
+            let (store, network) = (store.clone(), page.network.clone());
+            *page.meeting() = Some(Meeting::start_new(store, network, invite, computer, &ticket));
+            return Ok(json!({"ticket": ticket}));
+        }
+        "use-password" => {
+            let theirs = input.new_password.as_ref();
+            let theirs = theirs.context("the password of your other computer is missing")?;
+            let (owner, approver) = unlock()?;
+            store.use_password_of(&owner, &approver, &input.person, theirs)?;
+            page.unlocked().clear();
         }
         "connect-agent" => {
             let agent = Known::ALL.into_iter().find(|agent| agent.id() == input.id);
@@ -748,13 +769,17 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             *page.meeting() = Some(new);
             return Ok(json!({"ticket": ticket}));
         }
-        "meeting" | "meeting-answer" | "meeting-end" => {
+        "meeting" | "meeting-answer" | "meeting-password" | "meeting-end" => {
             let mut meeting = page.meeting();
             let current = meeting.as_ref().context("nobody is being connected")?;
             current.check(&input.ticket)?;
             match action {
                 "meeting" => return current.stage(),
                 "meeting-answer" => current.answer(input.same)?,
+                "meeting-password" => {
+                    let password = input.new_password.context("the password is missing")?;
+                    current.password(password)?;
+                }
                 _ => *meeting = None,
             }
         }
