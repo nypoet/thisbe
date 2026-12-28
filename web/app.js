@@ -66,6 +66,7 @@ async function refresh() {
   }
   if (unlocked && performance.now() > unlocked.until) lock();
   render();
+  if (dialog.open) dialog.querySelector('[data-model-picker]')?.refreshModels();
 }
 
 /** Draws a part again only if it changed, so that selected text, focus and typed passwords survive. */
@@ -1029,41 +1030,90 @@ const byProject = (person, all) => Map.groupBy(all.filter((one) => one.person ==
 const PRIVATE = "*";
 const plural = (count, one, more) => (count === 1 ? `1 ${one}` : `${count} ${more}`);
 
-async function lendModels(person, rule, project) {
+// Keep the existing inputs (including edits, focus and password) across discovery updates.
+// An absent saved grant remains removable. A new model always requires a choice.
+function modelPicker(title, saved, discover) {
+  const choices = h("div");
+  const info = h("p", { role: "status" });
+  const retry = button("Refresh models", () => picker.refreshModels(true));
+  const picker = h("fieldset", { "data-model-picker": true }, h("legend", {}, title), choices, info, retry);
+  const inputs = new Map();
+  function add(name) {
+    const row = tick("models", name, saved.includes(name), name);
+    row.append(h("span"));
+    choices.append(row);
+    inputs.set(name, row);
+  }
+  saved.forEach(add);
+  info.textContent = "Checking available models…";
+  let next = 0;
+  picker.refreshModels = async (force = false) => {
+    if (retry.disabled || (!force && performance.now() < next)) return;
+    retry.disabled = true;
+    try {
+      const found = await discover();
+      if (!picker.isConnected || !dialog.open) return;
+      const names = [...new Set([...saved, ...found.keys()])].sort();
+      for (const [name, row] of inputs) {
+        if (saved.includes(name) || found.has(name)) continue;
+        row.remove();
+        inputs.delete(name);
+      }
+      for (const name of names) {
+        if (!inputs.has(name)) add(name);
+        const status = found.has(name) ? found.get(name) : "unavailable";
+        const label = inputs.get(name).lastElementChild;
+        const text = status ? ` (${status})` : "";
+        if (label.textContent !== text) label.textContent = text;
+      }
+      info.textContent = names.length ? "" : "No models found. This list refreshes automatically.";
+    } catch (error) {
+      info.textContent = sentence(error.message) + " Showing last known choices.";
+    } finally {
+      retry.disabled = false;
+      next = performance.now() + 10000;
+    }
+  };
+  return picker;
+}
+
+function lendModels(person, rule, project) {
   const title = rule ? `${person} and your models` : `Let ${person} use your models`;
-  show(title, quiet("Asking Murmur which models you have…"));
-  const { models, problem: reason } = await act("find-models", {}).catch((error) => ({ models: [], problem: error.message }));
-  // It may have been closed in the meantime.
-  if (!dialog.open || $("dialog-title").textContent !== title) return;
-  const all = [...new Set([...(rule?.models ?? []), ...models])].sort();
+  const picker = modelPicker("Models", rule?.models ?? [], async () => {
+    const { models } = await act("find-models");
+    return new Map(models.map((name) => [name, null]));
+  });
   const taken = byProject(person, state.models.lend);
   const projects = rule || project ? [rule?.project ?? project] : [...state.projects.map((project) => project.name), PRIVATE].filter((name) => !taken.has(name));
-  if (all.length === 0) return show(title, h("p", {}, reason ? sentence(reason) : "Murmur found no models on this computer. Only models that run on the same computer as Thisbe can be shared. For models on another computer of yours, set up Murmur and Thisbe there."), h("div", { class: "actions" }, cancel()));
   confirm(title, "Their agents’ requests then run on this computer without asking you. Your own work always goes first.", "Save", "lend-models", { person }, [
     h("label", { for: "lend-name" }, "Project"),
     h("select", { id: "lend-name", name: "name" }, projects.map((name) => h("option", { value: name }, name === PRIVATE ? "Projects they don’t share with me" : name))),
     projects.includes(PRIVATE) && quiet(`“Projects they don’t share with me” allows anything else ${person} works on. You see which model is used and how often, but not for what.`),
-    h("fieldset", {}, h("legend", {}, "Models"), all.map((model) => tick("models", model, rule?.models.includes(model), model))),
-    reason && h("p", { class: "error" }, sentence(reason)),
+    picker,
     number("per_day", "Most requests in a day (0 = no limit)", rule?.per_day ?? state.models.per_day, 100000),
     h("div", { class: "pair" }, ["from", "to"].map((name, index) => h("div", {}, field(name, index ? "Until hour" : "Only from hour",
       { type: "number", min: 0, max: 23, required: false, value: rule?.hours?.[index] ?? undefined, placeholder: "any" })))),
     quiet("For example from 22 until 7. Leave both empty for the whole day."),
     quiet(`Only models on this computer are listed. ${person} sees their names. Your Murmur doesn’t save what is asked, but while a model works on it, someone with this computer could read it.`)]);
+  picker.refreshModels();
 }
 
 /** Without a project, it is for a private one that isn't on the list yet. */
 function borrowModels(person, project, offers, rule, early) {
+  const picker = modelPicker("Murmur may choose these by itself", rule?.auto ?? [], () => {
+    const current = early ? offers : offersOf(person, offers[0].project);
+    return new Map(current.map((item) => [item.model, item.online === false ? "offline" : STATES[item.state]]));
+  });
   confirm(`Use ${person}’s models for ${project ?? "a private project"}`, `Text and code from this project may then go to ${person}’s computers.`, "Save", "borrow-models", { person, on: true, ...(project && { name: project }) }, [
     early && h("p", {}, `${person} hasn’t allowed this yet. Nothing is sent until they do, and then it works without asking you again.`),
     !project && [
       field("name", "Name that only you see", { maxlength: 40 }),
       field("folder", "Folder on this computer, the top of its git repository", { placeholder: "/home/you/code/project" }),
       quiet(`${person} isn’t told the name, and sees nothing else of this project. Don’t choose one with work that nobody else may read.`)],
-    h("fieldset", {}, h("legend", {}, "Murmur may choose these by itself"),
-      offers.map(({ model }) => tick("models", model, rule ? rule.auto.includes(model) : true, model))),
+    picker,
     quiet("The others are only used when you or your agent names them. You always see whose computer was used."),
     quiet(`Passwords, keys and your private words are held back, but other private things could slip through. ${person}’s Murmur doesn’t save the text, but ${person} could read it while a model works on it.`)]);
+  picker.refreshModels();
 }
 
 const today = (count) => plural(count, "request today", "requests today");
@@ -1091,7 +1141,10 @@ const isPrivate = (project) => state.models.private.some(({ name }) => name === 
 function borrowedRow(person, project, title = `${person}’s models for you`) {
   const list = offersOf(person, isPrivate(project) ? PRIVATE : project);
   const rule = state.models.borrow.find((one) => one.person === person && one.project === project);
-  const names = list.map(({ model, state: now }) => (STATES[now] ? `${model} (${STATES[now]})` : model)).join(", ");
+  const names = list.map(({ model, state: now, online }) => {
+    const why = online === false ? "offline" : STATES[now];
+    return why ? `${model} (${why})` : model;
+  }).join(", ");
   return row(title, details(names ? (rule ? names : `Not turned on. Offered: ${names}`) : rule ? `Waits until ${person} allows it` : `${person} hasn’t allowed this.`, rule && today(rule.today)),
     list.length > 0 && button(rule ? "Change" : "Turn on", () => borrowModels(person, project, list, rule), rule ? "" : "main"),
     rule && button("Stop", () => confirm(`Stop using ${person}’s models?`, "A request that is running ends at once.", "Stop", "borrow-models", { person, name: project, on: false })));

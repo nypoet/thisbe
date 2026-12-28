@@ -227,8 +227,13 @@ fn list(store: &Store, folder: Option<PathBuf>) -> Result<(String, Vec<Value>), 
         });
         let models: Vec<_> = models.collect();
         if !models.is_empty() {
+            // Local display only. Keep routing and approvals scoped to this exact computer.
+            let owner = crate::computers::group(&settings, &person)
+                .and_then(|id| settings.people.with_machine(&id))
+                .unwrap_or(&person);
             peers.push(json!({
-                "id": id, "person": person.name, "online": latest.is_online(), "models": models,
+                "id": id, "person": person.name, "owner": owner.name,
+                "online": latest.is_online(), "models": models,
             }));
         }
     }

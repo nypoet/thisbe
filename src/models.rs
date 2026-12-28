@@ -447,7 +447,7 @@ pub async fn own_models(port: u16) -> Result<BTreeSet<String>> {
                 .is_some_and(|version| version >= 1),
             "this Murmur can't keep other people's requests private yet; update it first"
         );
-        get("/v1/models").await
+        get("/v1/models?local_only=true").await
     };
     let models = timeout(Duration::from_secs(10), both).await;
     let models = models.context("Murmur takes too long to answer")??;
