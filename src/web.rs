@@ -476,13 +476,15 @@ fn shared_models(store: &Store, settings: &Settings) -> Result<Value> {
     });
     let mut offers = Vec::new();
     for person in settings.people.iter() {
-        for offer in inbox::latest(store, &person.machine)?.models {
+        let latest = inbox::latest(store, &person.machine)?;
+        let online = now().saturating_sub(latest.last_seen) < inbox::OFFLINE_SECONDS;
+        for offer in latest.models {
             // Nothing can be allowed for another project of theirs that isn't shared here.
             let shared = settings.projects.iter().any(|p| p.name == offer.project);
             if shared || offer.project == PRIVATE {
                 offers.push(
                     json!({"person": person.name, "project": offer.project, "model": offer.model,
-                    "state": offer.state}),
+                    "state": offer.state, "online": online}),
                 );
             }
         }

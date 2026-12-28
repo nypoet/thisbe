@@ -262,6 +262,7 @@ impl Pair {
         if !first.is_null() {
             assert_eq!(first["id"], "sam-o-neil");
             assert_eq!(first["person"], "Sam O’Neil");
+            assert_eq!(first["owner"], "Sam O’Neil");
         }
         first["models"].as_array().cloned().unwrap_or_default()
     }
@@ -891,6 +892,13 @@ async fn the_page_only_lends_own_models_and_needs_the_password() {
         found["models"],
         json!(["gpu/broken", "gpu/busy", "gpu/fast", "gpu/slow"])
     );
+    pair.murmur.moved.store(true, Ordering::SeqCst);
+    let (_, changed) = send("do/find-models", Some(json!({}))).await.unwrap();
+    assert_eq!(changed["models"], json!(["gpu/broken", "gpu/busy", "gpu/slow"]));
+    pair.murmur.moved.store(false, Ordering::SeqCst);
+    let (_, restored) = send("do/find-models", Some(json!({}))).await.unwrap();
+    assert_eq!(restored["models"], found["models"]);
+
     let lend = |models: Value, password: &str| {
         send(
             "do/lend-models",

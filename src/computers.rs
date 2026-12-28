@@ -226,7 +226,7 @@ fn owner_file(machine: &EndpointId) -> PathBuf {
 }
 
 /// Which person a computer belongs to: `None` for our own, or else the first one we connected with.
-fn group(settings: &Settings, person: &Person) -> Option<EndpointId> {
+pub(crate) fn group(settings: &Settings, person: &Person) -> Option<EndpointId> {
     let mut first = person;
     for _ in 0..MAX_COMPUTERS {
         if first.mine {
