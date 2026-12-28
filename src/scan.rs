@@ -177,13 +177,17 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     .collect()
 });
 
+/// A name that says that its value is a secret, such as `DB_PASSWORD`.
+const SECRET_NAME: &str = r"(?i)(?:passw(?:or)?d|passphrase|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)[\w.-]*";
+
 /// `password=...`, `API_KEY: "..."`, `the token is ...`
 static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(?:passw(?:or)?d|passphrase|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)[\w.-]*["']?(\s*(?:=>|:=|=|:)\s*|\s+is\s+)(?:"([^"]{6,})"|'([^']{6,})'|([^\s"',;]{6,}))"#,
-    )
-    .expect("built-in pattern")
+    let value = r#"["']?(\s*(?:=>|:=|=|:)\s*|\s+is\s+)(?:"([^"]{6,})"|'([^']{6,})'|([^\s"',;]{6,}))"#;
+    Regex::new(&format!("{SECRET_NAME}{value}")).expect("built-in pattern")
 });
+
+static ENDS_WITH_SECRET_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("{SECRET_NAME}$")).expect("built-in pattern"));
 
 static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:<[^>]*>|\$\{?\w+\}?|\$?\{\{[^}]*\}\}|[*x.]+)$").expect("built-in pattern")
@@ -204,6 +208,22 @@ pub(crate) fn scan_code(text: &str, allowed: &Allowed) -> Vec<Finding> {
     let mut findings = find(text, |c| is_worth_reporting(c) && is_written_out(c));
     findings.retain(|f| !allowed.contains(f));
     findings
+}
+
+/// Whether the name of a field makes its text a secret, as in `{"password": "swordfish"}`. What the text
+/// itself contains is for [`scan`] to find.
+pub(crate) fn is_named_secret(name: &str, text: &str, allowed: &Allowed) -> bool {
+    // Counted as written in JSON, where a line break takes two characters.
+    let long_enough = text.escape_debug().count() >= 6;
+    let finding = Finding {
+        kind: "password or key",
+        text: text.to_owned(),
+        span: 0..text.len(),
+    };
+    long_enough
+        && ENDS_WITH_SECRET_NAME.is_match(name)
+        && !PLACEHOLDER.is_match(text)
+        && !allowed.contains(&finding)
 }
 
 /// Whether the value itself is there, and not a name or call that stands for it.

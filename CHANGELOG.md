@@ -57,3 +57,6 @@ All notable changes to this project are documented here. The format follows
 - New summaries close only the versions of notes seen when drafting. Later edits
   stay visible, even if they arrive before approval or within the same second.
 - Clearing the topic field while editing a note now removes its explicit topic.
+- A line break in a request for someone's model no longer makes ordinary text look
+  like a password. Passwords that contain quotes are now always recognised by the
+  name of their field.

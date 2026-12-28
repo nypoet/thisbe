@@ -6,7 +6,7 @@
 use serde_json::{Map, Value};
 
 use super::Refusal;
-use crate::scan::scan_code;
+use crate::scan::{is_named_secret, scan_code};
 use crate::settings::Settings;
 
 const KEPT: [&str; 17] = [
@@ -89,11 +89,12 @@ pub(super) fn has_secret(settings: &Settings, body: &Map<String, Value>) -> bool
                 if all.keys().any(|key| bad(key)) {
                     return true;
                 }
-                // `{"password": "…"}` is only recognised together with its name.
+                // `{"password": "…"}`, or a private word in two parts, is only recognised together.
                 let pair = |(key, value): (&String, &Value)| {
-                    value
-                        .as_str()
-                        .is_some_and(|text| bad(&format!("{key:?}: {text:?}")))
+                    value.as_str().is_some_and(|text| {
+                        is_named_secret(key, text, &settings.allowed)
+                            || settings.private_words.find(&format!("{key} {text}")).is_some()
+                    })
                 };
                 if all.iter().any(pair) {
                     return true;
@@ -167,6 +168,38 @@ mod tests {
             json!({"stop": [key]}),
         ] {
             assert!(has_secret(&settings, &map(bad.clone())), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_line_break_does_not_make_a_secret() {
+        let settings = Settings::new("Alex").unwrap();
+        for fine in [
+            json!({"role": "user", "content": "It is shown until the token is reset.\n2. Next step."}),
+            json!({"password": ""}),
+            json!({"password": "<your password>"}),
+        ] {
+            let body = json!({"messages": [fine]});
+            assert!(!has_secret(&settings, &map(body.clone())), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_name_can_make_its_value_a_secret() {
+        let mut settings = Settings::new("Alex").unwrap();
+        settings.private_words.add("Acme Client").unwrap();
+        for bad in [
+            json!({"password": "swordfish"}),
+            json!({"password": "sw\"ordfish"}),
+            json!({"password": "\"swordfish\""}),
+            json!({"password": "sword\nfish"}),
+            json!({"password": "sw\nord\"fi\\sh"}),
+            json!({"password": "sword\\fish"}),
+            json!({"DB_PASSWORD": "it's a fish"}),
+            json!({"acme": "client list"}),
+        ] {
+            let body = json!({"tools": [bad]});
+            assert!(has_secret(&settings, &map(body.clone())), "{body}");
         }
     }
 }
