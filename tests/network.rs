@@ -1179,7 +1179,10 @@ fn an_omitted_topic_is_kept_and_a_cleared_topic_is_removed() {
     };
     let note = edit(Some("Feature"), None);
     edit(None, Some(&note.id));
-    assert_eq!(alex.notes().find(&note.id).unwrap().topic.as_deref(), Some("Feature"));
+    assert_eq!(
+        alex.notes().find(&note.id).unwrap().topic.as_deref(),
+        Some("Feature")
+    );
     edit(Some("  "), Some(&note.id));
     assert_eq!(alex.notes().find(&note.id).unwrap().topic, None);
 }
