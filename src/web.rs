@@ -870,9 +870,9 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             Ok(())
         })?,
         "find-models" => {
-            let port = store.settings()?.models.port();
-            let found = Handle::current().block_on(models::own_models(port))?;
-            return Ok(json!({"models": found}));
+            let settings = store.settings()?.models;
+            let found = Handle::current().block_on(models::own_models(&settings))?;
+            return Ok(json!({"models": found.models, "engine": found.engine}));
         }
         "pause-models" => models::pause(store, input.on)?,
         "lend-models" => {
@@ -881,8 +881,10 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             let old = settings.models.lent(&machine, &input.name);
             let old = old.map(|old| old.models.clone()).unwrap_or_default();
             if !input.models.is_subset(&old) {
-                // Murmur says which run on the person's own computers. No others may be shared.
-                let own = Handle::current().block_on(models::own_models(settings.models.port()))?;
+                // Only what runs on this computer may be shared.
+                let own = Handle::current()
+                    .block_on(models::own_models(&settings.models))?
+                    .models;
                 ensure!(
                     input
                         .models

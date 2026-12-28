@@ -29,7 +29,9 @@ All notable changes to this project are documented here. The format follows
 - Using the models on each other's own computers through Murmur. Off by default, and
   allowed by both people for each project. Projects that aren't shared can use them too,
   without others learning their names.
-  Your own Murmur can show who is connected and what they may use.
+  Your own Murmur can show who is connected and what they may use. The computer with the
+  models needs only Ollama, or Murmur.
+- The list of models to choose from stays up to date while it is open.
 - Sharing freely: for a person and project you choose, your agents' notes, tasks and
   reports are sent without asking each time.
 - `thisbe` without a command starts everything and opens the page, which guides

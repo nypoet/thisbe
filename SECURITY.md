@@ -63,8 +63,8 @@ otherwise.
   Lock it first, or use a fingerprint, which needs your touch every time.
 - **The owner of a model you use.** They could read the text, also from a project that
   you don't share, while their computer
-  works on it. That their Murmur doesn't save it is what it says, not something
-  Thisbe can check.
+  works on it. That their Murmur doesn't save it is what it says, and what Ollama writes
+  to its log depends on its settings. Thisbe can't check either.
 - **A connected person who closes a topic too early.** Their summary moves notes, also
   yours, out of your agents' list. Nothing is deleted, and you can open the topic again.
 - **An agent that names the wrong project.** For shared models, Thisbe believes the

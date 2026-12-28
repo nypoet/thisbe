@@ -1,21 +1,22 @@
-//! The owner's side: passes requests from other people on to this computer's Murmur.
+//! The owner's side: passes requests from other people on to this computer's Murmur or Ollama.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::pin::pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use http_body_util::BodyExt;
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, SendStream};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::time::{sleep, timeout};
 
 use super::{
-    Ask, Lend, MAX_REQUEST, Offer, PrivateRequest, Refusal, Reply, State, ask_murmur, count, own_models,
-    request, uncount, used_today,
+    Ask, Engine, Lend, MAX_REQUEST, Offer, Peer, PrivateRequest, Refusal, Reply, State, ask_local, count,
+    own_models, request, uncount, used_today,
 };
 use crate::daemon::Current;
 use crate::inbox;
@@ -28,7 +29,8 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// A model may first have to be loaded.
 const LONGEST: Duration = Duration::from_secs(15 * 60);
 const LOOK_AGAIN: Duration = Duration::from_secs(15);
-/// Murmur decides whether its owner needs the computer. This only keeps others from piling up.
+/// Murmur decides whether its owner needs the computer, and [`Turns`] does for Ollama. This only keeps
+/// others from piling up.
 const MAX_AT_ONCE: usize = 2;
 const MAX_WAITING: usize = 8;
 
@@ -40,6 +42,55 @@ pub(crate) struct Lender {
     pub current: watch::Receiver<Arc<Current>>,
     waiting: Semaphore,
     running: Semaphore,
+    turns: Turns,
+}
+
+/// Who may use Ollama, which works on requests in the order they come. The owner's other computers go first:
+/// they end what someone else asked, who has to wait until none of them needs it.
+#[derive(Clone, Default)]
+struct Turns(Arc<Mutex<Vec<Arc<Turn>>>>);
+
+struct Turn {
+    mine: bool,
+    ended: Notify,
+}
+
+/// Dropping it gives the turn back.
+struct Taken {
+    all: Turns,
+    turn: Arc<Turn>,
+}
+
+impl Turns {
+    fn lock(&self) -> MutexGuard<'_, Vec<Arc<Turn>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(&self, mine: bool) -> Option<Taken> {
+        let mut turns = self.lock();
+        if !mine && !turns.is_empty() {
+            return None;
+        }
+        for other in turns.iter().filter(|other| !other.mine) {
+            // Kept until it is waited for.
+            other.ended.notify_one();
+        }
+        let turn = Arc::new(Turn {
+            mine,
+            ended: Notify::new(),
+        });
+        turns.push(turn.clone());
+        Some(Taken {
+            all: self.clone(),
+            turn,
+        })
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.all.lock().retain(|turn| !Arc::ptr_eq(turn, &self.turn));
+    }
 }
 
 /// The owner's local view. Never include another person's offers, session data or machine key.
@@ -107,13 +158,16 @@ pub(crate) fn presence(store: &Store, current: &Current) -> Result<Vec<Presence>
     Ok(peers)
 }
 
-/// Asks Murmur which models work, but only while some are shared.
+/// Asks which models work, but only while some are shared.
 pub(crate) async fn keep_working(working: Working, mut current: watch::Receiver<Arc<Current>>) {
     loop {
         let models = current.borrow_and_update().models.clone();
         let found = match models.lend.is_empty() {
             true => BTreeSet::new(),
-            false => own_models(models.port()).await.unwrap_or_default(),
+            false => own_models(&models)
+                .await
+                .map(|own| own.models)
+                .unwrap_or_default(),
         };
         *working.lock().unwrap_or_else(PoisonError::into_inner) = found;
         let changed = current.wait_for(|now| now.models != models);
@@ -128,7 +182,7 @@ fn is_open_to(now: &Current, project: &String) -> bool {
     project == PRIVATE || now.projects.contains(project)
 }
 
-/// Checked again while the request is running and just before it goes to Murmur.
+/// Checked again while the request is running and just before it goes to the model.
 fn permission<'a>(
     now: &'a Current,
     machine: &EndpointId,
@@ -159,6 +213,7 @@ impl Lender {
             current,
             waiting: Semaphore::new(MAX_WAITING),
             running: Semaphore::new(MAX_AT_ONCE),
+            turns: Turns::default(),
         }
     }
 
@@ -214,32 +269,61 @@ impl Lender {
             return Ok(Err(Refusal::OwnerBusy));
         };
         // Asked right before, because another version may have been started since.
-        let port = self.current.borrow().models.port();
-        let Ok(own) = own_models(port).await else {
+        let settings = self.current.borrow().models.clone();
+        let Ok(own) = own_models(&settings).await else {
             return Ok(Err(Refusal::Unavailable));
         };
+        let port = settings.port(own.engine);
         let now = self.current.borrow().clone();
         let (person, lent) = match permission(&now, machine, ask) {
             Ok(allowed) => allowed,
             Err(reason) => return Ok(Err(reason)),
         };
-        if now.models.port() != port || !own.contains(ask.model()) {
+        if now.models.port(own.engine) != port || !own.models.contains(ask.model()) {
             return Ok(Err(Refusal::Unavailable));
         }
+        let turn = match own.engine {
+            Engine::Murmur => None,
+            Engine::Ollama => match self.turns.take(person.mine) {
+                Some(turn) => Some(turn),
+                None => return Ok(Err(Refusal::OwnerBusy)),
+            },
+        };
+        let ended = async {
+            match &turn {
+                Some(taken) => taken.turn.ended.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        let mut ended = pin!(ended);
         if !count(&self.store, true, person, &ask.project, ask.model(), lent.per_day)? {
             return Ok(Err(Refusal::LimitReached));
         }
-        let chat = PrivateRequest {
-            person: utf8_percent_encode(&person.name, NON_ALPHANUMERIC).to_string(),
-            body: serde_json::to_vec(&ask.body)?,
-            available: lent.models.intersection(&own).count(),
+        let chat = match own.engine {
+            Engine::Murmur => PrivateRequest {
+                body: serde_json::to_vec(&ask.body)?,
+                peer: Some(Peer {
+                    name: utf8_percent_encode(&person.name, NON_ALPHANUMERIC).to_string(),
+                    available: lent.models.intersection(&own.models).count(),
+                }),
+            },
+            Engine::Ollama => PrivateRequest {
+                body: serde_json::to_vec(&request::for_ollama(ask.body.clone()))?,
+                peer: None,
+            },
         };
-        let sent = ask_murmur(port, "/v1/chat/completions", Some(chat)).await;
+        let sent = tokio::select! {
+            sent = ask_local(port, "/v1/chat/completions", Some(chat)) => Some(sent),
+            () = &mut ended => None,
+        };
         let mut given = match sent {
-            Ok(given) if given.status().is_success() => given,
+            Some(Ok(given)) if given.status().is_success() => given,
             other => {
                 uncount(&self.store, person, ask)?;
-                let busy = other.is_ok_and(|given| given.status().as_u16() == 429);
+                let busy = match other {
+                    None => true,
+                    Some(sent) => sent.is_ok_and(|given| given.status().as_u16() == 429),
+                };
                 return Ok(Err(match busy {
                     true => Refusal::OwnerBusy,
                     false => Refusal::Unavailable,
@@ -247,7 +331,15 @@ impl Lender {
             }
         };
         timeout(PATIENCE, send(answer, &Reply::Answer { stream: ask.stream() })).await??;
-        while let Some(part) = given.frame().await {
+        loop {
+            let part = tokio::select! {
+                part = given.frame() => part,
+                // Without an ending, as when it is taken back.
+                () = &mut ended => bail!("the owner needs the model"),
+            };
+            let Some(part) = part else {
+                break;
+            };
             if let Ok(part) = part?.into_data() {
                 // Someone who stops reading must not keep the model.
                 timeout(PATIENCE, answer.write_all(&part)).await??;

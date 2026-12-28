@@ -1032,14 +1032,15 @@ const plural = (count, one, more) => (count === 1 ? `1 ${one}` : `${count} ${mor
 
 // Keep the existing inputs (including edits, focus and password) across discovery updates.
 // An absent saved grant remains removable. A new model always requires a choice.
-function modelPicker(title, saved, discover) {
+/** `picked` are ticked when they show up first. */
+function modelPicker(title, saved, discover, picked = saved) {
   const choices = h("div");
   const info = h("p", { role: "status" });
   const retry = button("Refresh models", () => picker.refreshModels(true));
   const picker = h("fieldset", { "data-model-picker": true }, h("legend", {}, title), choices, info, retry);
   const inputs = new Map();
   function add(name) {
-    const row = tick("models", name, saved.includes(name), name);
+    const row = tick("models", name, picked.includes(name), name);
     row.append(h("span"));
     choices.append(row);
     inputs.set(name, row);
@@ -1085,7 +1086,7 @@ function lendModels(person, rule, project) {
   });
   const taken = byProject(person, state.models.lend);
   const projects = rule || project ? [rule?.project ?? project] : [...state.projects.map((project) => project.name), PRIVATE].filter((name) => !taken.has(name));
-  confirm(title, "Their agents’ requests then run on this computer without asking you. Your own work always goes first.", "Save", "lend-models", { person }, [
+  confirm(title, "Their agents’ requests then run on this computer without asking you. Requests from your own computers go first.", "Save", "lend-models", { person }, [
     h("label", { for: "lend-name" }, "Project"),
     h("select", { id: "lend-name", name: "name" }, projects.map((name) => h("option", { value: name }, name === PRIVATE ? "Projects they don’t share with me" : name))),
     projects.includes(PRIVATE) && quiet(`“Projects they don’t share with me” allows anything else ${person} works on. You see which model is used and how often, but not for what.`),
@@ -1094,7 +1095,7 @@ function lendModels(person, rule, project) {
     h("div", { class: "pair" }, ["from", "to"].map((name, index) => h("div", {}, field(name, index ? "Until hour" : "Only from hour",
       { type: "number", min: 0, max: 23, required: false, value: rule?.hours?.[index] ?? undefined, placeholder: "any" })))),
     quiet("For example from 22 until 7. Leave both empty for the whole day."),
-    quiet(`Only models on this computer are listed. ${person} sees their names. Your Murmur doesn’t save what is asked, but while a model works on it, someone with this computer could read it.`)]);
+    quiet(`Only models on this computer are listed. ${person} sees their names. Thisbe and Murmur don’t save what is asked, but while a model works on it, someone with this computer could read it.`)]);
   picker.refreshModels();
 }
 
@@ -1103,7 +1104,7 @@ function borrowModels(person, project, offers, rule, early) {
   const picker = modelPicker("Murmur may choose these by itself", rule?.auto ?? [], () => {
     const current = early ? offers : offersOf(person, offers[0].project);
     return new Map(current.map((item) => [item.model, item.online === false ? "offline" : STATES[item.state]]));
-  });
+  }, rule ? rule.auto : offers.map(({ model }) => model));
   confirm(`Use ${person}’s models for ${project ?? "a private project"}`, `Text and code from this project may then go to ${person}’s computers.`, "Save", "borrow-models", { person, on: true, ...(project && { name: project }) }, [
     early && h("p", {}, `${person} hasn’t allowed this yet. Nothing is sent until they do, and then it works without asking you again.`),
     !project && [
@@ -1112,7 +1113,7 @@ function borrowModels(person, project, offers, rule, early) {
       quiet(`${person} isn’t told the name, and sees nothing else of this project. Don’t choose one with work that nobody else may read.`)],
     picker,
     quiet("The others are only used when you or your agent names them. You always see whose computer was used."),
-    quiet(`Passwords, keys and your private words are held back, but other private things could slip through. ${person}’s Murmur doesn’t save the text, but ${person} could read it while a model works on it.`)]);
+    quiet(`Passwords, keys and your private words are held back, but other private things could slip through. Thisbe doesn’t save the text there, but ${person} could read it while a model works on it.`)]);
   picker.refreshModels();
 }
 

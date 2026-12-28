@@ -1,7 +1,8 @@
 //! Using the models on each other's computers.
 //!
 //! A request goes from an agent's [Murmur](https://github.com/mariobx/Murmur) to the Thisbe beside it,
-//! over the encrypted connection to the other person's Thisbe, and from there to their Murmur. It takes
+//! over the encrypted connection to the other person's Thisbe, and from there to their Murmur, or to
+//! Ollama on the same computer if no Murmur is running there. It takes
 //! two permissions, both signed with an approval password and both off at first: the owner lends certain
 //! models for a project ([`Lend`]), and the asker lets that project use them ([`Borrow`]).
 //!
@@ -40,6 +41,7 @@ const LOCK: &str = "models";
 const USED: &str = "models/used.json";
 const PAUSED: &str = "models/paused";
 const MURMUR_PORT: u16 = 11435;
+const OLLAMA_PORT: u16 = 11434;
 const KEEP_DAYS: i64 = 30;
 pub const REQUESTS_PER_DAY: usize = 200;
 const MAX_MODELS: usize = 50;
@@ -65,6 +67,9 @@ pub struct ModelSettings {
     /// Where this computer's own Murmur listens, if not at the usual port.
     #[serde(default)]
     pub murmur_port: Option<u16>,
+    /// The same for Ollama. Always on this computer itself.
+    #[serde(default)]
+    pub ollama_port: Option<u16>,
 }
 
 /// Someone may use these models of this computer's owner, for one project or, as [`PRIVATE`](crate::projects::PRIVATE), for any that
@@ -141,8 +146,11 @@ impl ModelSettings {
             .retain(|project| borrow.iter().any(|one| one.project == project.name));
     }
 
-    pub(crate) fn port(&self) -> u16 {
-        self.murmur_port.unwrap_or(MURMUR_PORT)
+    fn port(&self, engine: Engine) -> u16 {
+        match engine {
+            Engine::Murmur => self.murmur_port.unwrap_or(MURMUR_PORT),
+            Engine::Ollama => self.ollama_port.unwrap_or(OLLAMA_PORT),
+        }
     }
 }
 
@@ -395,19 +403,38 @@ impl Ask {
     }
 }
 
-// This computer's Murmur
+// This computer's own models
+
+/// The program that runs them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    Murmur,
+    Ollama,
+}
+
+pub struct Own {
+    pub engine: Engine,
+    pub models: BTreeSet<String>,
+}
 
 struct PrivateRequest {
     body: Vec<u8>,
-    person: String,
+    /// Only for Murmur, which shows them to the owner.
+    peer: Option<Peer>,
+}
+
+struct Peer {
+    name: String,
     available: usize,
 }
 
-/// Sends one request to a program on this computer. Dropping the answer cancels it.
-async fn ask_murmur(port: u16, path: &str, body: Option<PrivateRequest>) -> Result<Response<Incoming>> {
+/// Sends one request to a program on this computer. Dropping the answer cancels it. There is no proxy, and
+/// nothing is sent again or to where an answer points.
+async fn ask_local(port: u16, path: &str, body: Option<PrivateRequest>) -> Result<Response<Incoming>> {
     let connect = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
     let stream = timeout(Duration::from_secs(3), connect).await?;
-    let stream = stream.context("Murmur is not running on this computer")?;
+    let stream = stream.context("it is not running on this computer")?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
     // Ends by itself as soon as the answer is read or dropped.
     tokio::spawn(connection);
@@ -416,29 +443,76 @@ async fn ask_murmur(port: u16, path: &str, body: Option<PrivateRequest>) -> Resu
         .header("host", format!("127.0.0.1:{port}"));
     let request = match body {
         None => request.body(Full::default()),
-        Some(chat) => request
-            .method("POST")
-            .header("content-type", "application/json")
-            .header("x-murmur-private", "1")
-            .header("x-murmur-peer", chat.person)
-            // Only this computer's own models can be lent. Counts are for its local Swarm display.
-            .header("x-murmur-peer-nodes", "1")
-            .header("x-murmur-peer-models", chat.available)
-            .body(Full::new(Bytes::from(chat.body))),
+        Some(chat) => {
+            let request = request.method("POST").header("content-type", "application/json");
+            let request = match chat.peer {
+                None => request,
+                Some(peer) => request
+                    .header("x-murmur-private", "1")
+                    .header("x-murmur-peer", peer.name)
+                    // Only this computer's own models can be lent. Counts are for its local Swarm display.
+                    .header("x-murmur-peer-nodes", "1")
+                    .header("x-murmur-peer-models", peer.available),
+            };
+            request.body(Full::new(Bytes::from(chat.body)))
+        }
     };
     Ok(sender.send_request(request?).await?)
 }
 
-/// The models on this person's own computers that work now. A Murmur that might save what others ask, or
-/// doesn't say where a model runs, offers none.
-pub async fn own_models(port: u16) -> Result<BTreeSet<String>> {
-    let get = async |path: &str| -> Result<Value> {
-        let answer = ask_murmur(port, path, None).await?;
-        ensure!(answer.status().is_success(), "Murmur did not answer as expected");
-        let body = Limited::new(answer, MAX_REQUEST).collect().await;
-        let body = body.map_err(|_| anyhow!("Murmur did not answer as expected"))?;
-        serde_json::from_slice(&body.to_bytes()).context("Murmur did not answer as expected")
+/// The models on this computer that work now. If Murmur is running, it knows them all, also Ollama's, and
+/// when the owner needs the computer. So Ollama is only asked without it, and no model is there twice.
+pub async fn own_models(settings: &ModelSettings) -> Result<Own> {
+    let port = settings.port(Engine::Murmur);
+    let connect = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+    let murmur = timeout(Duration::from_secs(3), connect).await;
+    let engine = match murmur.context("Murmur takes too long to answer")? {
+        Ok(_) => Engine::Murmur,
+        Err(_) => Engine::Ollama,
     };
+    let port = settings.port(engine);
+    let mut models = match engine {
+        Engine::Murmur => murmur_models(port).await?,
+        Engine::Ollama => ollama_models(port).await?,
+    };
+    models.retain(|name| check_name(name).is_ok());
+    Ok(Own { engine, models })
+}
+
+async fn get_json(port: u16, path: &str) -> Result<Value> {
+    let answer = ask_local(port, path, None).await?;
+    ensure!(answer.status().is_success(), "it did not answer as expected");
+    let body = Limited::new(answer, MAX_REQUEST).collect().await;
+    let body = body.map_err(|_| anyhow!("it did not answer as expected"))?;
+    serde_json::from_slice(&body.to_bytes()).context("it did not answer as expected")
+}
+
+/// What Ollama runs on this computer itself, and can chat.
+async fn ollama_models(port: u16) -> Result<BTreeSet<String>> {
+    let answer = timeout(Duration::from_secs(10), get_json(port, "/api/tags")).await;
+    let answer = answer.context("Ollama takes too long to answer")?;
+    let answer = answer.context("neither Murmur nor Ollama can be used on this computer")?;
+    let models = answer["models"].as_array().context("Ollama listed no models")?;
+    let own = models.iter().filter(|model| {
+        let empty =
+            |field: &str| model[field].as_str().is_none_or(str::is_empty) && !model[field].is_object();
+        let chats = |all: &Vec<Value>| all.iter().any(|one| one == "completion");
+        // Older versions don't say what a model can do.
+        empty("remote_host") && empty("remote_model") && model["capabilities"].as_array().is_none_or(chats)
+    });
+    let names = own.filter_map(|model| model["name"].as_str());
+    Ok(names.filter(|name| !is_hosted(name)).map(Into::into).collect())
+}
+
+/// Ollama also lists models that run at its company, under these names.
+fn is_hosted(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(":cloud") || name.ends_with("-cloud") || name.contains("-cloud:")
+}
+
+/// A Murmur that might save what others ask, or doesn't say where a model runs, offers none.
+async fn murmur_models(port: u16) -> Result<BTreeSet<String>> {
+    let get = async |path: &str| get_json(port, path).await.context("Murmur can't be used");
     let both = async {
         let health = get("/health").await?;
         ensure!(
@@ -454,10 +528,7 @@ pub async fn own_models(port: u16) -> Result<BTreeSet<String>> {
     let models = models["data"].as_array().context("Murmur listed no models")?;
     let own = models.iter().filter(|model| model["place"] == "own");
     let names = own.filter_map(|model| model["id"].as_str());
-    Ok(names
-        .filter(|name| check_name(name).is_ok())
-        .map(Into::into)
-        .collect())
+    Ok(names.map(Into::into).collect())
 }
 
 /// Forgets everything about a person or project that is removed, so that it can't come back by itself.
@@ -471,6 +542,16 @@ pub(crate) fn forget(settings: &mut Settings, gone: impl Fn(&EndpointId, &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_models_are_known_by_name() {
+        for name in ["big:cloud", "Big:Cloud", "gpt-oss:120b-cloud", "big-cloud:latest"] {
+            assert!(is_hosted(name), "{name}");
+        }
+        for name in ["qwen3:8b", "cloudy:7b", "someone/cloud-7b:q8_0"] {
+            assert!(!is_hosted(name), "{name}");
+        }
+    }
 
     #[test]
     fn hours_can_go_past_midnight() {

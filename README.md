@@ -258,12 +258,15 @@ the background with everything allowed always waits for you.
 
 ### Models
 
-People can use the models on each other's own computers through
-[Murmur](https://github.com/mariobx/Murmur), which has to support it. Everything is
+People can use the models on each other's own computers. The computer with the models
+needs only Thisbe and [Ollama](https://ollama.com). If
+[Murmur](https://github.com/mariobx/Murmur) runs there, Thisbe asks that instead, also for
+its other local models. The one who asks needs Murmur. Everything is
 off until both of you open the other person under Settings and allow it, for each project:
 
 - **The owner** ticks which models someone may use, with a daily limit and, if you
-  like, certain hours. Their own work goes first, and "Pause sharing" or
+  like, certain hours. Requests from their own computers go first and end those of
+  others. With Ollama, Thisbe can't see what programs ask it directly. "Pause sharing" or
   `thisbe models pause` ends every use at once.
 - **The asker** lets a project use them, and ticks which ones Murmur may choose by
   itself. The others have to be named. Text and code from that project may then go to
@@ -277,8 +280,14 @@ don't use this for work that nobody else may see.
 
 Requests with a password, key or private word in them are not sent. Neither side's
 Thisbe saves the text, only daily counts, and the owner's Murmur gets nothing unless
-it says that it doesn't save it either. Only models on your own computers can be
-shared: Thisbe never offers hosted ones, subscriptions or keys.
+it says that it doesn't save it either. What Ollama writes to its own log is up to its
+settings. Only models on your own computers can be
+shared: Thisbe never offers hosted ones, such as Ollama's cloud models, subscriptions or keys.
+
+**Long requests with Ollama.** Ollama gives a model little room on small graphics cards, for
+example 4,096 tokens, and silently drops what doesn't fit, so answers can be wrong. On the
+computer with the models, set `OLLAMA_CONTEXT_LENGTH` to a higher number, such as 16384, and
+restart Ollama. It needs more graphics memory.
 
 Programs on this computer find the service through `models.json` in Thisbe's folder.
 The owner's local Murmur can read `GET /v1/lending` with that service's key.

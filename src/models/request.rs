@@ -1,6 +1,6 @@
 //! What a request to a shared model may contain.
 //!
-//! Both sides build it anew from a fixed list, so nothing unexpected reaches the owner's Murmur, such as
+//! Both sides build it anew from a fixed list, so nothing unexpected reaches the owner's models, such as
 //! an address it would fetch.
 
 use serde_json::{Map, Value};
@@ -52,6 +52,16 @@ pub(super) fn clean(body: Map<String, Value>) -> Result<Map<String, Value>, Refu
         true => Ok(body),
         false => Err(Refusal::NotSupported),
     }
+}
+
+/// The same request in the words that Ollama knows. It ignores others without saying so.
+pub(super) fn for_ollama(mut body: Map<String, Value>) -> Map<String, Value> {
+    let template = body.remove("chat_template_kwargs");
+    let off = template.is_some_and(|template| template["enable_thinking"] == false);
+    if body.remove("no_think").is_some_and(|no| no == true) || off {
+        body.insert("reasoning_effort".into(), "none".into());
+    }
+    body
 }
 
 fn keep(mut all: Map<String, Value>, names: &[&str]) -> Map<String, Value> {
@@ -169,6 +179,26 @@ mod tests {
         ] {
             assert!(has_secret(&settings, &map(bad.clone())), "{bad}");
         }
+    }
+
+    #[test]
+    fn ollama_is_told_not_to_think_in_its_own_words() {
+        let sent = |extra: Value| {
+            let mut body = map(json!({"model": "m", "seed": 1}));
+            body.extend(map(extra));
+            Value::Object(for_ollama(body))
+        };
+        let plain = json!({"model": "m", "seed": 1});
+        let off = json!({"model": "m", "seed": 1, "reasoning_effort": "none"});
+        assert_eq!(sent(json!({"no_think": true})), off);
+        assert_eq!(
+            sent(json!({"chat_template_kwargs": {"enable_thinking": false}})),
+            off
+        );
+        assert_eq!(
+            sent(json!({"no_think": false, "chat_template_kwargs": {"x": 1}})),
+            plain
+        );
     }
 
     #[test]

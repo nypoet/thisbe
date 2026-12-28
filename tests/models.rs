@@ -25,6 +25,8 @@ use thisbe::store::Store;
 use thisbe::{daemon, inbox, web};
 
 const PASSWORD: &str = "correct horse battery";
+/// Nothing listens there, so a test never reaches a real program.
+const NOTHING: u16 = 1;
 const PARTS: [&str; 3] = ["data: one\n\n", "data: two\n\n", "data: [DONE]\n\n"];
 
 /// Acts like the parts of Murmur that Thisbe uses, and remembers what it was asked.
@@ -119,6 +121,82 @@ impl Murmur {
     }
 }
 
+/// Acts like Ollama, with models that may be shared and some that may not.
+#[derive(Default)]
+struct Ollama {
+    port: u16,
+    asked: Mutex<Vec<(HeaderMap, Value)>>,
+    open: Arc<AtomicUsize>,
+    /// Requests that arrived where an answer pointed.
+    redirected: AtomicUsize,
+}
+
+struct Running(Arc<AtomicUsize>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Ollama {
+    async fn start() -> Arc<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ollama = Arc::new(Ollama {
+            port: listener.local_addr().unwrap().port(),
+            ..Ollama::default()
+        });
+        let chats = json!(["completion", "tools"]);
+        let models = json!({"models": [
+            {"name": "fast:7b", "capabilities": chats}, {"name": "slow:7b", "capabilities": chats},
+            {"name": "old-version:7b"}, {"name": "broken:7b"}, {"name": "elsewhere:7b"},
+            {"name": "embeds:1b", "capabilities": ["embedding"]},
+            {"name": "big:cloud"}, {"name": "big:120b-cloud"},
+            {"name": "renamed:7b", "remote_host": "https://ollama.example", "capabilities": chats},
+            {"name": "renamed:8b", "remote_model": "big"},
+        ]});
+        let elsewhere = |State(ollama): State<Arc<Ollama>>| async move {
+            ollama.redirected.fetch_add(1, Ordering::SeqCst);
+            "data: from elsewhere"
+        };
+        let router = Router::new()
+            .route("/api/tags", get(|| async { Json(models) }))
+            .route("/v1/chat/completions", post(Self::chat))
+            .route("/elsewhere", get(elsewhere).post(elsewhere))
+            .with_state(ollama.clone());
+        tokio::spawn(axum::serve(listener, router).into_future());
+        ollama
+    }
+
+    async fn chat(
+        State(ollama): State<Arc<Ollama>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        ollama.asked.lock().unwrap().push((headers, body.clone()));
+        match body["model"].as_str().unwrap() {
+            "broken:7b" => (StatusCode::INTERNAL_SERVER_ERROR, "/home/owner broke").into_response(),
+            "elsewhere:7b" => (StatusCode::TEMPORARY_REDIRECT, [("location", "/elsewhere")]).into_response(),
+            "slow:7b" => {
+                ollama.open.fetch_add(1, Ordering::SeqCst);
+                let running = Running(ollama.open.clone());
+                let parts = futures_util::stream::unfold((0, running), |(n, running)| async move {
+                    if n > 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    Some((Ok::<_, std::io::Error>(Bytes::from(PARTS[0])), (n + 1, running)))
+                });
+                Body::from_stream(parts).into_response()
+            }
+            _ => PARTS.concat().into_response(),
+        }
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
 struct Machine {
     _temp: tempfile::TempDir,
     store: Store,
@@ -184,6 +262,7 @@ struct Pair {
     asker: Machine,
     owner: Machine,
     murmur: Arc<Murmur>,
+    network: Network,
     client: reqwest::Client,
 }
 
@@ -197,6 +276,7 @@ impl Pair {
                 let person = Person::new(name.into(), other.id(), String::new());
                 s.people.add(person).unwrap();
                 s.models.murmur_port = Some(murmur.port);
+                s.models.ollama_port = Some(NOTHING);
             });
         }
         let network = Network::Private(MemoryLookup::new());
@@ -211,6 +291,7 @@ impl Pair {
             asker,
             owner,
             murmur,
+            network,
             client: {
                 // Not used, because nothing here is encrypted, but it wants one.
                 #[allow(deprecated)]
@@ -282,10 +363,39 @@ impl Pair {
         Some(serde_json::from_slice(&response.bytes().await.unwrap()).unwrap())
     }
 
+    /// The owner has only Ollama, and lends these models to the asker.
+    async fn with_ollama(models: &[&str]) -> (Self, Arc<Ollama>) {
+        let (pair, ollama) = (Self::new().await, Ollama::start().await);
+        pair.owner.approve(|s| {
+            s.models.murmur_port = Some(NOTHING);
+            s.models.ollama_port = Some(ollama.port);
+        });
+        pair.owner.lend(&pair.asker, models, 0);
+        pair.asker.borrow(&pair.owner, true);
+        pair.wait("Ollama's models", async || {
+            pair.models().await.iter().any(|model| model["available"] == true)
+        })
+        .await;
+        (pair, ollama)
+    }
+
     async fn ask_in(&self, folder: Option<&Path>, model: &str, text: &str) -> reqwest::Response {
-        let access = borrow::access(&self.asker.store).unwrap().unwrap();
-        let body = json!({"model": model, "stream": true, "user": "alex",
-            "messages": [{"role": "user", "content": text}]});
+        let extra = json!({"messages": [{"role": "user", "content": text}]});
+        self.ask_from(&self.asker, folder, model, extra).await
+    }
+
+    async fn ask_from(
+        &self,
+        asker: &Machine,
+        folder: Option<&Path>,
+        model: &str,
+        extra: Value,
+    ) -> reqwest::Response {
+        let access = borrow::access(&asker.store).unwrap().unwrap();
+        let mut body = json!({"model": model, "stream": true, "user": "alex"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         let mut request = self
             .client
             .post(format!("{}/v1/peers/sam-o-neil/chat/completions", access.url))
@@ -970,4 +1080,146 @@ async fn the_page_only_lends_own_models_and_needs_the_password() {
     assert_eq!(borrows(), 1);
     assert_eq!(borrow(false, PASSWORD).await.unwrap().0, 200);
     assert_eq!(borrows(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ollama_alone_is_enough_and_gets_only_what_is_needed() {
+    let all = [
+        "fast:7b",
+        "old-version:7b",
+        "broken:7b",
+        "elsewhere:7b",
+        "embeds:1b",
+        "big:cloud",
+        "big:120b-cloud",
+        "renamed:7b",
+        "renamed:8b",
+        "fast",
+    ];
+    let (pair, ollama) = Pair::with_ollama(&all).await;
+    // Even when it was allowed by name, nothing that runs elsewhere or can't chat is offered.
+    let models = pair.models().await;
+    let ready = models.iter().filter(|model| model["available"] == true);
+    let ready: BTreeSet<_> = ready.map(|model| model["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ready,
+        BTreeSet::from(["broken:7b", "elsewhere:7b", "fast:7b", "old-version:7b"])
+    );
+    for model in [
+        "embeds:1b",
+        "big:cloud",
+        "big:120b-cloud",
+        "renamed:7b",
+        "renamed:8b",
+        "fast",
+    ] {
+        assert_eq!(pair.refused(model).await, (503, "unavailable".into()), "{model}");
+    }
+    assert_eq!(pair.refused("slow:7b").await, (403, "model_off".into()));
+    assert_eq!(ollama.asked(), 0);
+
+    let folder = pair.asker.project.clone();
+    let extra = json!({"no_think": true, "keep_alive": -1, "options": {"num_gpu": 0}, "api_key": "x",
+        "messages": [{"role": "user", "content": "a wombat question", "images": ["x"]}]});
+    let answer = pair.ask_from(&pair.asker, Some(&folder), "fast:7b", extra).await;
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.text().await.unwrap(), PARTS.concat());
+    let (headers, body) = ollama.asked.lock().unwrap()[0].clone();
+    let expected = json!({"model": "fast:7b", "stream": true, "reasoning_effort": "none",
+        "messages": [{"role": "user", "content": "a wombat question"}]});
+    assert_eq!(body, expected);
+    // Neither who asks nor from where.
+    let names: BTreeSet<_> = headers.keys().map(|name| name.as_str()).collect();
+    assert_eq!(names, BTreeSet::from(["content-length", "content-type", "host"]));
+    assert_nowhere(&pair.owner.project.parent().unwrap().join("home"), "wombat");
+
+    // Problems are told without details, nothing is tried twice, and no redirect is followed.
+    let before = ollama.asked();
+    assert_eq!(pair.refused("broken:7b").await, (503, "unavailable".into()));
+    assert_eq!(pair.refused("elsewhere:7b").await, (503, "unavailable".into()));
+    assert_eq!(ollama.asked(), before + 2);
+    assert_eq!(ollama.redirected.load(Ordering::SeqCst), 0);
+    assert_eq!(models::used_today(&pair.owner.store).unwrap()[0].requests, 1);
+    assert_eq!(pair.murmur.asked(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_both_programs_only_murmur_is_used() {
+    let (pair, ollama) = Pair::with_ollama(&["fast:7b", "gpu/fast"]).await;
+    let ready = async |id: &str| {
+        let models = pair.models().await;
+        let mut found = models.iter().filter(|model| model["available"] == true);
+        found.next().is_some_and(|model| model["id"] == id) && found.next().is_none()
+    };
+    assert!(ready("fast:7b").await);
+    pair.owner
+        .approve(|s| s.models.murmur_port = Some(pair.murmur.port));
+    pair.wait("Murmur's models", async || ready("gpu/fast").await)
+        .await;
+    assert_eq!(pair.refused("fast:7b").await, (503, "unavailable".into()));
+    assert_eq!(pair.ask("gpu/fast", "hi").await.status(), 200);
+    assert_eq!((pair.murmur.asked(), ollama.asked()), (1, 0));
+
+    // One that might save requests is not worked around.
+    pair.murmur.not_private.store(true, Ordering::SeqCst);
+    assert_eq!(pair.refused("fast:7b").await, (503, "unavailable".into()));
+    assert_eq!((pair.murmur.asked(), ollama.asked()), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owners_other_computers_go_first() {
+    let (pair, ollama) = Pair::with_ollama(&["fast:7b", "slow:7b"]).await;
+    let laptop = Machine::new("Sam O’Neil");
+    laptop.approve(|s| {
+        s.models.ollama_port = Some(NOTHING);
+        s.models.murmur_port = Some(NOTHING);
+        let owner = Person::new("Sam O’Neil".into(), pair.owner.id(), String::new());
+        s.people.add(Person { mine: true, ..owner }).unwrap();
+    });
+    pair.owner.approve(|s| {
+        let new = Person::new("laptop".into(), laptop.id(), String::new());
+        s.people.add(Person { mine: true, ..new }).unwrap();
+    });
+    pair.owner.lend(&laptop, &["fast:7b", "slow:7b"], 0);
+    laptop.borrow(&pair.owner, true);
+    tokio::spawn(daemon::run(
+        laptop.store.clone(),
+        pair.network.clone(),
+        std::future::pending(),
+    ));
+    let hi = json!({"messages": [{"role": "user", "content": "hi"}]});
+    let mine = async |model: &str| {
+        pair.ask_from(&laptop, Some(&laptop.project), model, hi.clone())
+            .await
+    };
+    pair.wait("the laptop", async || {
+        borrow::access(&laptop.store).unwrap().is_some() && mine("fast:7b").await.status() == 200
+    })
+    .await;
+
+    // Two people can't share it, and the owner's own request ends the other one.
+    let running = || ollama.open.load(Ordering::SeqCst);
+    let mut other = pair.ask("slow:7b", "hi").await;
+    assert_eq!(other.chunk().await.unwrap().unwrap(), PARTS[0]);
+    assert_eq!(pair.refused("fast:7b").await, (429, "owner_busy".into()));
+    assert_eq!(running(), 1);
+    let mut own = mine("slow:7b").await;
+    assert_eq!(own.chunk().await.unwrap().unwrap(), PARTS[0]);
+    // It is cut off, and doesn't look complete.
+    let cut = tokio::time::timeout(Duration::from_secs(10), other.chunk())
+        .await
+        .unwrap();
+    assert!(cut.is_err(), "{cut:?}");
+    pair.wait("the end of the other one", async || running() == 1)
+        .await;
+
+    // While the owner works, others wait and the owner's own requests go on side by side.
+    assert_eq!(pair.refused("fast:7b").await, (429, "owner_busy".into()));
+    assert_eq!(mine("fast:7b").await.status(), 200);
+    assert_eq!(running(), 1);
+    drop(own);
+    pair.wait("the free model", async || {
+        pair.ask("fast:7b", "hi").await.status() == 200
+    })
+    .await;
 }
