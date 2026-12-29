@@ -576,6 +576,11 @@ pub fn draft(store: &Store, folder: &Path, new: NewTask, alone: bool) -> Result<
     let project = project.context("this folder is not in a shared project")?;
     let person = settings.people.iter().find(|person| person.name == new.to);
     let person = person.with_context(|| format!("nobody connected is called {:?}", new.to))?;
+    ensure!(
+        settings.is_shown(&person.machine, &project.name),
+        "your user doesn't share this project with {:?}; they can change that in Thisbe's settings",
+        person.name
+    );
     let content = Content::new(project.name, new.title, new.body)?;
     let reasons = content.blocked(&settings);
     ensure!(
@@ -684,6 +689,36 @@ pub fn withdraw(store: &Store, id: &str, alone: bool) -> Result<()> {
     store.write(&file(SENT, id), &sent)
 }
 
+/// Takes back what nobody started, and refuses what still waits here, where someone gets nothing of the project
+/// any more. Returns how many tasks were taken back.
+pub fn let_go(store: &Store, settings: &Settings) -> Result<usize> {
+    let _lock = store.lock(LOCK)?;
+    let mut count = 0;
+    for one in all_sent(store)? {
+        let open = matches!(one.progress, None | Some(Progress::Waiting));
+        if one.send && !one.withdrawn && open && !settings.is_shown(&one.task.to, &one.task.project) {
+            count += 1;
+            let path = file(SENT, &one.task.id);
+            store.write(
+                &path,
+                &Sent {
+                    withdrawn: true,
+                    ..one
+                },
+            )?;
+        }
+    }
+    for one in all_received(store)? {
+        if one.progress == Progress::Waiting && !settings.is_shown(&one.from, &one.task.project) {
+            let progress = Progress::Ended {
+                reason: Reason::NotTaken,
+            };
+            store.write(&file(RECEIVED, &one.task.id), &Received { progress, ..one })?;
+        }
+    }
+    Ok(count)
+}
+
 /// Deletes a draft, or the record of a task that is over.
 pub fn forget(store: &Store, id: &str) -> Result<()> {
     let _lock = store.lock(LOCK)?;
@@ -705,7 +740,7 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<(EndpointId, M
     let busy = received.iter().any(runs_alone);
     for one in &sent {
         let old = one.task.written_at + WAIT_SECONDS < now();
-        if one.withdrawn {
+        if one.withdrawn || !settings.is_shown(&one.task.to, &one.task.project) {
             // Only to a machine that has it, because an older version would take it for a new task.
             if one.progress == Some(Progress::Waiting) && !old {
                 messages.push((one.task.to, withdrawal(&one.task)));
@@ -742,7 +777,8 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<(EndpointId, M
         .collect();
     for (one, waits_for) in received.into_iter().zip(waits) {
         // Checked again, because only an approved report may leave.
-        let report = one.report_approval.filter(|signed| {
+        let shown = settings.is_shown(&one.from, &one.task.project);
+        let report = one.report_approval.filter(|_| shown).filter(|signed| {
             keys.iter().any(|key| {
                 open_signed::<Report>(key, Purpose::TaskReport, signed)
                     .is_ok_and(|report| report.task == one.task.id)
@@ -844,7 +880,8 @@ fn receive_task(
         return Ok(());
     }
     let settings = store.settings()?;
-    let taken = settings.tasks.take && settings.projects.iter().any(|p| p.name == task.project);
+    // Someone who gets nothing of the project gets the same answer as if there were none.
+    let taken = settings.tasks.take && settings.is_shown(&person.machine, &task.project);
     let progress = if taken {
         Progress::Waiting
     } else {
@@ -982,7 +1019,7 @@ pub fn for_session(store: &Store, folder: &Path) -> Result<Vec<Received>> {
         // What was approved on another computer of the person doesn't start here.
         if one.task.to != me
             || one.task.project != project.name
-            || settings.people.with_machine(&one.from).is_none()
+            || !settings.is_shown(&one.from, &project.name)
         {
             return false;
         }
@@ -1209,7 +1246,9 @@ pub(crate) fn start_next(store: &Store) -> Result<Option<(Received, Level)>> {
     all.retain(|one| one.task.to == me);
     all.sort_by_key(|one| one.received_at);
     let allowed = |one: &Received| -> Option<(Level, bool)> {
-        settings.people.with_machine(&one.from)?;
+        if !settings.is_shown(&one.from, &one.task.project) {
+            return None;
+        }
         if let Some(signed) = &one.start {
             let start: Start = owner.open(Purpose::TaskStart, signed).ok()?;
             let ours = start.level != Level::Session && start.task == seal(&one.task);

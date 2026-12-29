@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::approval::{Approver, Owner, Purpose, Signed};
 use crate::computers::{Lists, Named};
 use crate::models::{self, ModelSettings};
-use crate::projects::Projects;
+use crate::projects::{Projects, Sees};
 use crate::scan::{Allowed, PrivateWords};
 use crate::status::clean_line;
 use crate::tasks::TaskSettings;
@@ -80,7 +80,6 @@ impl Settings {
         })
     }
 
-    /// Disconnects someone. What was allowed for them must not come back if they are connected again.
     /// Whether this machine is another computer of the person at this one.
     pub fn is_mine(&self, machine: &EndpointId) -> bool {
         self.people
@@ -88,8 +87,45 @@ impl Settings {
             .is_some_and(|person| person.mine)
     }
 
+    /// Connects someone who was just met or accepted. A further computer of someone gets what the one that
+    /// vouched for it gets, and anyone else gets nothing until the person chooses it.
+    pub fn connect(&mut self, person: Person) -> Result<String> {
+        let via = person.via.and_then(|via| self.people.with_machine(&via)).cloned();
+        for project in self.projects.iter_mut() {
+            project.keep_others_out(self.people.iter());
+            if let Some(via) = via.as_ref().filter(|via| !via.mine && !person.mine) {
+                project.shares.push((person.machine, project.sees(via)));
+            }
+        }
+        self.people.add(person)
+    }
+
+    /// Whether this machine gets anything of the project.
+    pub fn is_shown(&self, machine: &EndpointId, project: &str) -> bool {
+        let person = self.people.with_machine(machine);
+        person.is_some_and(|person| self.projects.sees(person, project) != Sees::Nothing)
+    }
+
+    /// Chooses what someone gets of a project. With nothing, what was allowed for it ends too.
+    pub fn show(&mut self, project: &str, machine: EndpointId, sees: Sees) -> Result<()> {
+        ensure!(
+            self.people.with_machine(&machine).is_some(),
+            "that person is not connected"
+        );
+        (self.projects.named(project)?).show(self.people.iter(), machine, sees);
+        if sees == Sees::Nothing {
+            (self.tasks.rules).retain(|rule| rule.machine != machine || rule.project != project);
+            (self.models.lend).retain(|lent| lent.machine != machine || lent.project != project);
+        }
+        Ok(())
+    }
+
+    /// Disconnects someone. What was allowed for them must not come back if they are connected again.
     pub fn remove_person(&mut self, name: &str) -> Result<()> {
         let person = self.people.remove(name)?;
+        for project in self.projects.iter_mut() {
+            project.shares.retain(|(machine, _)| *machine != person.machine);
+        }
         if person.mine {
             self.removed.retain(|machine| *machine != person.machine);
             self.removed.push(person.machine);
@@ -101,15 +137,23 @@ impl Settings {
         Ok(())
     }
 
-    /// Shares a project. One that is private so far has to be taken off that list first, because what was
-    /// allowed for it was meant for nobody else to know about it.
+    /// Shares a project, at first only between the person's own computers. One that was only on the list for
+    /// using other people's models keeps doing that, and they still don't learn its name.
     pub fn share_project(&mut self, name: &str, folder: &Path) -> Result<()> {
         let mut projects = self.projects.clone();
-        let new = projects.add(name, folder)?;
+        let new = projects.add(name, folder)?.clone();
+        let before = self.models.private.at(&new.root).map(|old| old.name.clone());
         ensure!(
-            !(self.models.private.iter()).any(|p| p.name == new.name || p.root == new.root),
-            "this name or folder is one of your private projects that use other people's models; stop that first"
+            (self.models.private.iter()).all(|p| p.name != new.name || p.root == new.root),
+            "another folder that uses other people's models has this name already"
         );
+        if let Some(before) = before {
+            self.models.private.retain(|p| p.root != new.root);
+            let borrow = self.models.borrow.iter_mut();
+            borrow
+                .filter(|one| one.project == before)
+                .for_each(|one| one.project.clone_from(&new.name));
+        }
         self.projects = projects;
         Ok(())
     }

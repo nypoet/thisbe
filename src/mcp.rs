@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::inbox::{self, OFFLINE_SECONDS};
 use crate::notes::{self, Listed, MAX_BODY, MAX_TITLE, MAX_TOPIC, NewDraft};
+use crate::projects::Sees;
 use crate::runner::TASK_VARIABLE;
 use crate::sessions;
 use crate::status::{MAX_SUMMARY, Outcome, clean_line, prepare};
@@ -638,9 +639,19 @@ fn withdraw_task(store: &Store, arguments: &Value) -> Result<Value> {
     )
 }
 
+/// What the person decided about work that others did for them.
+const ASK_TO_MERGE: &str = "If they changed the project: review and test it, then tell your user in a few words what \
+    it does and ask before you merge it.";
+const MAY_MERGE: &str = "If they changed the project: review it yourself. Your user allows you to merge it without \
+    asking if you find nothing wrong and every test and automatic check passes. Still ask first if there are no \
+    such checks, or if it touches sign-in or security, a database or its migrations, new dependencies, the checks \
+    themselves, or deletes a lot. This doesn't allow a release or anything else.";
+
 fn list_tasks(store: &Store) -> Result<Value> {
     let settings = store.settings()?;
+    let may_merge = |project: &str| settings.projects.iter().any(|p| p.name == project && p.merge);
     let tasks = tasks::all_sent(store)?.into_iter().take(MAX_LISTED).map(|one| {
+        let done = one.progress == Some(Progress::Finished);
         json!({
             "id": notes::short(&one.task.id),
             "to": settings.people.with_machine(&one.task.to).map(|p| &p.name),
@@ -650,6 +661,7 @@ fn list_tasks(store: &Store) -> Result<Value> {
             "waits_for": one.waits_for,
             "taken_back": one.withdrawn,
             "report": one.report,
+            "before_merging": done.then(|| if may_merge(&one.task.project) { MAY_MERGE } else { ASK_TO_MERGE }),
         })
     });
     Ok(json!({"notice": NOTICE, "tasks": tasks.collect::<Vec<_>>()}))
@@ -664,6 +676,10 @@ fn team_status(store: &Store) -> Result<Value> {
         people.push(json!({
             "person": person.name,
             "your_users_own_computer": person.mine,
+            "you_can_send_tasks_in": settings.projects.iter()
+                .filter(|project| project.sees(person) != Sees::Nothing)
+                .map(|project| &project.name)
+                .collect::<Vec<_>>(),
             "online": age < OFFLINE_SECONDS,
             "last_seen_minutes_ago": (latest.last_seen > 0).then_some(age / 60),
             "sessions": latest.sessions.iter().map(|s| json!({

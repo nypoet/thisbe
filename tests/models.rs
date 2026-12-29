@@ -19,7 +19,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use thisbe::models::{self, Lend, borrow, direct};
 use thisbe::network::Network;
-use thisbe::projects::{ANY, PRIVATE};
+use thisbe::projects::{ANY, PRIVATE, Sees};
 use thisbe::settings::{Person, Settings};
 use thisbe::store::Store;
 use thisbe::{daemon, inbox, web};
@@ -221,7 +221,7 @@ impl Machine {
             store,
             project,
         };
-        machine.approve(|s| s.projects.add("murmur", &machine.project).map(drop).unwrap());
+        machine.approve(|s| s.projects.add("murmur", &machine.project).unwrap().others = Sees::Everything);
         machine
     }
 
@@ -482,7 +482,7 @@ async fn swarm_counts_only_working_models_lent_to_this_machine_for_this_project(
     let other = iroh::SecretKey::from_bytes(&[7; 32]).public();
     pair.owner.approve(|s| {
         let private = pair.owner.project.with_file_name("private");
-        s.projects.add("other", &private).unwrap();
+        s.projects.add("other", &private).unwrap().others = Sees::Everything;
         s.people
             .add(Person::new("Alex".into(), other, String::new()))
             .unwrap();
@@ -640,7 +640,7 @@ async fn nothing_leaves_without_permission_on_both_sides() {
 
     // The asker's settings are read again for every request.
     pair.asker.approve(|s| {
-        s.projects.add("other", &private).unwrap();
+        s.projects.add("other", &private).unwrap().others = Sees::Everything;
         s.models.borrow(pair.owner.id(), "murmur", None);
         s.models
             .borrow(pair.owner.id(), "other", Some(BTreeSet::default()));
@@ -859,6 +859,26 @@ async fn a_project_that_is_not_shared_can_use_models_without_being_named() {
     let asked = format!("{:?}", pair.murmur.asked.lock().unwrap());
     assert!(!asked.contains("secret"), "{asked}");
 
+    // Shared between the asker's own computers it goes on like that, because the owner gets nothing of it.
+    pair.asker
+        .approve(|s| s.share_project("secret plan", &folder).unwrap());
+    lend(&["gpu/slow"]);
+    pair.wait("the other model", async || {
+        // Today's limit still counts, which is another answer than for a model that isn't allowed.
+        refusal(ask("gpu/slow").await).await.1 == "limit_reached"
+    })
+    .await;
+    assert_nowhere(&pair.owner.project.parent().unwrap().join("home"), "secret plan");
+    // Once they may know the project, it needs a permission of its own.
+    pair.asker
+        .approve(|s| s.show("secret plan", pair.owner.id(), Sees::Tasks).unwrap());
+    assert_eq!(refusal(ask("gpu/slow").await).await, model_off);
+    pair.asker.approve(|s| {
+        s.remove_project("secret plan").unwrap();
+        use_it(s);
+    });
+    lend(&["gpu/fast"]);
+
     // Either side can end it.
     pair.asker
         .approve(|s| s.models.borrow(pair.owner.id(), "secret plan", None));
@@ -934,9 +954,18 @@ fn a_project_is_either_shared_or_private() {
     };
     assert_eq!(names(&s), ["plan"]);
     assert!(s.share_project("plan", &alex.project).is_err());
-    assert!(s.share_project("shared", &folder).is_err());
     assert!(s.share_project(PRIVATE, &folder).is_err());
     assert_eq!(s.projects.iter().count(), 1);
+
+    // Shared, it keeps using their models, and they still don't learn that it exists.
+    let mut shared = s.clone();
+    shared.share_project("shared", &folder).unwrap();
+    assert!(names(&shared).is_empty());
+    let uses = shared.models.borrow.iter().map(|one| &*one.project);
+    assert_eq!(uses.collect::<Vec<_>>(), ["shared", "shared"]);
+    for person in shared.people.iter() {
+        assert_eq!(shared.projects.sees(person, "shared"), Sees::Nothing);
+    }
 
     s.remove_person("Sam").unwrap();
     assert_eq!(names(&s), ["plan"]);
@@ -1221,7 +1250,7 @@ async fn one_permission_for_all_projects_is_only_for_own_computers() {
         s.people.add(Person { mine: true, ..owner }).unwrap();
         // The owner's computer doesn't know this one.
         s.projects.remove("murmur").unwrap();
-        s.projects.add("only here", &laptop.project).unwrap();
+        s.projects.add("only here", &laptop.project).unwrap().others = Sees::Everything;
     });
     pair.owner.approve(|s| {
         let new = Person::new("laptop".into(), laptop.id(), String::new());

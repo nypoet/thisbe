@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::approval::Signed;
 use crate::notes::{self, Content, Message, Note};
-use crate::projects::git;
+use crate::projects::{Sees, git};
 use crate::settings::{Person, Settings};
 use crate::status::is_hidden;
 use crate::store::{Store, now};
@@ -115,9 +115,14 @@ fn record_onto(
 
 /// What goes into the person's branch: each signed note, and the same text to read on a website.
 fn files(store: &Store, settings: &Settings) -> Result<Vec<(String, String)>> {
-    // Everyone who can open the repository could read them, so only what was approved for everyone.
+    // Everyone who can open the repository could read them, so only what was approved for everyone, and
+    // nothing about a project that someone connected doesn't get.
     let mut notes = notes::outgoing(store, settings)?;
-    notes.retain(notes::OutgoingNote::approved);
+    let all = |project: &str| {
+        let mut people = settings.people.iter();
+        people.all(|person| settings.projects.sees(person, project) == Sees::Everything)
+    };
+    notes.retain(|one| one.approved() && one.note().content.as_ref().is_none_or(|c| all(&c.project)));
     if notes.is_empty() {
         return Ok(Vec::new());
     }

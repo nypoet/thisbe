@@ -15,6 +15,7 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
 use crate::approval::{Approver, Owner, Purpose, Signed, open_free, open_signed, sign_freely, to_hex};
+use crate::projects::Sees;
 use crate::settings::{KeyChange, Person, Settings};
 use crate::status::{block_reasons, clean_line, is_hidden, mentions_home_folder};
 use crate::store::{Store, now};
@@ -429,7 +430,12 @@ pub fn approve(store: &Store, owner: &Owner, approver: &Approver, id: &str, draf
 /// The people who get notes about this project without asking.
 pub fn free_for<'a>(settings: &'a Settings, project: &str) -> Vec<&'a Person> {
     let free = |person: &&Person| settings.tasks.shares_freely(&person.machine, project);
-    settings.people.iter().filter(free).collect()
+    audience(settings, project).filter(free).collect()
+}
+
+/// The people who get the notes about this project that are approved.
+pub fn audience<'a>(settings: &'a Settings, project: &str) -> impl Iterator<Item = &'a Person> {
+    (settings.people.iter()).filter(move |person| settings.projects.sees(person, project) == Sees::Everything)
 }
 
 /// Shares a draft without asking with those the person allowed that for, and returns their names.
@@ -551,10 +557,11 @@ pub fn sign_again(store: &Store, settings: &Settings, approver: &Approver) -> Re
 pub struct OutgoingNote {
     note: Note,
     signed: Signed,
-    /// Whether the person approved it for everyone they are connected with.
+    /// Whether the person approved it for everyone who gets everything of the project.
     approved: bool,
-    /// If they did not: the machines that get such notes, which always include the person's own.
-    free_for: Vec<EndpointId>,
+    /// The machines that get it. If it isn't approved, only those that such notes are shared freely with, and
+    /// the person's own.
+    to: Vec<EndpointId>,
 }
 
 impl OutgoingNote {
@@ -572,7 +579,7 @@ impl OutgoingNote {
 
     pub fn is_for(&self, machine: &EndpointId) -> bool {
         // A removal says nothing, and everyone who has the note needs it.
-        self.approved || self.note.content.is_none() || self.free_for.contains(machine)
+        self.note.content.is_none() || self.to.contains(machine)
     }
 
     pub fn signed(&self) -> &Signed {
@@ -589,13 +596,15 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<OutgoingNote>>
     });
     Ok(ready
         .map(|saved| OutgoingNote {
-            free_for: match &saved.note.content {
-                Some(content) if !saved.approved => free_for(settings, &content.project)
-                    .into_iter()
-                    .chain(settings.people.iter().filter(|person| person.mine))
+            to: match &saved.note.content {
+                Some(content) => audience(settings, &content.project)
+                    .filter(|person| {
+                        let free = || settings.tasks.shares_freely(&person.machine, &content.project);
+                        saved.approved || person.mine || free()
+                    })
                     .map(|person| person.machine)
                     .collect(),
-                _ => Vec::new(),
+                None => Vec::new(),
             },
             note: saved.note,
             signed: saved.signed,

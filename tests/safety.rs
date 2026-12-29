@@ -8,6 +8,7 @@ use std::process::Command;
 
 use thisbe::approval::{Owner, Purpose, open_signed};
 use thisbe::connect;
+use thisbe::projects::Sees;
 use thisbe::scan::{Allowed, PrivateWords, scan};
 use thisbe::sessions::{self, Agent, hook};
 use thisbe::settings::Settings;
@@ -51,7 +52,7 @@ fn setup() -> Setup {
     store.set_up("Alex", PASSWORD).unwrap();
     let s = Setup { temp, store, project };
     s.approve(|settings| {
-        settings.projects.add("murmur", &s.project).unwrap();
+        settings.projects.add("murmur", &s.project).unwrap().others = Sees::Everything;
     });
     s
 }

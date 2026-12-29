@@ -190,27 +190,46 @@ function startPane() {
   return {
     from: [projects, agents, people.length, state.suggestion, added],
     make: () => [h("h1", {}, "Getting started"), h("ol", { class: "steps" },
-      step(projects.length > 0, "Share a project", projects.length ? projects.map((project) => project.name).join(", ") : "Nothing outside the projects you choose is ever sent.",
-        button(projects.length ? "Share another" : "Choose a project", shareProject, projects.length ? "" : "main")),
+      step(projects.length > 0, "Add a project", projects.length ? projects.map((project) => project.name).join(", ") : "Nothing outside the projects you choose is ever sent.",
+        button(projects.length ? "Add another" : "Choose a project", shareProject, projects.length ? "" : "main")),
       step(agents.some((agent) => agent.added), "Add Thisbe to your agents", "They can then read and write notes, and work on tasks. Use whichever agents you like.", agentList()),
       step(people.length > 0, "Connect with someone", people.length ? people.map((person) => person.name).join(", ") : "One of you makes an invite and sends it. The other one uses it.",
         button("Invite someone", () => connect(false), projects.length ? "main" : ""), button("Use an invite", () => connect(true))))],
   };
 }
 
+const SEES = [["nothing", "Nothing"], ["tasks", "Only tasks"], ["everything", "Everything"]];
+const inWords = (sees) => SEES.find(([id]) => id === sees)[1];
+/** What someone gets of a project. */
+const seesOf = (project, person) => state.projects.find(({ name }) => name === project)?.sees[person] ?? "nothing";
+const projectsFor = (person) => state.projects.map(({ name }) => name).filter((name) => seesOf(name, person) !== "nothing");
+
+/** What each person gets of a project, and what agents may do with their work. */
+const whoFields = (project) => [
+  state.people.length > 0 && h("fieldset", {}, h("legend", {}, "Who gets what"), state.people.map(({ name, mine }, index) => [
+    h("label", { for: `sees-${index}` }, name, mine && " (your computer)"),
+    h("select", { id: `sees-${index}`, name: `sees/${name}` }, SEES.map(([value, label]) => h("option", { value, selected: value === (project?.sees[name] ?? (mine ? "everything" : "nothing")) }, label)))]),
+  h("ul", { class: "quiet" }, h("li", {}, h("b", {}, "Nothing"), ": they don’t learn that the project exists."),
+    h("li", {}, h("b", {}, "Only tasks"), ": you can send each other tasks and reports. They don’t see what your agents do, or your notes."),
+    h("li", {}, h("b", {}, "Everything"), ": also a summary of what your agents do, the branch, the names of changed files, and your notes."))),
+  tick("merge", "My agents may merge what others did for me, if every check passes", Boolean(project?.merge)),
+  quiet("Otherwise they ask you each time. They still ask about risky changes, such as sign-in, databases, new dependencies or large deletions. Thisbe tells agents this rule but can’t stop one that ignores it. Protect the main branch on GitHub for that.")];
+
+const chooseWho = (project) => confirm(`Who gets what of ${project.name}`, null, "Save", "set-project", { name: project.name }, [
+  ...whoFields(project), quiet("With “Nothing”, tasks they haven’t started are taken back, and what you allowed them for this project ends. What they already received stays with them.")]);
+
 function shareProject() {
   const folder = state.suggestion ?? "";
-  confirm("Share a project", "Everyone you are connected with sees what your agents do in it: a summary, the branch and the names of changed files.",
-    "Share", "add-project", {}, [
+  confirm("Add a project", null, "Add", "add-project", {}, [
       ...field("name", "Name that others see", { maxlength: 40, value: folder.split(/[\\/]/).pop() }),
       quiet("Use the same name as the people you share it with."),
-      ...field("folder", "Folder on this computer, the top of its git repository", { value: folder, placeholder: "/home/you/code/project" })]);
+      ...field("folder", "Folder on this computer, the top of its git repository", { value: folder, placeholder: "/home/you/code/project" }), ...whoFields()]);
 }
 
 // Sharing freely
 
 /** Who gets notes about this project without asking. */
-const freeFor = (project) => state.tasks.rules.filter((rule) => rule.share && rule.person && rule.project === project).map((rule) => rule.person);
+const freeFor = (project) => state.tasks.rules.filter((rule) => rule.share && rule.person && rule.project === project && seesOf(project, rule.person) === "everything").map((rule) => rule.person);
 const tick = (name, label, checked, value) => h("label", { class: "check" }, h("input", { type: "checkbox", name, checked, value }), label);
 const FREE = "Your agents’ notes, tasks and reports go to them at once, without you reading them first. Passwords, keys and your private words are still held back, but other private things could slip through.";
 /** Whether tasks from this person that were allowed in advance start in the background. */
@@ -222,14 +241,14 @@ const WITH_KEY = "They use your API key and never your subscription, so each one
 
 const rulesFor = (person) => state.tasks.rules.filter((rule) => rule.person === person);
 /** Shared projects that nothing was allowed for yet. */
-const notYetFree = (person) => state.projects.map((project) => project.name).filter((name) => !rulesFor(person).some((rule) => rule.project === name));
+const notYetFree = (person) => projectsFor(person).filter((name) => !rulesFor(person).some((rule) => rule.project === name));
 
 function shareFreely(person, rule, project) {
   const projects = project ? [project] : notYetFree(person);
   confirm(`Share freely with ${person}`, null, "Save", "allow-tasks", { person }, [
     h("label", { for: "free-name" }, "Project"),
     h("select", { id: "free-name", name: "name" }, (rule ? [rule.project] : projects).map((name) => h("option", {}, name))),
-    tick("share", "Send without asking me", rule ? rule.share : true), quiet(FREE),
+    tick("share", "Send without asking me", rule ? rule.share : true), quiet(FREE, seesOf(rule?.project ?? projects[0], person) === "tasks" && " Here that is only tasks and reports, because they get no notes."),
     number("send_per_day", "Most tasks to send in a day (0 = no limit)", rule?.send_per_day ?? state.tasks.send_per_day, 100),
     tick("accept", "Allow their tasks without asking me", Boolean(rule?.accept)), quiet(starts(person)),
     number("accept_per_day", "Most of their tasks to allow in a day (0 = no limit)", rule?.accept?.per_day ?? state.tasks.accept_per_day, 100),
@@ -310,7 +329,7 @@ function personPane(id) {
     make: () => [h("h1", {}, person.name), byline(person.seen, person.version && `Thisbe ${person.version}`),
       person.older === "you" && h("p", {}, `Your Thisbe is older than ${person.name}’s. Update yours.`),
       person.older === "them" && h("p", {}, `${person.name}’s Thisbe is older than yours.`),
-      you ? quiet("This is what the people you are connected with see.") : h("p", {}, personLink(person.name, `What ${person.name} may do`)),
+      you ? quiet("People you give everything of a project see this.") : h("p", {}, personLink(person.name, `What ${person.name} may do`)),
       hooks.map((hook) => h("p", { class: "error" }, `${hook.agent}’s hooks fail: ${hook.problem}`)),
       person.sessions.length ? person.sessions.map((session) => sessionCard(session, person.online)) : h("p", {}, "No agent is working on a shared project."),
       notes.length > 0 && [h("h2", {}, you ? "Your notes" : `Notes from ${person.name}`), h("ul", { class: "rows" }, notes.map(noteRow))]],
@@ -549,7 +568,7 @@ function sendPane() {
   const choose = (name, label, options) => [h("label", { for: `field-${name}` }, label),
     h("select", { id: `field-${name}`, name }, options.map((option) => h("option", { selected: option === values[name] }, option)))];
   const people = state.people.map((person) => person.name);
-  const projects = state.projects.map((project) => project.name);
+  const projects = state.projects.filter(({ sees }) => Object.values(sees).some((one) => one !== "nothing")).map((project) => project.name);
   return {
     from: [people, projects],
     make: () => people.length === 0 || projects.length === 0
@@ -608,10 +627,11 @@ function draftPane(id) {
   const item = state.drafts.find((draft) => draft.id === id);
   if (!item) return null;
   const { content, agent, replaces } = item.draft;
-  const names = state.people.map((person) => person.name);
+  const names = state.people.map((person) => person.name).filter((name) => seesOf(content.project, name) === "everything");
+  const later = `anyone who later gets everything of ${content.project}`;
   // What was approved once can only be changed with an approval.
   const free = replaces && findNote(replaces)?.approved ? [] : freeFor(content.project);
-  const everyone = names.every((name) => free.includes(name));
+  const everyone = names.length > 0 && names.every((name) => free.includes(name));
   const approve = () => form([approval()], "Approve and share", async (proof) => {
     await act("approve", { id, seal: item.seal, ...proof });
     return () => go("notes");
@@ -632,8 +652,8 @@ function draftPane(id) {
         ? [h("p", { class: "error" }, `This can’t be sent: ${item.blocked.join("; ")}`), h("div", { class: "actions" }, discard)]
         : free.length > 0 ? [h("p", {}, `Share this with ${free.join(", ")}?`),
           form([], "Share", async () => { await act("share-draft", { id, seal: item.seal }); return () => go("notes"); }, discard),
-          !everyone && [h("h2", {}, "Or share it with everyone"), quiet(`Also ${names.filter((name) => !free.includes(name)).join(", ")}, and anyone you connect with later.`), approve()]]
-          : [h("p", {}, names.length ? `Share exactly this with ${names.join(", ")}, and anyone you connect with later?` : "Share exactly this with everyone you connect with?"),
+          !everyone && [h("h2", {}, "Or share it with everyone"), quiet(`Also ${names.filter((name) => !free.includes(name)).join(", ")}, and ${later}.`), approve()]]
+          : [h("p", {}, names.length ? `Share exactly this with ${names.join(", ")}, and ${later}?` : `Nobody gets notes about ${content.project} yet. Approve it for ${later}?`),
           quiet("Their agents, and the companies that run those, may read it."),
           approve(), names.length > 0 && quiet("Want to be asked less? Open the person in ", h("a", { href: "#settings/people" }, "Settings"), " and choose what can be sent without asking.")]],
   };
@@ -672,7 +692,7 @@ function writePane(kind, id) {
   return {
     from: [names],
     make: () => names.length === 0
-      ? [h("h1", {}, title), h("p", {}, "Share a project first, in ", h("a", { href: "#settings" }, "Settings"), ".")]
+      ? [h("h1", {}, title), h("p", {}, "Add a project first, in ", h("a", { href: "#settings" }, "Settings"), ".")]
       : [h("h1", {}, title), form([
         h("label", { for: "field-name" }, "Project"),
         h("select", { id: "field-name", name: "name" }, names.map((name) => h("option", { selected: name === values.name }, name))),
@@ -858,7 +878,8 @@ function confirm(title, text, label, action, input, fields = []) {
     // Empty number fields are not a number.
     const hours = Number.isNaN(from ?? NaN) && Number.isNaN(to ?? NaN) ? null : [from, to];
     if (hours?.some((hour) => Number.isNaN(hour ?? NaN))) throw new Error("Fill in both hours, or neither.");
-    await act(action, { ...input, ...values, hours });
+    const sees = Object.fromEntries(Object.entries(values).filter(([key]) => key.startsWith("sees/")).map(([key, value]) => [key.slice(5), value]));
+    await act(action, { ...input, ...values, sees, hours });
     if (action === "remove-direct") { lookedAt = -Infinity; await lookForConnections(); }
     return () => { dialog.close(); if (action === "remove-note") go("notes"); };
   }, cancel()));
@@ -902,7 +923,7 @@ async function startMeeting(values, action = "meet") {
 function acceptComputers(suggested) {
   const mine = suggested[0].mine;
   show("Connect these computers?",
-    h("p", {}, `They will see what your agents do in every project you share. ${mine ? "" : "Notes for everyone go to them too. "}You allow anything more for each computer.`),
+    h("p", {}, `${mine ? "They get everything of your projects, unless you choose less in Settings, “Projects”." : suggested[0].via_mine ? "They get nothing of your projects on this computer until you choose that in Settings, “Projects”." : `They get the same of each project as ${suggested[0].via}.`} You allow anything more for each computer.`),
     form([h("fieldset", {}, h("legend", {}, "Computers"), suggested.map((one) => [
       tick("free", one.name, true, one.id), quiet(`${one.via_mine ? `Known from your ${one.via}` : `${one.via} says it is theirs`} · Machine ${one.id.slice(0, 10)}`)])),
     quiet("They have to accept this computer too."), approval()], "Connect", async (values) => {
@@ -913,14 +934,13 @@ function acceptComputers(suggested) {
 }
 
 function connect(joining) {
-  const shared = state.projects.map((project) => project.name).join(", ");
   show(joining ? "Use an invite" : "Invite someone",
-    h("p", {}, `They will see what your agents do in every project you share${shared ? `: ${shared}` : ""}. Only connect with someone you trust.`),
+    h("p", {}, "At first they get nothing of your projects. You choose that afterwards for each one, in Settings, “Projects”. Only connect with someone you trust."),
     form([joining ? field("text", "The invite they sent you") : [],
-      state.projects.length > 0 && h("fieldset", {}, h("legend", {}, "Share freely with them"), quiet(FREE),
+      state.projects.length > 0 && h("fieldset", {}, h("legend", {}, "Or share these freely from the start"), quiet("They then get everything of what you tick. ", FREE),
         state.projects.map((project) => tick("free", project.name, false, project.name)),
         tick("accept", "Also allow their tasks for these projects without asking me"), quiet(starts()),
-        quiet("If you tick nothing, you approve each note and task yourself. You can change this later in Settings.")),
+        quiet("You can change this later in Settings.")),
       approval()], joining ? "Connect" : "Make an invite", startMeeting, cancel()));
 }
 
@@ -949,8 +969,8 @@ const stages = {
       await act("meeting-password", { ...meeting, new_password });
     }, cancel())]],
   done: ({ name }) => [`Connected with ${name}`, [
-    h("p", {}, "You now see what each other’s agents are doing in shared projects."),
-    h("div", { class: "actions" }, button("Done", () => dialog.close(), "main"))]],
+    h("p", {}, state.people.find((person) => person.name === name)?.mine ? "Your computers now show each other the projects that both have." : `Now choose what ${name} gets of each project. They do the same for you.`),
+    h("div", { class: "actions" }, button("Done", () => { dialog.close(); location.hash = "#settings/projects"; }, "main"))]],
   failed: ({ error }) => ["Not connected", [
     h("p", { class: "error" }, sentence(error)), h("div", { class: "actions" }, button("Close", () => dialog.close()))]],
 };
@@ -1052,7 +1072,7 @@ function aloneSettings() {
       now && (from.length ? `Tasks from ${from.join(", ")} start without asking you.` : "Each task still waits for your approval. To change that, open a person under “People and computers”.")),
     button(now ? "Change" : "Turn on", change),
     now && button("Turn off", () => confirm(`Agents in ${name} no longer work on their own?`, "One that waits now is told to stop.", "Turn off", "set-alone", { name, on: false })));
-  }), "Share a project first.");
+  }), "Add a project first.");
 }
 
 function taskSettings() {
@@ -1159,7 +1179,7 @@ function lendModels(person, rule, project) {
     return new Map(models.map((name) => [name, null]));
   }, undefined, `This computer has no models to share. To use ${person}’s models instead, close this and look for “${person}’s models”.`);
   const taken = byProject(person, state.models.lend);
-  const projects = rule || project ? [rule?.project ?? project] : [...state.projects.map((project) => project.name), PRIVATE].filter((name) => !taken.has(name));
+  const projects = rule || project ? [rule?.project ?? project] : [...projectsFor(person), PRIVATE].filter((name) => !taken.has(name));
   confirm(title, "Their agents’ requests then run on this computer without asking you. Requests from your own computers go first.", "Save", "lend-models", { person }, [
     h("label", { for: "lend-name" }, "Project"),
     h("select", { id: "lend-name", name: "name" }, projects.map((name) => h("option", { value: name }, projectName(name, isMine(person) ? "aren’t shared between these computers" : "they don’t share with me")))),
@@ -1185,7 +1205,7 @@ function borrowModels(person, project, offers, rule, early) {
   const any = project === ANY;
   // It may use the models already, and Thisbe only has to know the folder.
   const adding = !project && Boolean(borrowedFor(person, ANY));
-  const known = project || adding ? [] : state.models.private.map(({ name }) => name).filter((name) => !state.models.borrow.some((one) => one.person === person && one.project === name));
+  const known = project || adding ? [] : hiddenFrom(person).filter((name) => !state.models.borrow.some((one) => one.person === person && one.project === name));
   const another = !project && [
     field("name", "Name that only you see", { maxlength: 40, required: !known.length }),
     field("folder", "Folder on this computer, the top of its git repository", { placeholder: "/home/you/code/project", required: !known.length })];
@@ -1225,10 +1245,12 @@ const STATES = { ready: null, paused: "paused", unavailable: "not available now"
 const offersOf = (person, project) => state.models.offers.filter((one) => one.person === person && (one.project === project || one.project === ANY));
 const isMine = (person) => state.people.some(({ name, mine }) => name === person && mine);
 const isPrivate = (project) => state.models.private.some(({ name }) => name === project);
+/** Projects that someone doesn’t learn about. They can still use that person’s models. */
+const hiddenFrom = (person) => [...state.models.private.map(({ name }) => name), ...state.projects.map(({ name }) => name).filter((name) => seesOf(name, person) === "nothing")];
 
 /** What you use of someone's for a project. */
 function borrowedRow(person, project, title = `${person}’s models for you`) {
-  const list = offersOf(person, isPrivate(project) ? PRIVATE : project);
+  const list = offersOf(person, hiddenFrom(person).includes(project) ? PRIVATE : project);
   const rule = state.models.borrow.find((one) => one.person === person && one.project === project);
   const names = list.map(({ model, state: now, online }) => {
     const why = online === false ? "offline" : STATES[now];
@@ -1264,16 +1286,17 @@ function ownModels(person) {
 function personSettings(name) {
   const person = state.people.find((one) => one.name === name);
   if (!person) return [h("h1", {}, "Not connected"), quiet("You are not connected with this person any more.")];
-  const { borrow, private: hidden } = state.models;
+  const { borrow } = state.models;
   const forPrivate = offersOf(name, PRIVATE);
   // Projects can be chosen before the owner allows it. Nothing is sent until then.
   const likely = [...new Set(state.models.offers.filter((one) => one.person === name).map(({ model }) => model))].sort().map((model) => ({ model }));
-  const chosen = hidden.filter((project) => borrow.some((one) => one.person === name && one.project === project.name));
+  const chosen = hiddenFrom(name).filter((project) => borrow.some((one) => one.person === name && one.project === project));
   return [h("h1", {}, name),
     quiet(person.mine ? "Your own computer. " : "", "What you allow here can be changed or stopped at any time."),
     person.mine && ownModels(name),
-    state.projects.length === 0 && h("p", {}, "You don’t share a project yet. ", h("a", { href: "#settings/projects" }, "Share one"), " to start."),
-    state.projects.map(({ name: project }) => {
+    h("section", {}, h("h2", {}, "Projects"), rows(state.projects.map((project) => row(project.name, quiet(`Gets: ${inWords(project.sees[name])}`), button("Change", () => chooseWho(project)))),
+      ["You haven’t added a project yet. ", h("a", { href: "#settings/projects" }, "Add one"), " to start."])),
+    projectsFor(name).map((project) => {
       const rule = rulesFor(name).find((one) => one.project === project);
       return h("section", {}, h("h2", {}, project), h("ul", { class: "rows" },
         row("Notes and tasks", quiet(rule ? describeRule(rule) : "You approve each one before it is sent."),
@@ -1282,8 +1305,8 @@ function personSettings(name) {
         !lentFor(name, ANY) && lentRow(name, project), !borrowedFor(name, ANY) && borrowedRow(name, project)));
     }),
     !(lentFor(name, ANY) && borrowedFor(name, ANY)) && h("section", {}, h("h2", {}, "Other projects"),
-      quiet(`${state.projects.length ? `Projects you don’t share with each other. ${state.projects.map((project) => project.name).join(", ")} ${state.projects.length === 1 ? "is shared, so it has its own permission" : "are shared, so they have their own permissions"} above. ` : ""}Only for using each other’s models. A project’s name isn’t sent, and its folder can be anywhere on the computer that asks.`),
-      h("ul", { class: "rows" }, !lentFor(name, ANY) && lentRow(name, PRIVATE), !borrowedFor(name, ANY) && [chosen.map((project) => borrowedRow(name, project.name, `${name}’s models for ${project.name}`)),
+      quiet(`${state.projects.length ? `Projects that ${name} gets nothing of. ${projectsFor(name).length ? `${projectsFor(name).join(", ")} ${projectsFor(name).length === 1 ? "has its own permission" : "have their own permissions"} above. ` : ""}` : ""}Only for using each other’s models. A project’s name isn’t sent, and its folder can be anywhere on the computer that asks.`),
+      h("ul", { class: "rows" }, !lentFor(name, ANY) && lentRow(name, PRIVATE), !borrowedFor(name, ANY) && [chosen.map((project) => borrowedRow(name, project, `${name}’s models for ${project}`)),
         row(`${name}’s models for ${chosen.length ? "other projects" : "you"}`,
           quiet(forPrivate.length ? `${name} allows it for the projects you choose.` : `${name} hasn’t allowed this yet.${likely.length ? " You can already choose projects." : ""}`),
           (forPrivate.length || likely.length) > 0 && button("Choose projects", () => (forPrivate.length ? borrowModels(name, null, forPrivate) : borrowModels(name, null, likely, null, true))))])),
@@ -1347,9 +1370,10 @@ function peopleSettings() {
 }
 
 const projectSettings = () => [h("section", {},
-  h("div", { class: "heading" }, h("h2", {}, "Shared"), button("Share a project", shareProject)),
-  rows(state.projects.map((project) => row(project.name, [h("p", { class: "quiet" }, h("code", {}, project.folder)), project.missing && h("p", { class: "error" }, "This folder is gone.")],
-    button("Stop sharing", () => confirm(`Stop sharing “${project.name}”?`, "Others no longer see this project. They keep what they already received.", "Stop sharing", "remove-project", { name: project.name })))),
+  h("div", { class: "heading" }, h("h2", {}, "Your projects"), button("Add a project", shareProject)),
+  rows(state.projects.map((project) => row(project.name, [h("p", { class: "quiet" }, h("code", {}, project.folder)), project.missing && h("p", { class: "error" }, "This folder is gone."),
+    quiet(state.people.length ? state.people.map(({ name }) => `${name}: ${inWords(project.sees[name])}`).join(" · ") : "Nobody is connected yet."), project.merge && quiet("Your agents may merge what others did for you if every check passes.")],
+    button("Change", () => chooseWho(project)), button("Stop sharing", () => confirm(`Stop sharing “${project.name}”?`, "Others no longer see this project. They keep what they already received.", "Stop sharing", "remove-project", { name: project.name })))),
   "No project is shared, so nothing is sent.")),
 state.models.private.length > 0 && h("section", {}, h("h2", {}, "Private, only using someone’s models"),
   h("ul", { class: "rows" }, state.models.private.map(({ name }) => row(name, quiet("Uses the models of ",
@@ -1443,7 +1467,7 @@ function connectionSettings() {
 /** Each page with its name, what it is for, and what is on it. */
 const PAGES = {
   people: ["People and computers", "Who you are connected with, and what each of them may do.", peopleSettings],
-  projects: ["Projects", "Status, notes and tasks are only shared for these. Everyone you are connected with sees what your agents do in them.", projectSettings],
+  projects: ["Projects", "Status, notes and tasks are only shared for these. You choose what each person gets.", projectSettings],
   agents: ["Agents and tasks", "Which agents use Thisbe, and whether they work on tasks from others.", agentSettings],
   models: ["Models", "Whose models are used, and how much today.", modelSettings],
   privacy: ["Privacy and password", "What is never sent, and how you approve things.", privacySettings],

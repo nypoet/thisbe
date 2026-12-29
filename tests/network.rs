@@ -14,15 +14,18 @@ use iroh::{Endpoint, EndpointId, SecretKey};
 use serde_json::{Value, json};
 use thisbe::approval::{Approver, Owner, Purpose, Signed};
 use thisbe::inbox::{self, Latest};
+use thisbe::models::Lend;
 use thisbe::network::Network;
 use thisbe::notes::{self, All, Content, Message, NewDraft, Note};
 use thisbe::pairing::{self, Invite, Me, Meet};
+use thisbe::projects::Sees;
 use thisbe::sessions::{self, Agent, hook};
 use thisbe::settings::{Person, Settings};
 use thisbe::status::Activity;
 use thisbe::store::Store;
+use thisbe::tasks::{NewTask, Rule};
 use thisbe::version::{self, Version};
-use thisbe::{daemon, mcp, repo};
+use thisbe::{daemon, mcp, repo, tasks};
 use tokio::sync::oneshot;
 
 const PASSWORD: &str = "correct horse battery";
@@ -57,7 +60,7 @@ impl Machine {
             owner,
             approver,
         };
-        machine.approve(|s| s.projects.add("murmur", &machine.project).map(drop).unwrap());
+        machine.approve(|s| s.projects.add("murmur", &machine.project).unwrap().others = Sees::Everything);
         machine
     }
 
@@ -221,7 +224,7 @@ async fn removing_someone_or_a_project_stops_sharing_at_once() {
     alex.approve(|s| s.projects.remove("murmur").unwrap());
     sam.wait_for(alex.id(), "nothing", |l| l.sessions.is_empty())
         .await;
-    alex.approve(|s| s.projects.add("murmur", &alex.project).map(drop).unwrap());
+    alex.approve(|s| s.projects.add("murmur", &alex.project).unwrap().others = Sees::Everything);
     sam.wait_for(alex.id(), "sharing again", has_summary("First"))
         .await;
 
@@ -1639,4 +1642,162 @@ async fn only_own_computers_hear_the_address_in_the_network() {
     let online = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9"));
     assert_eq!(own.heard().contains("\"address\""), online.is_ok());
     running.stop().await;
+}
+
+impl Machine {
+    /// Another project of this machine, with a status, an approved note and a task for someone.
+    fn busy_project(&self, name: &str, to: &str) -> PathBuf {
+        let folder = self.temp.path().join(name);
+        let made = Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(&folder)
+            .status();
+        assert!(made.unwrap().success());
+        self.approve(|s| s.share_project(name, &folder).unwrap());
+        let text = |what: &str| format!("{what} in {name}");
+        sessions::set_summary(&self.store, None, "Claude Code", &folder, &text("status")).unwrap();
+        let (title, body) = (text("note"), "Some text");
+        let new = NewDraft {
+            agent: "Agent",
+            title: &title,
+            body,
+            ..NewDraft::default()
+        };
+        let id = notes::draft(&self.store, &folder, new).unwrap();
+        let (id, draft) = notes::find_draft(&self.store, &id).unwrap();
+        notes::approve(&self.store, &self.owner, &self.approver, &id, &draft).unwrap();
+        // Written while it was allowed.
+        self.show(name, to, Sees::Tasks);
+        let new = NewTask {
+            agent: "Agent",
+            to,
+            title: &text("task"),
+            body: "Do it",
+        };
+        let (id, _) = tasks::draft(&self.store, &folder, new, false).unwrap();
+        let sent = tasks::all_sent(&self.store).unwrap();
+        let seal = sent.iter().find(|one| one.task.id == id).unwrap().seal();
+        tasks::approve(&self.store, &self.approver, &id, &seal).unwrap();
+        folder
+    }
+
+    fn show(&self, project: &str, to: &str, sees: Sees) {
+        self.approve(|s| {
+            let machine = s.people.iter().find(|one| one.name == to).unwrap().machine;
+            s.show(project, machine, sees).unwrap();
+        });
+    }
+}
+
+/// Reads the messages themselves, because what must not be sent can't be judged by what the other side shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn people_only_hear_what_was_chosen_for_each_project() {
+    let (alex, network) = (Machine::new("Alex"), network());
+    let own = Listener::new(&network, SecretKey::generate()).await;
+    let friend = Listener::new(&network, SecretKey::generate()).await;
+    alex.add("Friend", friend.endpoint.id());
+    alex.approve(|s| {
+        let laptop = Person::new("laptop".into(), own.endpoint.id(), String::new());
+        s.people.add(Person { mine: true, ..laptop }).unwrap();
+    });
+    alex.busy_project("hidden-plan", "Friend");
+    let handoff = alex.busy_project("handoff", "Friend");
+    alex.approve(|s| {
+        for (project, model) in [("hidden-plan", "for-hidden:1b"), ("handoff", "for-handoff:1b")] {
+            let models = [model.to_owned()].into();
+            let machine = friend.endpoint.id();
+            let lend = Lend {
+                machine,
+                project: project.into(),
+                models,
+                per_day: 0,
+                hours: None,
+            };
+            s.models.lend(lend).unwrap();
+            s.tasks.allow(Rule::free(machine, project.into(), true));
+        }
+    });
+    alex.show("hidden-plan", "Friend", Sees::Nothing);
+    alex.summary("status in murmur");
+
+    let running = alex.run(&network);
+    for text in ["status in murmur", "task in handoff", "for-handoff:1b"] {
+        friend.wait_for(text).await;
+    }
+    for text in [
+        "status in hidden-plan",
+        "status in handoff",
+        "note in hidden-plan",
+        "note in handoff",
+    ] {
+        own.wait_for(text).await;
+    }
+    let heard = friend.heard();
+    for text in ["hidden", "status in handoff", "note in handoff"] {
+        assert!(!heard.contains(text), "{text:?} was sent: {heard}");
+    }
+
+    // Everything can be given later, and taken away again.
+    alex.show("handoff", "Friend", Sees::Everything);
+    friend.wait_for("status in handoff").await;
+    friend.wait_for("note in handoff").await;
+    alex.show("handoff", "Friend", Sees::Nothing);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let before = friend.heard().len();
+    sessions::set_summary(&alex.store, None, "Claude Code", &handoff, "later in handoff").unwrap();
+    alex.summary("later in murmur");
+    own.wait_for("later in handoff").await;
+    friend.wait_for("later in murmur").await;
+    let heard = &friend.heard()[before..];
+    assert!(!heard.contains("handoff"), "{heard}");
+    running.stop().await;
+}
+
+#[test]
+fn new_people_get_nothing_until_it_is_chosen() {
+    let alex = Machine::new("Alex");
+    let id = || SecretKey::generate().public();
+    let (sam, robin, tablet, laptop) = (id(), id(), id(), id());
+    alex.add("Sam", sam);
+    let sees =
+        |s: &Settings, who: EndpointId| s.projects.sees(s.people.with_machine(&who).unwrap(), "murmur");
+
+    // From before it could be chosen: everyone who is connected keeps what they had.
+    let mut old = serde_json::to_value(alex.store.settings().unwrap()).unwrap();
+    let project = old["projects"][0].as_object_mut().unwrap();
+    for new in ["others", "shares", "merge"] {
+        project.remove(new).unwrap();
+    }
+    let mut s: Settings = serde_json::from_value(old).unwrap();
+    assert_eq!(sees(&s, sam), Sees::Everything);
+    assert!(s.projects.iter().all(|project| !project.merge));
+
+    // Someone new gets nothing, and Sam's next computer the same as Sam. Own ones get everything.
+    s.connect(Person::new("Robin".into(), robin, String::new()))
+        .unwrap();
+    s.show("murmur", sam, Sees::Tasks).unwrap();
+    let from = |via| Person {
+        via: Some(via),
+        ..Person::new("tablet".into(), tablet, String::new())
+    };
+    s.connect(from(sam)).unwrap();
+    s.connect(Person {
+        mine: true,
+        ..Person::new("laptop".into(), laptop, String::new())
+    })
+    .unwrap();
+    let all = [sam, robin, tablet, laptop].map(|who| sees(&s, who));
+    assert_eq!(all, [Sees::Tasks, Sees::Nothing, Sees::Tasks, Sees::Everything]);
+
+    // An own computer that knows someone doesn't decide what they get here.
+    s.remove_person("tablet").unwrap();
+    s.connect(from(laptop)).unwrap();
+    assert_eq!(sees(&s, tablet), Sees::Nothing);
+
+    // With nothing, what was allowed ends too, and doesn't come back.
+    s.tasks.allow(Rule::free(sam, "murmur".into(), true));
+    s.show("murmur", sam, Sees::Nothing).unwrap();
+    s.show("murmur", sam, Sees::Everything).unwrap();
+    assert!(s.tasks.rules.is_empty());
+    assert!(s.show("murmur", id(), Sees::Everything).is_err());
 }

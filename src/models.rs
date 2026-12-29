@@ -28,7 +28,7 @@ use serde_json::{Map, Value};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use crate::projects::{ANY, Projects};
+use crate::projects::{ANY, PRIVATE, Projects, Sees};
 use crate::settings::{Person, Settings};
 use crate::status::clean_line;
 use crate::store::Store;
@@ -251,12 +251,13 @@ pub struct Offer {
 /// What this machine may use, given the models that work at the moment.
 pub(crate) fn offers(
     settings: &ModelSettings,
+    projects: &Projects,
     person: &Person,
     paused: bool,
     working: &BTreeSet<String>,
 ) -> Vec<Offer> {
     let lent = settings.lend.iter();
-    let lent = lent.filter(|one| one.machine == person.machine && (one.project != ANY || person.mine));
+    let lent = lent.filter(|one| one.machine == person.machine && is_open_to(projects, person, one));
     let all = lent.flat_map(|one| one.models.iter().map(|model| (one.project.clone(), model)));
     all.take(MAX_OFFERS)
         .map(|(project, model)| Offer {
@@ -269,6 +270,15 @@ pub(crate) fn offers(
             },
         })
         .collect()
+}
+
+/// Projects that aren't shared are allowed as such, so they need no project here.
+fn is_open_to(projects: &Projects, person: &Person, lent: &Lend) -> bool {
+    match &*lent.project {
+        PRIVATE => true,
+        ANY => person.mine,
+        name => projects.sees(person, name) != Sees::Nothing,
+    }
 }
 
 /// Checks what another machine says it offers.

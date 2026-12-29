@@ -74,7 +74,19 @@ It is not a good fit if you need roles and central control for a large team.
 | Working or waiting, and when last seen | Anything about projects you didn't list |
 | Which version of Thisbe you run | |
 
-Notes, tasks and reports are the exception: they contain what you approve. If you
+You choose for each project what each person gets of it:
+
+| | Status and notes | Tasks and reports | Learns the project's name |
+|---|---|---|---|
+| **Nothing**, the start for other people | No | No | No |
+| **Only tasks** | No | Yes | Yes |
+| **Everything**, the start for your own computers | Yes | Yes | Yes |
+
+"Only tasks" is for someone whose agent should help with a project without seeing the rest.
+They need their own copy of the code, for example a fork, because Thisbe never sends it.
+Both of you have to choose at least "Only tasks" for it.
+
+Notes, tasks and reports are the exception to the list above: they contain what you approve. If you
 share freely with someone, they contain what your agents write, after the same scan.
 
 Before anything leaves your machine, Thisbe scans it for passwords and keys and
@@ -127,6 +139,7 @@ thisbe project add garden-planner ~/code/garden-planner
 thisbe connect antigravity --install   # or: claude-code, codex, gemini-cli, opencode
 thisbe start
 thisbe invite                          # the other person: thisbe join ...
+thisbe project show garden-planner Robin everything   # or: tasks, nothing
 ```
 
 `thisbe status` shows what everyone is doing, and `thisbe status --history` the
@@ -162,12 +175,13 @@ On a computer that you use Thisbe on, open Settings, "People and computers", and
 computer" there, and paste the invite. Compare the words and type your password.
 
 The new computer then has the same name and password, and is connected with everyone
-you know. They see that you added it, and connect to it after approving it once.
+you know. They see that you added it, and connect to it after approving it once. On the new
+computer you choose again what each of them gets of its projects.
 
 - **One password.** If you change it, type the new one once on each of your other
   computers. Until then the old one still works there. A computer that was set up with
   its own password can take over the one of another under "Your computers".
-- **Permissions are for one computer.** Sharing freely, tasks and models are allowed
+- **Permissions are for one computer.** Who gets what of a project, sharing freely, tasks and models are allowed
   for each computer separately, also between your own.
 - **The same picture on each.** Each of your computers shows the notes that your agents
   shared on the others, and their tasks with status and report, marked with the computer
@@ -207,7 +221,7 @@ thisbe notes            # list notes and waiting drafts
 thisbe notes approve
 ```
 
-Everyone you are connected with gets the note, now or when their machine is back
+Everyone who gets everything of the project gets the note, now or when their machine is back
 on, and their agents can search and read it. Only you can change or remove it.
 Others can answer with a note of their own (`thisbe notes write "Title"
 --reply-to ID`) or hide it from their agents (`thisbe notes hide ID`).
@@ -390,6 +404,8 @@ because open ones keep using the old version's tools.
 | `thisbe check --summary "..." FILE...` | Shows what would be sent, without sending it |
 | `thisbe words add "Big Client"` | Never sends a status containing these words |
 | `thisbe allow "..."` | Marks something the scan found as a false alarm |
+| `thisbe project show garden-planner Sam tasks` | Chooses what someone gets of a project: `nothing`, `tasks` or `everything` |
+| `thisbe project merge garden-planner agents` | Lets your agents merge what others did for you if every check passes; `ask` ends that |
 | `thisbe stop` | Stops sharing until you run `thisbe start` |
 | `thisbe people remove "Sam"` | Stops sharing with someone |
 | `thisbe invite --own "laptop"` | Adds another computer of yours; the name is for this one |
@@ -408,8 +424,8 @@ agent hooks / MCP ──▶ project list ──▶ secret and word scan ──�
 
 Hooks tell Thisbe when an agent starts, changes a file or waits. Thisbe reads
 only the few fields it needs and writes nothing about projects you haven't
-listed. The background program checks each status and sends it to every connected machine,
-which checks it again before saving it.
+listed. The background program checks each status and sends it to the machines you chose for
+the project, and each one checks it again before saving it.
 
 Notes are signed with your approval password's key, or with your machine's key if
 you share freely. Everyone who receives one checks that signature, so a changed or
@@ -428,7 +444,11 @@ are changed any other way, Thisbe stops sharing.
   public relays for production use.
 - **Removing someone or a note is not a recall.** Others may have kept what they
   already received.
-- **Everyone you connect with sees every project you share.**
+- **Choosing less only counts from then on.** With "Nothing", tasks that nobody started are
+  taken back, but one that already started goes on over there.
+- **The rule for merging is an instruction.** Thisbe tells your agents whether they may merge
+  what others did for you, but can't stop one that ignores it. Protect the main branch where
+  the project is hosted.
 
 [SECURITY.md](SECURITY.md) explains what Thisbe does and does not protect
 against.

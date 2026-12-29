@@ -344,7 +344,7 @@ pub(crate) fn catch_up(store: &Store, settings: &mut Settings) -> Result<()> {
     let me = store.machine_key()?.public();
     for one in suggest(&known, settings, me, store.owner()?.public_key()) {
         if one.approved {
-            settings.people.add(one.person)?;
+            settings.connect(one.person)?;
         }
     }
     use_newest_names(&known, settings, me);
@@ -526,7 +526,7 @@ pub(crate) fn owner_of(store: &Store, settings: &Settings, computer: &str) -> Re
 pub(crate) fn accept_all_from_own(store: &Store, settings: &mut Settings) -> Result<()> {
     for one in suggestions(store, settings)? {
         if one.via.mine {
-            settings.people.add(one.person)?;
+            settings.connect(one.person)?;
         }
     }
     Ok(())
@@ -558,7 +558,7 @@ pub fn set_up(store: &Store, machine: &SecretKey, computer: &str, joined: Joined
     for known in list.computers {
         // This one may have been connected before, under the same key.
         if known.machine != machine.public() && settings.people.with_machine(&known.machine).is_none() {
-            settings.people.add(Person {
+            settings.connect(Person {
                 mine: known.mine,
                 via: Some(via),
                 ..Person::new(known.name, known.machine, known.approval_key)
@@ -581,7 +581,7 @@ pub fn accept(store: &Store, settings: &mut Settings, machines: &[String]) -> Re
             .iter()
             .position(|one| one.person.machine.to_string() == *machine);
         let found = found.context("that computer is no longer suggested")?;
-        settings.people.add(suggestions.remove(found).person)?;
+        settings.connect(suggestions.remove(found).person)?;
     }
     Ok(())
 }
@@ -604,7 +604,7 @@ pub fn add_own(settings: &mut Settings, this_computer: &str, other: Person) -> R
         settings.people.remove(&name)?;
         return settings.people.add(Person { name, ..other });
     }
-    let name = settings.people.add(other)?;
+    let name = settings.connect(other)?;
     name_now(settings, machine, &name);
     Ok(name)
 }

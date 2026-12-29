@@ -19,6 +19,7 @@ use crate::approval::{Approver, Owner};
 use crate::computers;
 use crate::network::Network;
 use crate::pairing::{self, INVITE_LIFETIME, Invite, Me, Meet};
+use crate::projects::Sees;
 use crate::store::{Store, now};
 use crate::tasks::Rule;
 
@@ -164,11 +165,12 @@ impl Meeting {
                         let machine = person.machine;
                         let name = match &computer {
                             Some(computer) => computers::add_own(s, computer, person)?,
-                            None => s.people.add(person)?,
+                            None => s.connect(person)?,
                         };
                         for project in free.projects {
                             // It may have been removed meanwhile.
                             if s.projects.iter().any(|p| p.name == project) {
+                                s.show(&project, machine, Sees::Everything)?;
                                 s.tasks.allow(Rule::free(machine, project, free.accept));
                             }
                         }

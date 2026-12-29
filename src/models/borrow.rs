@@ -31,7 +31,7 @@ use super::{Ask, MAX_ANSWER, MAX_REQUEST, Refusal, Reply, State, count, request}
 use crate::daemon::{Current, MODELS_PROTOCOL};
 use crate::inbox;
 use crate::network::{receive, send};
-use crate::projects::PRIVATE;
+use crate::projects::{PRIVATE, Sees};
 use crate::settings::{Person, Settings};
 use crate::store::{Store, now};
 
@@ -205,14 +205,15 @@ async fn peers(Shared(service): Shared<Arc<Service>>, headers: HeaderMap) -> Res
 /// The project that a folder belongs to, and what it may use of others.
 fn list(store: &Store, folder: Option<PathBuf>) -> Result<(String, Vec<Value>), Refusal> {
     let settings = store.settings().map_err(|_| Refusal::Unavailable)?;
-    let Used { project, told } = project(&settings, folder)?;
+    let project = project(&settings, folder)?;
     let mut peers = Vec::new();
     for (id, person) in ids(&settings) {
         let Some(borrow) = settings.models.borrowed(&person, &project) else {
             continue;
         };
         let latest = inbox::latest(store, &person.machine).map_err(|_| Refusal::Unavailable)?;
-        let offers = latest.models.iter().filter(|offer| offer.is_for(&person, &told));
+        let told = told(&settings, &person, &project);
+        let offers = latest.models.iter().filter(|offer| offer.is_for(&person, told));
         let models = offers.map(|offer| {
             json!({
                 "id": offer.model, "project": project, "auto": borrow.auto.contains(&offer.model),
@@ -240,26 +241,20 @@ fn list(store: &Store, folder: Option<PathBuf>) -> Result<(String, Vec<Value>), 
     Ok((project, peers))
 }
 
-struct Used {
-    /// What the project is called on this computer.
-    project: String,
-    /// What the owner of the model is told.
-    told: String,
+/// What the project is called on this computer.
+fn project(settings: &Settings, folder: Option<PathBuf>) -> Result<String, Refusal> {
+    let folder = folder.ok_or(Refusal::ProjectUnknown)?;
+    let shared = settings.projects.containing(&folder);
+    let found = shared.or_else(|| settings.models.private.containing(&folder));
+    Ok(found.ok_or(Refusal::ProjectUnknown)?.name)
 }
 
-fn project(settings: &Settings, folder: Option<PathBuf>) -> Result<Used, Refusal> {
-    let folder = folder.ok_or(Refusal::ProjectUnknown)?;
-    if let Some(shared) = settings.projects.containing(&folder) {
-        return Ok(Used {
-            told: shared.name.clone(),
-            project: shared.name,
-        });
+/// What the owner of the model is told: the name only if they get something of the project anyway.
+fn told<'a>(settings: &Settings, owner: &Person, project: &'a str) -> &'a str {
+    match settings.projects.sees(owner, project) {
+        Sees::Nothing => PRIVATE,
+        Sees::Tasks | Sees::Everything => project,
     }
-    let private = settings.models.private.containing(&folder);
-    Ok(Used {
-        project: private.ok_or(Refusal::ProjectUnknown)?.name,
-        told: PRIVATE.to_owned(),
-    })
 }
 
 fn encode(text: &str) -> String {
@@ -301,13 +296,13 @@ fn check(
     body: &[u8],
 ) -> Result<(Person, String, Ask), Refusal> {
     let settings = store.settings().map_err(|_| Refusal::Unavailable)?;
-    let Used { project, told } = project(&settings, folder)?;
+    let project = project(&settings, folder)?;
     let person = ids(&settings).remove(id).ok_or(Refusal::ProjectOff)?;
     let borrow = settings.models.borrowed(&person, &project);
     let borrow = borrow.ok_or(Refusal::ProjectOff)?;
     let body: Map<String, Value> = serde_json::from_slice(body).map_err(|_| Refusal::NotSupported)?;
     let ask = Ask {
-        project: told,
+        project: told(&settings, &person, &project).to_owned(),
         body: request::clean(body)?,
     };
     let latest = inbox::latest(store, &person.machine).map_err(|_| Refusal::Unavailable)?;

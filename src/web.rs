@@ -7,7 +7,7 @@
 //! that the person unlocked.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::future::IntoFuture;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -38,7 +38,7 @@ use crate::models::{self, Lend, direct};
 use crate::network::Network;
 use crate::notes::{self, Draft, NewDraft};
 use crate::pairing::Invite;
-use crate::projects::{ANY, PRIVATE};
+use crate::projects::{ANY, PRIVATE, Sees};
 use crate::settings::Settings;
 use crate::status::{Outcome, prepare};
 use crate::store::{Store, now};
@@ -359,7 +359,9 @@ fn everything(store: &Store) -> Result<Value> {
         })
     });
     let projects = settings.projects.iter().map(
-        |p| json!({"name": p.name, "folder": p.root.display().to_string(), "missing": !p.root.is_dir()}),
+        |p| json!({"name": p.name, "folder": p.root.display().to_string(), "missing": !p.root.is_dir(),
+            "merge": p.merge, "later": p.others,
+            "sees": settings.people.iter().map(|one| (one.name.clone(), p.sees(one))).collect::<HashMap<_, _>>()}),
     );
     Ok(json!({
         "now": now(),
@@ -503,7 +505,7 @@ fn shared_models(store: &Store, settings: &Settings) -> Result<Value> {
         let online = now().saturating_sub(latest.last_seen) < inbox::OFFLINE_SECONDS;
         for offer in latest.models {
             // Nothing can be allowed for another project of theirs that isn't shared here.
-            let shared = settings.projects.iter().any(|p| p.name == offer.project);
+            let shared = settings.projects.sees(person, &offer.project) != Sees::Nothing;
             if shared || offer.project == PRIVATE || (offer.project == ANY && person.mine) {
                 offers.push(
                     json!({"person": person.name, "project": offer.project, "model": offer.model,
@@ -583,6 +585,12 @@ struct Input {
     ticket: String,
     #[serde(default)]
     same: bool,
+    /// What each person gets of a project.
+    #[serde(default)]
+    sees: HashMap<String, Sees>,
+    /// Whether agents here may merge what others did for them.
+    #[serde(default)]
+    merge: bool,
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -904,7 +912,7 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
         }
         "allow-tasks" => change(&|s| {
             let machine = find_person(s, &input.person)?;
-            check_project(s, &input.name)?;
+            check_project(s, &machine, &input.name)?;
             // 0 means no limit, so a missing number must not count as 0.
             let limit = |chosen: bool, number: Option<usize>| -> Result<Option<usize>> {
                 if !chosen {
@@ -965,10 +973,9 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
                     .context("choose how many requests a day, or 0 for no limit")?,
             };
             change(&|s| {
-                ensure!(
-                    [PRIVATE, ANY].contains(&&*input.name) || s.projects.iter().any(|p| p.name == input.name),
-                    "choose a shared project"
-                );
+                if ![PRIVATE, ANY].contains(&&*input.name) {
+                    check_project(s, &machine, &input.name)?;
+                }
                 ensure!(input.name != ANY || s.is_mine(&machine), "{ONLY_OWN}");
                 s.models.lend(Lend {
                     machine,
@@ -989,7 +996,13 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             }
             let folder = Some(input.folder.as_path()).filter(|folder| !folder.as_os_str().is_empty());
             for name in &input.projects {
-                s.borrow_private(machine, name, None, input.models.clone())?;
+                let shared = s.projects.iter().any(|p| p.name == *name);
+                // One that they get something of has its own permission.
+                if shared && !s.is_shown(&machine, name) {
+                    s.models.borrow(machine, name, Some(input.models.clone()));
+                } else {
+                    s.borrow_private(machine, name, None, input.models.clone())?;
+                }
             }
             if !input.projects.is_empty() && input.name.is_empty() && folder.is_none() {
                 return Ok(());
@@ -1048,8 +1061,18 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             let versions = repo::versions(store, &store.settings()?, &own_note()?)?;
             return Ok(json!({"versions": versions}));
         }
-        "add-project" => change(&|s| s.share_project(&input.name, &input.folder))?,
-        "remove-project" => change(&|s| s.remove_project(&input.name))?,
+        "add-project" => change(&|s| {
+            s.share_project(&input.name, &input.folder)?;
+            show(s, input.name.trim(), &input)
+        })?,
+        "set-project" => {
+            change(&|s| show(s, &input.name, &input))?;
+            tasks::let_go(store, &store.settings()?)?;
+        }
+        "remove-project" => {
+            change(&|s| s.remove_project(&input.name))?;
+            tasks::let_go(store, &store.settings()?)?;
+        }
         "add-word" => change(&|s| s.private_words.add(&input.name))?,
         "remove-word" => change(&|s| s.private_words.remove(&input.name))?,
         "accept-computers" => change(&|s| computers::accept(store, s, &input.free))?,
@@ -1071,9 +1094,21 @@ fn find_person(settings: &Settings, name: &str) -> Result<EndpointId> {
     Ok(person.context("choose a person")?.machine)
 }
 
-fn check_project(settings: &Settings, name: &str) -> Result<()> {
-    let known = settings.projects.iter().any(|project| project.name == name);
-    ensure!(known, "choose a shared project");
+fn check_project(settings: &Settings, machine: &EndpointId, name: &str) -> Result<()> {
+    ensure!(
+        settings.is_shown(machine, name),
+        "choose a project that you share with them"
+    );
+    Ok(())
+}
+
+/// Saves what each person gets of a project.
+fn show(settings: &mut Settings, project: &str, input: &Input) -> Result<()> {
+    for (name, sees) in &input.sees {
+        let machine = find_person(settings, name)?;
+        settings.show(project, machine, *sees)?;
+    }
+    settings.projects.named(project)?.merge = input.merge;
     Ok(())
 }
 

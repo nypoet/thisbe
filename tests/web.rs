@@ -9,6 +9,7 @@ use iroh::address_lookup::memory::MemoryLookup;
 use serde_json::{Value, json};
 use thisbe::network::Network;
 use thisbe::notes::{self, NewDraft};
+use thisbe::projects::Sees;
 use thisbe::store::Store;
 use thisbe::{daemon, web};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,7 +43,7 @@ impl Site {
         store.set_up(name, PASSWORD).unwrap();
         let owner = store.owner().unwrap();
         let mut settings = store.settings().unwrap();
-        settings.projects.add("murmur", &project).unwrap();
+        settings.projects.add("murmur", &project).unwrap().others = Sees::Everything;
         store
             .save(&owner, &owner.unlock(PASSWORD).unwrap(), &settings)
             .unwrap();
@@ -336,6 +337,27 @@ async fn settings_change_only_with_the_password() {
     let again = json!({"name": "again", "folder": folder, "password": PASSWORD});
     assert_eq!(site.act("add-project", again).await.0, 200);
     assert_eq!(site.state().await["projects"][0]["name"], "again");
+    // Nobody else gets it until that is chosen, which needs the password.
+    let owner = site.store.owner().unwrap();
+    let sam = iroh::SecretKey::generate().public();
+    let sam = thisbe::settings::Person::new("Sam".into(), sam, String::new());
+    let add = |s: &mut thisbe::settings::Settings| s.connect(sam).map(drop);
+    (site.store)
+        .change(&owner, &owner.unlock(PASSWORD).unwrap(), add)
+        .unwrap();
+    let gets = |sees: &str| json!({"name": "again", "sees": {"Sam": sees}, "merge": true});
+    assert_eq!(site.act("set-project", gets("tasks")).await.0, 400);
+    assert_eq!(site.state().await["projects"][0]["sees"]["Sam"], "nothing");
+    for (sees, status) in [("tasks", 200), ("all", 422), ("everything", 200)] {
+        let mut input = gets(sees);
+        input["password"] = PASSWORD.into();
+        assert_eq!(site.act("set-project", input).await.0, status, "{sees}");
+    }
+    let project = site.state().await["projects"][0].clone();
+    assert_eq!(
+        (&project["sees"]["Sam"], &project["merge"]),
+        (&json!("everything"), &json!(true))
+    );
     assert_eq!(site.act("unknown", json!({})).await.0, 400);
     site.task.abort();
 }

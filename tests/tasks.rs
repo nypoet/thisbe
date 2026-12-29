@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use thisbe::approval::{Approver, Owner, Purpose, sign_freely};
 use thisbe::network::Network;
 use thisbe::notes::{self, Message, NewDraft};
+use thisbe::projects::Sees;
 use thisbe::settings::{Person, Settings};
 use thisbe::store::{Store, now};
 use thisbe::tasks::{self, Accept, Alone, Level, NewTask, Progress, Reason, Received, Rule, Sent, WaitsFor};
@@ -91,7 +92,7 @@ impl Machine {
         )
         .unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-        machine.change(|s| s.projects.add("murmur", &machine.project).map(drop).unwrap());
+        machine.change(|s| s.projects.add("murmur", &machine.project).unwrap().others = Sees::Everything);
         machine
     }
 
@@ -1118,4 +1119,77 @@ async fn any_program_can_work_in_the_background_but_only_on_approved_tasks() {
     let prompt = sam.git(&["show", &format!("{}:prompt.txt", done.branch.unwrap())]);
     assert!(prompt.contains(&waiting.task.body));
     running.iter().for_each(tokio::task::JoinHandle::abort);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_only_tasks_they_go_both_ways_and_with_nothing_they_end() {
+    let (alex, sam, network) = two();
+    let show = |machine: &Machine, who: &Machine, sees: Sees| {
+        machine.change(|s| s.show("murmur", who.id(), sees).unwrap());
+        tasks::let_go(&machine.store, &machine.store.settings().unwrap()).unwrap()
+    };
+    show(&alex, &sam, Sees::Tasks);
+    sam.change(|s| s.tasks.take = true);
+    let running = [alex.run(&network), sam.run(&network)];
+    let is = |id: &str, progress: Progress| (alex.sent(id).progress == Some(progress)).then_some(());
+    let not_taken = Progress::Ended {
+        reason: Reason::NotTaken,
+    };
+
+    // Someone who gets nothing of a project is told the same as if there were none.
+    show(&sam, &alex, Sees::Nothing);
+    tokio::time::sleep(PAUSE).await;
+    let id = alex.send("Too early", "text");
+    until("the refusal", || is(&id, not_taken.clone())).await;
+
+    show(&sam, &alex, Sees::Tasks);
+    tokio::time::sleep(PAUSE).await;
+    let (done, open) = (alex.send("First", "text"), alex.send("Second", "text"));
+    for id in [&done, &open] {
+        sam.gets(id, "the task", |one| one.progress == Progress::Waiting)
+            .await;
+        until("the news", || is(id, Progress::Waiting)).await;
+    }
+    sam.accept(&done, Level::Session);
+    tasks::finish(&sam.store, &sam.project, &done, "Did it").unwrap();
+    let seal = sam.received(&done).unwrap().seal();
+    tasks::approve_report(&sam.store, &sam.approver, &done, &seal).unwrap();
+    until("the report", || alex.sent(&done).report).await;
+
+    // What the agent reads about merging follows the person's choice.
+    let list = || format!("{:?}", tool(&alex, "list_tasks", json!({})));
+    assert!(list().contains("ask before you merge it") && !list().contains("allows you to merge"));
+    alex.change(|s| s.projects.named("murmur").unwrap().merge = true);
+    assert!(list().contains("allows you to merge it without"));
+
+    // Only what is open is taken back, and nothing new can be written.
+    assert_eq!(show(&alex, &sam, Sees::Nothing), 1);
+    let withdrawn = Progress::Ended {
+        reason: Reason::Withdrawn,
+    };
+    sam.gets(&open, "the end", |one| one.progress == withdrawn).await;
+    assert!(!alex.sent(&done).withdrawn);
+    let new = NewTask {
+        agent: "Agent",
+        to: "Sam",
+        title: "New",
+        body: "text",
+    };
+    assert!(tasks::draft(&alex.store, &alex.project, new, true).is_err());
+    running.iter().for_each(tokio::task::JoinHandle::abort);
+}
+
+/// What an agent reads when it uses one of Thisbe's tools.
+fn tool(machine: &Machine, name: &str, arguments: Value) -> String {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments}});
+    let mut output = Vec::new();
+    mcp::serve(
+        &machine.store,
+        &machine.project,
+        format!("{call}\n").as_bytes(),
+        &mut output,
+    )
+    .unwrap();
+    String::from_utf8(output).unwrap()
 }

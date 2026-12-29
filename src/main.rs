@@ -15,7 +15,7 @@ use thisbe::models::{self, State};
 use thisbe::network::Network;
 use thisbe::notes::{self, Content, Listed, NewDraft};
 use thisbe::pairing::{self, Invite, Me, Meet};
-use thisbe::projects::{ANY, PRIVATE};
+use thisbe::projects::{ANY, PRIVATE, Sees};
 use thisbe::scan::scan;
 use thisbe::sessions::{self, Agent};
 use thisbe::settings::Settings;
@@ -248,12 +248,26 @@ enum PeopleCommand {
 
 #[derive(Subcommand)]
 enum ProjectCommand {
-    /// Share a project with everyone you are connected to
+    /// Share a project, at first only between your own computers
     Add {
         /// The name other people will see
         name: String,
         /// The top folder of its git repository
         folder: PathBuf,
+    },
+    /// Choose what someone gets of a project
+    Show {
+        name: String,
+        /// The person or computer, as in `thisbe people`
+        person: String,
+        #[arg(value_enum)]
+        sees: What,
+    },
+    /// Whether your agents may merge what others did for you without asking, if every check passes
+    Merge {
+        name: String,
+        #[arg(value_enum)]
+        who: WhoMerges,
     },
     /// Stop sharing a project
     Remove {
@@ -262,11 +276,37 @@ enum ProjectCommand {
     List,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum What {
+    /// They don't learn that it exists
+    Nothing,
+    /// You can send each other tasks, but they get no status and no notes
+    Tasks,
+    /// Status, notes and tasks
+    Everything,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum WhoMerges {
+    /// Your agents ask you each time
+    Ask,
+    /// They only ask about risky changes
+    Agents,
+}
+
 #[derive(Subcommand)]
 enum WordsCommand {
     Add { word: String },
     Remove { word: String },
     List,
+}
+
+fn in_words(sees: Sees) -> &'static str {
+    match sees {
+        Sees::Nothing => "nothing, not even its name",
+        Sees::Tasks => "only tasks",
+        Sees::Everything => "status, notes and tasks",
+    }
 }
 
 /// Prints a line. Unlike `println!`, stops quietly if nobody is reading any more, as in
@@ -420,22 +460,60 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let settings = store.settings()?;
             for project in settings.projects.iter() {
                 say!("{}  {}", project.name, project.root.display());
+                for person in settings.people.iter() {
+                    say!("  {}: {}", person.name, in_words(project.sees(person)));
+                }
+                if project.merge {
+                    say!("  Your agents may merge what others did for you if every check passes.");
+                }
             }
             say_if_empty(settings.projects.iter(), "No projects are shared.");
         }
         Commands::Project(ProjectCommand::Add { name, folder }) => {
             let root = dunce::canonicalize(&folder).unwrap_or(folder);
-            let question = format!(
-                "Share {} as {name:?} with everyone you connect to?",
-                root.display()
-            );
+            let question = format!("Share {} as {name:?} between your own computers?", root.display());
             change(&store, &question, |s| s.share_project(&name, &root))?;
-            say!("Shared.");
+            say!("Added. Nobody else gets anything of it until you choose that: thisbe project show");
+        }
+        Commands::Project(ProjectCommand::Show { name, person, sees }) => {
+            let sees = match sees {
+                What::Nothing => Sees::Nothing,
+                What::Tasks => Sees::Tasks,
+                What::Everything => Sees::Everything,
+            };
+            let question = format!("From {name:?}, {person} gets: {}?", in_words(sees));
+            change(&store, &question, |s| {
+                let found = s.people.iter().find(|one| one.name == person);
+                let machine = found.context("nobody connected has this name")?.machine;
+                s.show(&name, machine, sees)
+            })?;
+            let count = tasks::let_go(&store, &store.settings()?)?;
+            say!("Saved. They keep what they already received.");
+            if count > 0 {
+                say!("Taken back: {count} of your tasks that nobody had started.");
+            }
+        }
+        Commands::Project(ProjectCommand::Merge { name, who }) => {
+            let merge = matches!(who, WhoMerges::Agents);
+            let question = match merge {
+                true => format!(
+                    "May your agents merge what others did for you in {name:?} if every check passes?"
+                ),
+                false => {
+                    format!("Should your agents ask before they merge anything from others in {name:?}?")
+                }
+            };
+            change(&store, &question, |s| {
+                s.projects.named(&name)?.merge = merge;
+                Ok(())
+            })?;
+            say!("Saved.");
         }
         Commands::Project(ProjectCommand::Remove { name }) => {
             change(&store, &format!("Stop sharing {name:?}?"), |s| {
                 s.remove_project(&name)
             })?;
+            tasks::let_go(&store, &store.settings()?)?;
             say!("No longer shared.");
         }
         Commands::Words(WordsCommand::List) => {
@@ -700,12 +778,10 @@ fn pair(store: &Store, invite: Option<Invite>, own: Option<&str>) -> Result<()> 
         return set_up_like(store, invite, computer);
     }
     let settings = store.settings()?;
-    say!("The person you connect with will see the status of every project you share:");
-    settings
-        .projects
-        .iter()
-        .for_each(|project| say!("  {}", project.name));
-    say_if_empty(settings.projects.iter(), "  (none yet)");
+    match own {
+        Some(_) => say!("Your computers will show each other the projects that both have."),
+        None => say!("They get nothing of your projects until you choose that: thisbe project show"),
+    }
     let (owner, approver) = unlock(store)?;
     let me = Me::new(&settings.person, own, &owner, &approver, store.machine_key()?)?;
     let me = me.with_welcome(computers::welcome(&settings, &owner, &approver)?);
@@ -719,7 +795,7 @@ fn pair(store: &Store, invite: Option<Invite>, own: Option<&str>) -> Result<()> 
     let person = async_runtime()?.block_on(pairing::meet(&network, invite, &me, &AskPerson { own }))?;
     let name = store.change(&owner, &approver, |s| match own {
         Some(own) => computers::add_own(s, own, person),
-        None => s.people.add(person),
+        None => s.connect(person),
     })?;
     say!("Connected with {name:?}. Run `thisbe start` if you have not yet.");
     Ok(())
@@ -898,15 +974,15 @@ fn manage_notes(store: &Store, command: NotesCommand) -> Result<()> {
             let reasons = draft.content.blocked(&settings);
             ensure!(reasons.is_empty(), "this can't be sent: {}", reasons.join("; "));
             show_draft(&notes::all(store, &settings)?.notes, &draft);
-            let names: Vec<_> = settings.people.iter().map(|p| p.name.as_str()).collect();
-            if names.is_empty() {
-                say!("\nShare exactly this with everyone you connect to?");
-            } else {
-                say!(
-                    "\nShare exactly this with {}, and anyone you connect to later?",
-                    names.join(", ")
-                );
-            }
+            let project = &draft.content.project;
+            let names: Vec<_> = notes::audience(&settings, project)
+                .map(|p| p.name.as_str())
+                .collect();
+            let now = match names.is_empty() {
+                true => "nobody yet".to_owned(),
+                false => names.join(", "),
+            };
+            say!("\nShare exactly this with {now}, and anyone you later give everything of {project:?}?");
             say!("Their agents, and the companies that run those, may read it.");
             let (owner, approver) = unlock(store)?;
             let note = notes::approve(store, &owner, &approver, &id, &draft)?;

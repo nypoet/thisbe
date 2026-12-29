@@ -42,6 +42,12 @@ All notable changes to this project are documented here. The format follows
 - Agents can look for work themselves in projects where you turn it on: they check notes and
   allowed tasks, and wait for more until you come back. Off by default. You can choose
   which agent does that.
+- For each project you choose what each person gets: nothing, only tasks, or everything. New
+  projects and new people start with nothing, and your own computers with everything. Projects
+  from before stay as they were.
+- For each project you choose whether your agents may merge what others did for you when every
+  check passes, or ask you each time.
+- A project that only used other people's models can be shared without setting that up again.
 - The page points out connections from before Thisbe: another of your computers that Murmur
   still reaches directly, which it can remove, and an Ollama that is open to your network.
 - Reports say which agent did a task and who helped. An agent that works on someone else's

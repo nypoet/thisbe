@@ -60,6 +60,12 @@ pub struct OutgoingStatus {
     updated_at: u64,
 }
 
+impl OutgoingStatus {
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+}
+
 /// A file that will not be mentioned, and why. For this machine only.
 #[derive(Debug, Clone)]
 pub struct LeftOut {

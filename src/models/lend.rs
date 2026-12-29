@@ -16,7 +16,7 @@ use tokio::time::{sleep, timeout};
 
 use super::{
     Ask, Engine, Lend, MAX_REQUEST, Offer, Peer, PrivateRequest, Refusal, Reply, State, ask_local, count,
-    own_models, request, uncount, used_today,
+    is_open_to, own_models, request, uncount, used_today,
 };
 use crate::daemon::Current;
 use crate::inbox;
@@ -114,7 +114,7 @@ pub(crate) fn presence(store: &Store, current: &Current) -> Result<Vec<Presence>
     for person in current.people.iter() {
         let mut grants = Vec::new();
         for lent in &current.models.lend {
-            if lent.machine != person.machine || !is_open_to(current, person, lent) {
+            if lent.machine != person.machine || !is_open_to(&current.projects, person, lent) {
                 continue;
             }
             let paused = current.paused || !lent.is_open();
@@ -178,15 +178,6 @@ pub(crate) async fn keep_working(working: Working, mut current: watch::Receiver<
     }
 }
 
-/// Projects that aren't shared are allowed as such, so they need no project here.
-fn is_open_to(now: &Current, person: &Person, lent: &Lend) -> bool {
-    match &*lent.project {
-        PRIVATE => true,
-        ANY => person.mine,
-        _ => now.projects.contains(&lent.project),
-    }
-}
-
 /// Checked again while the request is running and just before it goes to the model.
 fn permission<'a>(
     now: &'a Current,
@@ -195,7 +186,7 @@ fn permission<'a>(
 ) -> Result<(&'a Person, &'a Lend), Refusal> {
     let person = now.people.with_machine(machine).ok_or(Refusal::ProjectOff)?;
     let lent = now.models.lent(person, &ask.project).ok_or(Refusal::ProjectOff)?;
-    if !is_open_to(now, person, lent) {
+    if !is_open_to(&now.projects, person, lent) {
         Err(Refusal::ProjectOff)
     } else if !lent.models.contains(ask.model()) {
         Err(Refusal::ModelOff)
@@ -370,9 +361,16 @@ mod tests {
         let person = Person::new("Alex".into(), machine, String::new());
         let mut current = Current::default();
         current.people.add(person.clone())?;
-        current.projects.extend(["a".into(), "b".into()]);
+        for project in ["a", "b", "hidden"] {
+            let folder = dir.path().join(project);
+            std::fs::create_dir_all(folder.join(".git"))?;
+            let new = current.projects.add(project, &folder)?;
+            if project != "hidden" {
+                new.show([], machine, crate::projects::Sees::Tasks);
+            }
+        }
         current.working.insert("shared".into());
-        for project in ["a", "b", "removed", PRIVATE] {
+        for project in ["a", "b", "removed", "hidden", PRIVATE] {
             current.models.lend(Lend {
                 machine,
                 project: project.into(),

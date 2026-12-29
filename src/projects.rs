@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
+use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
+use crate::settings::Person;
 use crate::status::clean_line;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +17,67 @@ pub struct Project {
     pub name: String,
     /// The top folder of the git repository. Never sent.
     pub root: PathBuf,
+    /// What was chosen for each machine.
+    #[serde(default)]
+    pub shares: Vec<(EndpointId, Sees)>,
+    /// What other people get if nothing was chosen for them. Before that was possible, it was everything.
+    #[serde(default = "everything")]
+    pub others: Sees,
+    /// Whether the person's agents may merge what others did for them, if every check passes.
+    #[serde(default)]
+    pub merge: bool,
+}
+
+/// How much of a project someone gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sees {
+    /// Not even that it exists.
+    Nothing,
+    /// Tasks and what is said about them, but no status and no notes.
+    Tasks,
+    Everything,
+}
+
+fn everything() -> Sees {
+    Sees::Everything
+}
+
+impl Project {
+    pub fn sees(&self, person: &Person) -> Sees {
+        let chosen = self.shares.iter().find(|(machine, _)| *machine == person.machine);
+        match chosen {
+            Some((_, sees)) => *sees,
+            None if person.mine => Sees::Everything,
+            None => self.others,
+        }
+    }
+
+    /// Chooses what someone gets. Whoever is connected later then gets nothing until that is chosen too.
+    pub fn show<'a>(
+        &mut self,
+        people: impl IntoIterator<Item = &'a Person>,
+        machine: EndpointId,
+        sees: Sees,
+    ) {
+        self.keep_others_out(people);
+        self.shares.retain(|(old, _)| *old != machine);
+        self.shares.push((machine, sees));
+    }
+
+    /// Leaves everything as it is for these people, and gives nothing to anyone else.
+    pub(crate) fn keep_others_out<'a>(&mut self, people: impl IntoIterator<Item = &'a Person>) {
+        if self.others == Sees::Nothing {
+            return;
+        }
+        let now: Vec<_> = (people.into_iter().filter(|person| !person.mine))
+            .map(|person| (person.machine, self.sees(person)))
+            .collect();
+        self.shares
+            .retain(|(old, _)| now.iter().all(|(machine, _)| machine != old));
+        self.shares.extend(now);
+        self.others = Sees::Nothing;
+    }
 }
 
 /// Stands for any project that isn't shared, so its name stays on this computer. No project can have it.
@@ -30,7 +93,23 @@ impl Projects {
         self.0.iter()
     }
 
-    pub fn add(&mut self, name: &str, folder: &Path) -> Result<&Project> {
+    /// What someone gets of the project with this name. Of one that isn't on the list, that is nothing.
+    pub fn sees(&self, person: &Person, name: &str) -> Sees {
+        let project = self.0.iter().find(|project| project.name == name);
+        project.map_or(Sees::Nothing, |project| project.sees(person))
+    }
+
+    pub fn named(&mut self, name: &str) -> Result<&mut Project> {
+        let project = self.0.iter_mut().find(|project| project.name == name);
+        project.with_context(|| format!("no shared project is called {name:?}"))
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Project> {
+        self.0.iter_mut()
+    }
+
+    /// Adds a project that only the person's own computers get.
+    pub fn add(&mut self, name: &str, folder: &Path) -> Result<&mut Project> {
         let name = clean_line("the project name", name, 40)?;
         ensure!(
             name != PRIVATE && name != ANY,
@@ -53,8 +132,14 @@ impl Projects {
             "{} is already on the list",
             root.display()
         );
-        self.0.push(Project { name, root });
-        Ok(self.0.last().expect("just added"))
+        self.0.push(Project {
+            name,
+            root,
+            shares: Vec::new(),
+            others: Sees::Nothing,
+            merge: false,
+        });
+        Ok(self.0.last_mut().expect("just added"))
     }
 
     pub fn remove(&mut self, name: &str) -> Result<()> {
@@ -86,8 +171,8 @@ impl Projects {
         }
         let project = self.0.iter().find(|p| is_worktree(p, repo))?;
         Some(Project {
-            name: project.name.clone(),
             root: repo.to_owned(),
+            ..project.clone()
         })
     }
 }

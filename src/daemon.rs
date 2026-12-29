@@ -26,6 +26,7 @@ use crate::models::lend::{Lender, Working, keep_working};
 use crate::models::{self, ModelSettings, Offer};
 use crate::network::{Network, own_address, receive, send};
 use crate::notes::{self, Message, OutgoingNote};
+use crate::projects::{Projects, Sees};
 use crate::repo;
 use crate::runner;
 use crate::sessions;
@@ -104,8 +105,7 @@ pub(crate) struct Current {
     /// Goes up when something other than a time changed.
     version: u64,
     pub people: People,
-    /// The names of the shared projects.
-    pub projects: Vec<String>,
+    pub projects: Projects,
     pub models: ModelSettings,
     /// Whether the use of this computer's models is paused.
     pub paused: bool,
@@ -316,7 +316,7 @@ fn look(
         overview,
         sessions: shareable(&settings, &reports),
         people: settings.people,
-        projects: settings.projects.iter().map(|p| p.name.clone()).collect(),
+        projects: settings.projects,
         models: settings.models,
         paused,
         working,
@@ -477,12 +477,17 @@ async fn send_updates(
         let Some(person) = now.people.with_machine(machine) else {
             return Ok(());
         };
-        let overview = Some(&now.overview).filter(|all| person.mine && shown.as_ref() != Some(*all));
+        let sees = |project: &str| now.projects.sees(person, project);
+        let mut overview = now.overview.clone();
+        overview.retain(|one| sees(&one.project) != Sees::Nothing);
+        let overview = Some(overview).filter(|all| person.mine && shown.as_ref() != Some(all));
+        let mut sessions = now.sessions.clone();
+        sessions.retain(|one| sees(one.project()) == Sees::Everything);
         let mut message = Outgoing {
-            tasks: overview.cloned(),
+            tasks: overview.clone(),
             version: version::this(),
-            sessions: now.sessions.clone(),
-            models: models::offers(&now.models, person, now.paused, &now.working),
+            sessions,
+            models: models::offers(&now.models, &now.projects, person, now.paused, &now.working),
             computers: now.lists.as_ref().map(|lists| lists.for_person(person).clone()),
             owner: now.owner.clone().filter(|_| person.mine),
             address: person.mine.then(own_address).flatten(),
@@ -496,7 +501,7 @@ async fn send_updates(
         let mut stream = timeout(PATIENCE, connection.open_uni()).await??;
         timeout(PATIENCE, send(&mut stream, &message)).await??;
         stream.finish()?;
-        shown = Some(now.overview.clone());
+        shown = overview.or(shown);
 
         let sent = Instant::now();
         let news = current.wait_for(|c| c.version != now.version);

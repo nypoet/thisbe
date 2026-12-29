@@ -15,6 +15,7 @@ use serde_json::json;
 use thisbe::approval::{Approver, Owner, Purpose};
 use thisbe::models::{Offer, State};
 use thisbe::notes::{self, Content, Message, NewDraft, Note};
+use thisbe::projects::Sees;
 use thisbe::sessions::{self, Agent};
 use thisbe::settings::Person;
 use thisbe::store::{Store, now};
@@ -38,7 +39,7 @@ fn main() -> Result<()> {
     let owner = store.owner()?;
     let approver = owner.unlock(PASSWORD)?;
     let mut settings = store.settings()?;
-    settings.projects.add("garden-planner", &project)?;
+    settings.projects.add("garden-planner", &project)?.others = Sees::Everything;
     settings.private_words.add("Greenhouse Ltd")?;
     let (sam, sam_approver) = person("Sam")?;
     let (robin, robin_approver) = person("Robin")?;

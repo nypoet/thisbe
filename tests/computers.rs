@@ -13,6 +13,7 @@ use thisbe::approval::{Purpose, Signed};
 use thisbe::network::Network;
 use thisbe::notes::{self, NewDraft};
 use thisbe::pairing::{self, Invite, Me, Meet};
+use thisbe::projects::Sees;
 use thisbe::settings::{Person, Settings};
 use thisbe::store::Store;
 use thisbe::tasks::{self, NewTask, Progress, Rule};
@@ -39,7 +40,7 @@ impl Machine {
             store,
             project,
         };
-        machine.approve(|s| s.projects.add("murmur", &machine.project).map(drop).unwrap());
+        machine.approve(|s| s.projects.add("murmur", &machine.project).unwrap().others = Sees::Everything);
         machine
     }
 
@@ -168,6 +169,11 @@ async fn a_new_computer_is_connected_after_one_approval_on_each_side() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!hears(&sam, &desktop, "On the desktop") && !hears(&desktop, &sam, "By Sam"));
     desktop.accept(&sam).unwrap();
+    // Sam had already given the laptop everything, but the desktop only knows Sam from the laptop.
+    wait("Sam's status", || hears(&desktop, &sam, "By Sam")).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!hears(&sam, &desktop, "On the desktop"));
+    desktop.approve(|s| s.show("murmur", sam.id(), Sees::Everything).unwrap());
     wait("both statuses", || {
         hears(&sam, &desktop, "On the desktop") && hears(&desktop, &sam, "By Sam")
     })
