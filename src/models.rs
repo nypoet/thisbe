@@ -421,15 +421,24 @@ fn count(
     Ok(true)
 }
 
+/// Keeps what was counted for a project that has another name now.
+pub fn rename_used(store: &Store, old: &str, new: &str) -> Result<()> {
+    let _lock = store.lock(LOCK)?;
+    let mut all: Vec<Used> = store.read(Path::new(USED))?.unwrap_or_default();
+    let named = all.iter_mut().filter(|one| one.project == old);
+    named.for_each(|one| new.clone_into(&mut one.project));
+    store.write(Path::new(USED), &all)
+}
+
 /// Takes one request back that the model never answered.
-fn uncount(store: &Store, person: &Person, ask: &Ask) -> Result<()> {
+fn uncount(store: &Store, person: &Person, project: &str, ask: &Ask) -> Result<()> {
     let _lock = store.lock(LOCK)?;
     let mut all: Vec<Used> = store.read(Path::new(USED))?.unwrap_or_default();
     let found = all.iter_mut().find(|one| {
         one.lent
             && one.day == today()
             && one.machine == person.machine
-            && one.project == ask.project
+            && one.project == project
             && one.model == ask.model()
     });
     if let Some(one) = found {

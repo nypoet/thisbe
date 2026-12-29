@@ -18,7 +18,7 @@ use thisbe::settings::{Person, Settings};
 use thisbe::store::{Store, now};
 use thisbe::tasks::{self, Accept, Alone, Level, NewTask, Progress, Reason, Received, Rule, Sent, WaitsFor};
 use thisbe::workers::Worker;
-use thisbe::{daemon, mcp, runner, sessions};
+use thisbe::{daemon, inbox, mcp, runner, sessions};
 
 const PASSWORD: &str = "correct horse battery";
 const KEY: &str = "sk-ant-api03-made-up";
@@ -1176,6 +1176,91 @@ async fn with_only_tasks_they_go_both_ways_and_with_nothing_they_end() {
         body: "text",
     };
     assert!(tasks::draft(&alex.store, &alex.project, new, true).is_err());
+    running.iter().for_each(tokio::task::JoinHandle::abort);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_can_call_a_project_what_they_like() {
+    let (alex, sam, network) = two();
+    sam.change(|s| {
+        s.tasks.take = true;
+        s.tasks.allow(free(&alex, true));
+    });
+    alex.change(|s| s.tasks.allow(free(&sam, false)));
+    let early = alex.send("Early", "text");
+    let note = alex.write("Old note", None);
+    notes::share_freely(&alex.store, &note).unwrap();
+    let running = [alex.run(&network), sam.run(&network)];
+    sam.gets(&early, "the first task", |_| true).await;
+    until("the first note", || {
+        sam.notes().contains(&("Old note".into(), false)).then_some(())
+    })
+    .await;
+
+    // Both rename it, one after the other, and everything that was allowed stays.
+    let draft = alex.write("Not sent yet", None);
+    alex.change(|s| s.rename_project("murmur", "Whisper").unwrap());
+    let (_, draft) = notes::find_draft(&alex.store, &draft).unwrap();
+    assert_eq!(draft.content.project, "Whisper");
+    sam.change(|s| s.rename_project("murmur", "quiet talk").unwrap());
+    let settings = sam.store.settings().unwrap();
+    assert!(settings.projects.iter().all(|one| one.name == "quiet talk"));
+    assert!(settings.shares_freely(&alex.id(), "quiet talk"));
+    let id = alex.send("Later", "text");
+    let note = alex.write("New note", None);
+    notes::share_freely(&alex.store, &note).unwrap();
+    let got = sam.gets(&id, "the task", |_| true).await;
+    assert_eq!(
+        (&*got.task.project, got.project(), &got.progress),
+        ("Whisper", "quiet talk", &Progress::Waiting)
+    );
+    until("the new note", || {
+        sam.notes().contains(&("New note".into(), false)).then_some(())
+    })
+    .await;
+    // Their new name comes with their next status, which can be a moment later.
+    let names = || -> Vec<String> {
+        let all = notes::all(&sam.store, &sam.store.settings().unwrap()).unwrap();
+        all.notes.into_iter().map(|note| note.content.project).collect()
+    };
+    until("the names", || (names() == ["quiet talk"; 2]).then_some(())).await;
+    // Both tasks are for whoever works in the project, also the one with the old name.
+    let open = tasks::for_session(&sam.store, &sam.project).unwrap();
+    assert_eq!(open.len(), 2);
+    sam.accept(&early, Level::Session);
+    tasks::finish(&sam.store, &sam.project, &early, "Did it").unwrap();
+    until("the report", || alex.sent(&early).report).await;
+
+    // A name that was used before can't be given to something else.
+    let other = sam.file("other");
+    fs::create_dir_all(other.join(".git")).unwrap();
+    let mut settings = sam.store.settings().unwrap();
+    assert!(settings.projects.add("murmur", &other).is_err());
+    settings.projects.add("other", &other).unwrap();
+    assert!(settings.rename_project("other", "murmur").is_err());
+    assert!(settings.rename_project("quiet talk", "murmur").is_ok());
+
+    // One that has nothing to do with it by name is linked by hand, and can be none at all.
+    let listed = || inbox::latest(&sam.store, &alex.id()).unwrap().projects;
+    let theirs = until("the list", || {
+        listed().into_iter().find(|one| one.name == "Whisper")
+    })
+    .await;
+    sam.change(|s| s.link(alex.id(), &theirs.id, None).unwrap());
+    let id = alex.send("None of yours", "text");
+    let refused = Progress::Ended {
+        reason: Reason::NotTaken,
+    };
+    sam.gets(&id, "the refusal", |one| one.progress == refused).await;
+    assert!(!names().contains(&"quiet talk".to_owned()));
+    sam.change(|s| s.link(alex.id(), &theirs.id, Some("quiet talk")).unwrap());
+    let id = alex.send("Yours", "text");
+    sam.gets(&id, "the linked task", |one| one.progress == Progress::Waiting)
+        .await;
+
+    // Someone who gets nothing doesn't learn any name.
+    alex.change(|s| s.show("Whisper", sam.id(), Sees::Nothing).unwrap());
+    until("the empty list", || listed().is_empty().then_some(())).await;
     running.iter().for_each(tokio::task::JoinHandle::abort);
 }
 

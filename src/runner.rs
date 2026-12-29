@@ -267,7 +267,7 @@ fn branch(id: &str) -> String {
 
 impl Copy {
     fn new(settings: &Settings, one: &Received) -> Result<Self> {
-        let project = settings.projects.iter().find(|p| p.name == one.task.project);
+        let project = settings.projects.own(one.project());
         let root = project.context("the project is no longer shared")?.root.clone();
         // Private to this user, and apart from both the project and Thisbe's own folder.
         let outer = tempfile::Builder::new().prefix("thisbe-task-").tempdir()?;
@@ -379,7 +379,7 @@ impl Copy {
 
 /// What the agent changed, for the person to read.
 pub fn diff(settings: &Settings, one: &Received) -> Result<String> {
-    let project = settings.projects.iter().find(|p| p.name == one.task.project);
+    let project = settings.projects.own(one.project());
     let root = &project.context("the project is no longer shared")?.root;
     let base = one.base.as_deref().context("nothing was changed")?;
     // The record could have been edited, and must not turn into an option for git.
@@ -433,7 +433,7 @@ fn clean_up(store: &Store) -> Result<()> {
             one.problem = Some("Thisbe was stopped while it was running".into());
             Ok(())
         })?;
-        let Some(project) = settings.projects.iter().find(|p| p.name == one.task.project) else {
+        let Some(project) = settings.projects.own(one.project()) else {
             continue;
         };
         // The folder comes from git and not from our file, which could name any folder.
@@ -476,7 +476,7 @@ fn text(command: &mut Command) -> Result<String> {
 /// Whether what is kept as a report could be sent, for the page.
 pub fn report_blocked(settings: &Settings, one: &Received) -> Vec<String> {
     let text = one.report.as_deref().unwrap_or_default();
-    match Content::new(one.task.project.clone(), &one.task.title, text) {
+    match Content::new(one.project().to_owned(), &one.task.title, text) {
         Ok(content) => content.blocked(settings),
         Err(error) => vec![format!("{error:#}")],
     }

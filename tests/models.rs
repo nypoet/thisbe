@@ -656,6 +656,31 @@ async fn nothing_leaves_without_permission_on_both_sides() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn models_keep_working_when_a_project_gets_another_name() {
+    let pair = Pair::ready().await;
+    pair.owner.lend(&pair.asker, &["gpu/fast"], 2);
+    pair.wait("the limit", async || {
+        pair.owner.store.settings().unwrap().models.lend[0].per_day == 2
+    })
+    .await;
+    assert_eq!(pair.ask("gpu/fast", "hi").await.status(), 200);
+
+    pair.owner
+        .approve(|s| s.rename_project("murmur", "whisper").unwrap());
+    thisbe::models::rename_used(&pair.owner.store, "murmur", "whisper").unwrap();
+    let theirs = || inbox::latest(&pair.asker.store, &pair.owner.id()).unwrap();
+    pair.wait("the new name", async || {
+        theirs().models.iter().any(|offer| offer.project == "whisper")
+            && theirs().projects.iter().any(|one| one.name == "whisper")
+    })
+    .await;
+    assert!(pair.models().await.iter().any(|model| model["available"] == true));
+    assert_eq!(pair.ask("gpu/fast", "hi").await.status(), 200);
+    // The limit counts on under the new name.
+    assert_eq!(pair.refused("gpu/fast").await, (429, "limit_reached".into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_owner_checks_everything_again() {
     let pair = Pair::ready().await;
     // The asker's machine still believes in the old offer, as a changed one would.

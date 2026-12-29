@@ -211,7 +211,7 @@ fn list(store: &Store, folder: Option<PathBuf>) -> Result<(String, Vec<Value>), 
         let Some(borrow) = settings.models.borrowed(&person, &project) else {
             continue;
         };
-        let latest = inbox::latest(store, &person.machine).map_err(|_| Refusal::Unavailable)?;
+        let latest = inbox::latest_here(store, &settings, &person).map_err(|_| Refusal::Unavailable)?;
         let told = told(&settings, &person, &project);
         let offers = latest.models.iter().filter(|offer| offer.is_for(&person, told));
         let models = offers.map(|offer| {
@@ -305,7 +305,7 @@ fn check(
         project: told(&settings, &person, &project).to_owned(),
         body: request::clean(body)?,
     };
-    let latest = inbox::latest(store, &person.machine).map_err(|_| Refusal::Unavailable)?;
+    let latest = inbox::latest_here(store, &settings, &person).map_err(|_| Refusal::Unavailable)?;
     let mut offers = latest.models.iter();
     let offer = offers.find(|offer| offer.is_for(&person, &ask.project) && offer.model == ask.model());
     let offer = offer.ok_or(Refusal::ModelOff)?;

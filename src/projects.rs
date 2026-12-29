@@ -7,7 +7,11 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, ensure};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
+use crate::approval::to_hex;
+use crate::links::{Listing, MAX_LISTED, MAX_NAMES};
+use crate::scan::PrivateWords;
 use crate::settings::Person;
 use crate::status::clean_line;
 
@@ -26,6 +30,12 @@ pub struct Project {
     /// Whether the person's agents may merge what others did for them, if every check passes.
     #[serde(default)]
     pub merge: bool,
+    /// Stays the same whatever the project is called. Projects from before have one that comes from their name.
+    #[serde(default)]
+    id: Option<String>,
+    /// What it was called before. Signed notes and tasks still say that.
+    #[serde(default)]
+    pub was: Vec<String>,
 }
 
 /// How much of a project someone gets.
@@ -44,6 +54,16 @@ fn everything() -> Sees {
 }
 
 impl Project {
+    fn id(&self) -> String {
+        let made = || to_hex(&Sha256::digest(format!("thisbe/project\0{}", self.name))[..16]);
+        self.id.clone().unwrap_or_else(made)
+    }
+
+    /// Whether this is or was its name.
+    pub(crate) fn is_called(&self, name: &str) -> bool {
+        self.name == name || self.was.iter().any(|was| was == name)
+    }
+
     pub fn sees(&self, person: &Person) -> Sees {
         let chosen = self.shares.iter().find(|(machine, _)| *machine == person.machine);
         match chosen {
@@ -95,8 +115,55 @@ impl Projects {
 
     /// What someone gets of the project with this name. Of one that isn't on the list, that is nothing.
     pub fn sees(&self, person: &Person, name: &str) -> Sees {
-        let project = self.0.iter().find(|project| project.name == name);
-        project.map_or(Sees::Nothing, |project| project.sees(person))
+        self.own(name)
+            .map_or(Sees::Nothing, |project| project.sees(person))
+    }
+
+    /// The project that is called this here, or was before. No two can share a name, also not an earlier one.
+    pub fn own(&self, name: &str) -> Option<&Project> {
+        self.0.iter().find(|project| project.is_called(name))
+    }
+
+    /// What a project is called now that had this name once.
+    pub fn now<'a>(&'a self, name: &'a str) -> &'a str {
+        self.own(name).map_or(name, |project| &project.name)
+    }
+
+    /// What someone is told about the projects that they get something of.
+    ///
+    /// Names with a private word stay here.
+    pub fn listed_for(&self, person: &Person, private: &PrivateWords) -> Vec<Listing> {
+        let fine = |name: &String| private.find(name).is_none();
+        let all = self
+            .0
+            .iter()
+            .filter(|one| one.sees(person) != Sees::Nothing && fine(&one.name));
+        all.take(MAX_LISTED)
+            .map(|one| Listing {
+                id: one.id(),
+                name: one.name.clone(),
+                was: one.was.iter().filter(|name| fine(name)).cloned().collect(),
+            })
+            .collect()
+    }
+
+    /// Gives a project another name. Returns the name it has then.
+    pub(crate) fn rename(&mut self, old: &str, new: &str) -> Result<String> {
+        let new = check_name(new)?;
+        ensure!(
+            self.0.iter().all(|p| p.name == old || !p.is_called(&new)),
+            "another project is or was called {new:?}"
+        );
+        let project = self.named(old)?;
+        if project.name != new {
+            project.id = Some(project.id());
+            let old = std::mem::replace(&mut project.name, new.clone());
+            project.was.retain(|was| *was != new);
+            project.was.push(old);
+            let extra = project.was.len().saturating_sub(MAX_NAMES);
+            project.was.drain(..extra);
+        }
+        Ok(new)
     }
 
     pub fn named(&mut self, name: &str) -> Result<&mut Project> {
@@ -110,11 +177,7 @@ impl Projects {
 
     /// Adds a project that only the person's own computers get.
     pub fn add(&mut self, name: &str, folder: &Path) -> Result<&mut Project> {
-        let name = clean_line("the project name", name, 40)?;
-        ensure!(
-            name != PRIVATE && name != ANY,
-            "a project can't be called {name:?}"
-        );
+        let name = check_name(name)?;
         let root =
             dunce::canonicalize(folder).with_context(|| format!("could not find {}", folder.display()))?;
         ensure!(
@@ -124,8 +187,8 @@ impl Projects {
         );
         ensure!(root.to_str().is_some(), "the folder's path is not valid text");
         ensure!(
-            self.0.iter().all(|p| p.name != name),
-            "a project called {name:?} is already on the list"
+            self.own(&name).is_none(),
+            "another project is or was called {name:?}"
         );
         ensure!(
             self.0.iter().all(|p| p.root != root),
@@ -138,6 +201,8 @@ impl Projects {
             shares: Vec::new(),
             others: Sees::Nothing,
             merge: false,
+            id: Some(crate::notes::new_id()?),
+            was: Vec::new(),
         });
         Ok(self.0.last_mut().expect("just added"))
     }
@@ -175,6 +240,15 @@ impl Projects {
             ..project.clone()
         })
     }
+}
+
+fn check_name(name: &str) -> Result<String> {
+    let name = clean_line("the project name", name, 40)?;
+    ensure!(
+        name != PRIVATE && name != ANY,
+        "a project can't be called {name:?}"
+    );
+    Ok(name)
 }
 
 /// Both sides must agree. The folder has to point into the project's git data, and the project has to

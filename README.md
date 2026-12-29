@@ -114,7 +114,8 @@ It starts Thisbe in the background, now and whenever you log in, and opens its
 page in your browser. The page takes you through the rest:
 
 1. Choose your name and a password.
-2. Choose the project to share. Give it the same name as the others do.
+2. Choose the project to share. You can call it what you like. If the others call it something else,
+   Thisbe asks which of your projects is which.
 3. Add Thisbe to your agent, and start a new session. For
    [some agents](#agents) the page does it for you. For others, it shows the MCP
    server to add.
@@ -405,6 +406,8 @@ because open ones keep using the old version's tools.
 | `thisbe words add "Big Client"` | Never sends a status containing these words |
 | `thisbe allow "..."` | Marks something the scan found as a false alarm |
 | `thisbe project show garden-planner Sam tasks` | Chooses what someone gets of a project: `nothing`, `tasks` or `everything` |
+| `thisbe project rename garden-planner garden` | Gives a project another name here; others keep the name they use |
+| `thisbe project link Sam beds garden-planner` | Says which of your projects is the one that someone else calls differently; without the last name, it is none of yours |
 | `thisbe project merge garden-planner agents` | Lets your agents merge what others did for you if every check passes; `ask` ends that |
 | `thisbe stop` | Stops sharing until you run `thisbe start` |
 | `thisbe people remove "Sam"` | Stops sharing with someone |

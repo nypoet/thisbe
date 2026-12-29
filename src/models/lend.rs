@@ -217,6 +217,7 @@ impl Lender {
         let mut ask: Ask = receive(&mut question, MAX_REQUEST, PATIENCE).await?;
         let machine = connection.remote_id();
         let mut current = self.current.clone();
+        self.name_here(&machine, &mut ask)?;
 
         let refused = permission(&current.borrow(), &machine, &ask).err();
         let result = match refused {
@@ -249,6 +250,18 @@ impl Lender {
         answer.finish()?;
         // Closing right away would lose what is still on its way.
         let _ = timeout(PATIENCE, answer.stopped()).await;
+        Ok(())
+    }
+
+    /// Replaces what the asker calls the project with its name here. One that is none of the owner's has no
+    /// name, so that only a permission for all projects covers it.
+    fn name_here(&self, machine: &EndpointId, ask: &mut Ask) -> Result<()> {
+        if ask.project != PRIVATE {
+            let listed = inbox::latest(&self.store, machine)?.projects;
+            let now = self.current.borrow();
+            let found = now.links.named(&now.projects, machine, &listed, &ask.project);
+            ask.project = found.map(|project| project.name.clone()).unwrap_or_default();
+        }
         Ok(())
     }
 
@@ -319,7 +332,7 @@ impl Lender {
         let mut given = match sent {
             Some(Ok(given)) if given.status().is_success() => given,
             other => {
-                uncount(&self.store, person, ask)?;
+                uncount(&self.store, person, &lent.project, ask)?;
                 let busy = match other {
                     None => true,
                     Some(sent) => sent.is_ok_and(|given| given.status().as_u16() == 429),

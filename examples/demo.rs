@@ -13,6 +13,7 @@ use anyhow::{Context, Result, ensure};
 use iroh::SecretKey;
 use serde_json::json;
 use thisbe::approval::{Approver, Owner, Purpose};
+use thisbe::links::Listing;
 use thisbe::models::{Offer, State};
 use thisbe::notes::{self, Content, Message, NewDraft, Note};
 use thisbe::projects::Sees;
@@ -74,6 +75,14 @@ fn main() -> Result<()> {
         serde_json::from_value(status)?,
         offers,
     )?;
+    // Sam calls the shared project something else, and has one that isn't here.
+    let listing = |id: char, name: &str| Listing {
+        id: id.to_string().repeat(32),
+        name: name.into(),
+        was: Vec::new(),
+    };
+    let listed = vec![listing('a', "Garden Planner"), listing('b', "recipes")];
+    inbox::save_projects(&store, &sam.machine, listed)?;
     let status = session(
         "Antigravity",
         "main",
