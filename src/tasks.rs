@@ -6,6 +6,7 @@
 //!
 //! An agent can only draft a task, unless its person allowed free sharing with someone.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -328,6 +329,137 @@ pub struct Received {
     /// What went wrong. Never sent.
     #[serde(default)]
     pub problem: Option<String>,
+}
+
+/// A task on one of the person's computers, as their other ones show it. Nothing can be done with it there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub id: String,
+    /// Whether it is for someone else, and not from them.
+    pub sent: bool,
+    /// The other person's name on that computer.
+    pub person: String,
+    pub agent: String,
+    pub project: String,
+    pub title: String,
+    pub body: String,
+    pub at: u64,
+    pub draft: bool,
+    pub approved: bool,
+    pub withdrawn: bool,
+    pub progress: Option<Progress>,
+    pub waits_for: Option<WaitsFor>,
+    pub report: Option<String>,
+}
+
+const MAX_SHOWN: usize = 50;
+const SHOWN: &str = "tasks.json";
+
+impl Shown {
+    fn check(&self) -> Result<()> {
+        full_id(&self.id)?;
+        for name in [&self.person, &self.agent] {
+            ensure!(
+                clean_line("a name", name, 40)? == *name,
+                "a name has extra spaces"
+            );
+        }
+        Content::new(self.project.clone(), &self.title, &self.body)?.check()?;
+        let report = self.report.as_deref().map(notes::clean_body);
+        report.transpose().map(drop)
+    }
+}
+
+/// The newest tasks here, for the person's other computers. Each one has to pass the same scan as if it were
+/// sent to someone else.
+pub(crate) fn overview(store: &Store, settings: &Settings) -> Result<Vec<Shown>> {
+    if !store.path("tasks").exists() {
+        return Ok(Vec::new());
+    }
+    let person = |machine: EndpointId| settings.people.with_machine(&machine);
+    let passes = |task: &Task| task.content().blocked(settings).is_empty();
+    let mut all = Vec::new();
+    for one in all_sent(store)? {
+        if let Some(person) = person(one.task.to).filter(|_| passes(&one.task)) {
+            all.push(Shown {
+                sent: true,
+                person: person.name.clone(),
+                draft: !one.send,
+                approved: one.approval.is_some(),
+                withdrawn: one.withdrawn,
+                progress: one.progress,
+                waits_for: one.waits_for,
+                report: one.report,
+                ..Shown::new(one.task, one.agent)
+            });
+        }
+    }
+    let received = all_received(store)?;
+    let not_taken = Progress::Ended {
+        reason: Reason::NotTaken,
+    };
+    for one in received.iter().filter(|one| one.progress != not_taken) {
+        if let Some(person) = person(one.from).filter(|_| passes(&one.task)) {
+            let may_show = crate::runner::report_blocked(settings, one).is_empty();
+            all.push(Shown {
+                person: person.name.clone(),
+                approved: is_approved(store, person, one),
+                progress: Some(one.progress.clone()),
+                waits_for: waits_for(settings, &received, one),
+                report: one.report.clone().filter(|_| may_show),
+                ..Shown::new(one.task.clone(), one.agent.clone())
+            });
+        }
+    }
+    all.sort_by_key(|one| std::cmp::Reverse(one.at));
+    all.truncate(MAX_SHOWN);
+    Ok(all)
+}
+
+impl Shown {
+    fn new(task: Task, agent: String) -> Self {
+        Shown {
+            id: task.id,
+            sent: false,
+            person: String::new(),
+            agent,
+            project: task.project,
+            title: task.title,
+            body: task.body,
+            at: task.written_at,
+            draft: false,
+            approved: false,
+            withdrawn: false,
+            progress: None,
+            waits_for: None,
+            report: None,
+        }
+    }
+}
+
+/// Keeps what one of the person's own computers shows.
+pub(crate) fn receive_overview(store: &Store, computer: &Person, all: serde_json::Value) -> Result<()> {
+    ensure!(computer.mine, "only the person's own computers show their tasks");
+    let all: Vec<Shown> = serde_json::from_value(all)?;
+    ensure!(all.len() <= MAX_SHOWN, "too many tasks");
+    all.iter().try_for_each(Shown::check)?;
+    store.write(&crate::inbox::file_of(&computer.machine, SHOWN), &all)
+}
+
+/// The tasks on the person's other computers, each with the computer's name. Without those that are here too.
+pub fn elsewhere(store: &Store, settings: &Settings) -> Result<Vec<(String, Shown)>> {
+    let sent = all_sent(store)?.into_iter().map(|one| one.task.id);
+    let received = all_received(store)?.into_iter().map(|one| one.task.id);
+    let mut known: HashSet<String> = sent.chain(received).collect();
+    let mut found = Vec::new();
+    for computer in settings.people.iter().filter(|person| person.mine) {
+        let file = crate::inbox::file_of(&computer.machine, SHOWN);
+        let all: Vec<Shown> = store.read(&file)?.unwrap_or_default();
+        for one in all.into_iter().filter(|one| known.insert(one.id.clone())) {
+            found.push((computer.name.clone(), one));
+        }
+    }
+    Ok(found)
 }
 
 /// The person's approval to start exactly this task.

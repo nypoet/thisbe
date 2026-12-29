@@ -39,6 +39,8 @@ All notable changes to this project are documented here. The format follows
 - Tasks from other people only run in the background with an API key and never on a
   subscription. Thisbe checks before each one which account the agent uses.
 - Codex can work in the background, on Linux with limits that are tried before each task.
+- Your computers show each other's tasks and get the notes that your agents share freely, and
+  the page says which computer it belongs to.
 - Tasks can be taken back until they start, and finished ones have a list of their own.
 - Sharing freely: for a person and project you choose, your agents' notes, tasks and
   reports are sent without asking each time.

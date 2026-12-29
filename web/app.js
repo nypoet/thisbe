@@ -98,7 +98,8 @@ function render() {
   }
   $("lock").hidden = !unlocked;
   if (unlocked) $("lock").textContent = `Lock (${Math.ceil((unlocked.until - performance.now()) / 60000)} min)`;
-  document.title = waiting() ? `(${waiting()}) Thisbe` : "Thisbe";
+  $("computer").textContent = state.computer ? `on ${state.computer}` : "";
+  document.title = `${waiting() ? `(${waiting()}) ` : ""}Thisbe${state.computer ? ` · ${state.computer}` : ""}`;
   if (settings) {
     const [, page, name] = location.hash.split("/");
     $("settings").classList.toggle("chosen", Boolean(page));
@@ -421,7 +422,7 @@ const isWaiting = (task) => task.progress?.state === "waiting";
 const isTakenBack = (task) => task.withdrawn && (!task.progress || isWaiting(task));
 const isOver = (task) => isTakenBack(task) || ["finished", "ended"].includes(task.progress?.state);
 /** Whether the person still has to decide something about it. */
-const needsYou = (task) => (task.from ? (isWaiting(task) && ["approval", "limit"].includes(task.waits_for)) || (task.report && !task.report_shared && task.progress.state === "finished") : !task.sent);
+const needsYou = (task) => !task.on && (task.from ? (isWaiting(task) && ["approval", "limit"].includes(task.waits_for)) || (task.report && !task.report_shared && task.progress.state === "finished") : !task.sent);
 const waiting = () => state.drafts.length + [...state.tasks.sent, ...state.tasks.received].filter(needsYou).length;
 
 const reasons = {
@@ -434,7 +435,7 @@ const WAITS_THERE = { approval: "Waiting for their approval", agent: "Allowed, w
 
 function progressOf(task) {
   const { progress } = task;
-  if (!task.from && !task.sent) return "Draft";
+  if (!task.from && !task.sent) return task.on ? "Draft, waiting for your approval" : "Draft";
   if (isTakenBack(task)) return reasons.withdrawn;
   if (!progress) return "On its way";
   return { waiting: (task.from ? WAITS_HERE : WAITS_THERE)[task.waits_for] ?? (task.from ? "Waiting for you" : "Waiting for them"), working: task.stopping ? "Stopping" : "Working", finished: "Finished", ended: reasons[progress.reason] }[progress.state];
@@ -447,9 +448,9 @@ const writerOf = (task) => (task.from
 const taskRow = (task) => h("li", {}, h("a", { href: `#task/${task.id}`, "aria-current": isOpen("task", task.id) },
   h("b", {}, task.title),
   byline(task.from ? `Task from ${task.from}` : `Task for ${task.to}`,
-    task.from && task.progress.state === "finished" && !task.report_shared && task.report ? "report to approve" : progressOf(task), ago(task.at))));
+    task.from && task.progress.state === "finished" && !task.report_shared && task.report ? "report to approve" : progressOf(task), ago(task.at), task.on && `on ${task.on}`)));
 
-const allTasks = () => [...state.tasks.received, ...state.tasks.sent].filter((task) => !needsYou(task)).sort((a, b) => b.at - a.at);
+const allTasks = () => [...state.tasks.received, ...state.tasks.sent, ...state.tasks.elsewhere].filter((task) => !needsYou(task)).sort((a, b) => b.at - a.at);
 
 function taskList() {
   const all = allTasks();
@@ -481,8 +482,15 @@ const tellAgent = (...more) => [h("p", {}, "Open your agent in this project and 
   quiet("Or tell it once: “Wait for Thisbe tasks.” It then takes each one you allow. It gets the text above, works in your own copy of the project, and reports when it is done. ", ...more)];
 
 function taskPane(id) {
-  const task = [...state.tasks.received, ...state.tasks.sent].find((one) => one.id === id);
+  const task = [...state.tasks.received, ...state.tasks.sent, ...state.tasks.elsewhere].find((one) => one.id === id);
   if (!task) return null;
+  if (task.on) {
+    return { from: [Math.floor(state.now / 60), task], make: () => [h("h1", {}, task.title),
+      byline(task.from ? `Task from ${task.from}` : `Task for ${task.to}`, task.project, progressOf(task), ago(task.at)), byline(writerOf(task)),
+      h("p", {}, "This task is on your computer ", h("b", {}, task.on), ". To approve, stop or delete it, or to see what it changed, open Thisbe there."),
+      h("div", { class: "text exact" }, task.body),
+      task.report && [h("h2", {}, task.from ? "What your agent reported" : `Report from ${task.to}’s agent`), h("div", { class: "text exact" }, task.report)]] };
+  }
   const proof = { id, seal: task.seal };
   const canSend = !task.from && state.tasks.rules.some((rule) => rule.person === task.to && rule.project === task.project && rule.send_per_day !== null);
   const end = (label) => button(label, async () => { await act("end-task", { id }).catch(() => {}); refresh(); });

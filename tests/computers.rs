@@ -11,10 +11,11 @@ use iroh::{EndpointId, SecretKey};
 use serde_json::{Value, json};
 use thisbe::approval::{Purpose, Signed};
 use thisbe::network::Network;
+use thisbe::notes::{self, NewDraft};
 use thisbe::pairing::{self, Invite, Me, Meet};
 use thisbe::settings::{Person, Settings};
 use thisbe::store::Store;
-use thisbe::tasks::Rule;
+use thisbe::tasks::{self, NewTask, Progress, Rule};
 use thisbe::{computers, daemon, inbox, sessions};
 
 const PASSWORD: &str = "correct horse battery";
@@ -193,6 +194,70 @@ async fn a_new_computer_is_connected_after_one_approval_on_each_side() {
     wait("Sam's news", || hears(&laptop, &sam, "Not for it")).await;
     assert!(!hears(&desktop, &sam, "Not for it"));
     first.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_computers_show_the_same_notes_and_tasks_and_others_do_not() {
+    let [laptop, desktop] = [(); 2].map(|()| Machine::new("Alex"));
+    let (sam, robin) = (Machine::new("Sam"), Machine::new("Robin"));
+    meet(&laptop, "Alex", &sam, "Sam");
+    meet(&laptop, "Alex", &robin, "Robin");
+    join_own(&laptop, "laptop", &desktop, "desktop");
+    laptop.approve(|s| s.tasks.allow(Rule::free(sam.id(), "murmur".into(), false)));
+    sam.approve(|s| s.tasks.take = true);
+
+    let draft = |title| NewDraft {
+        agent: "Agent",
+        title,
+        body: "Text.",
+        ..NewDraft::default()
+    };
+    let id = notes::draft(&laptop.store, &laptop.project, draft("Shared freely")).unwrap();
+    assert_eq!(notes::share_freely(&laptop.store, &id).unwrap(), ["Sam"]);
+    let send = |title, body, alone| {
+        let new = NewTask {
+            agent: "Agent",
+            to: "Sam",
+            title,
+            body,
+        };
+        tasks::draft(&laptop.store, &laptop.project, new, alone)
+            .unwrap()
+            .0
+    };
+    let sent = send("Fix the readme", "Please.", true);
+
+    let network = Network::Private(MemoryLookup::new());
+    for machine in [&laptop, &desktop, &sam, &robin] {
+        let (store, network) = (machine.store.clone(), network.clone());
+        tokio::spawn(daemon::run(store, network, std::future::pending()));
+    }
+    let has_note = |machine: &Machine| {
+        let all = notes::all(&machine.store, &machine.settings()).unwrap();
+        all.notes.iter().any(|note| note.content.title == "Shared freely")
+    };
+    let shown = |machine: &Machine| tasks::elsewhere(&machine.store, &machine.settings()).unwrap();
+    wait("the note", || has_note(&desktop) && has_note(&sam)).await;
+    wait("the task", || {
+        shown(&desktop).iter().any(|(computer, one)| {
+            (computer.as_str(), &one.id, one.person.as_str()) == ("laptop", &sent, "Sam")
+                && one.sent
+                && one.progress == Some(Progress::Waiting)
+        })
+    })
+    .await;
+    // What waits for approval is shown too, unless it has a private word in it.
+    send("A draft", "Please.", false);
+    send("About Bluebird", "Please.", false);
+    wait("the drafts", || shown(&desktop).len() == 3).await;
+    laptop.approve(|s| s.private_words.add("bluebird").map(drop).unwrap());
+    wait("the private word", || shown(&desktop).len() == 2).await;
+    // It is the same task on Sam's computer, and nobody else learns anything.
+    assert!(shown(&sam).is_empty() && shown(&robin).is_empty() && !has_note(&robin));
+
+    // It goes when the computer is removed.
+    desktop.approve(|s| s.remove_person("laptop").unwrap());
+    assert!(shown(&desktop).is_empty());
 }
 
 #[test]

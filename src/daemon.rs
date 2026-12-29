@@ -30,7 +30,7 @@ use crate::sessions;
 use crate::settings::{KeyChange, People, Settings};
 use crate::status::{Outcome, OutgoingStatus, prepare};
 use crate::store::Store;
-use crate::tasks;
+use crate::tasks::{self, Shown};
 use crate::version::{self, Version};
 use crate::web;
 
@@ -69,6 +69,9 @@ struct Outgoing {
     /// For the person's own computers, so that they can have the same approval password.
     #[serde(skip_serializing_if = "Option::is_none")]
     owner: Option<Owner>,
+    /// For the person's own computers: the tasks on this one, if that changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tasks: Option<Vec<Shown>>,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +86,9 @@ struct IncomingMessage {
     computers: Option<Signed>,
     #[serde(default)]
     owner: Option<Owner>,
+    /// Read later, so that something new in it doesn't stop the rest.
+    #[serde(default)]
+    tasks: Option<serde_json::Value>,
 }
 
 /// What may be sent right now, and to whom.
@@ -101,6 +107,8 @@ pub(crate) struct Current {
     sessions: Vec<OutgoingStatus>,
     notes: Arc<Vec<OutgoingNote>>,
     tasks: Vec<(EndpointId, tasks::Message)>,
+    /// The tasks here, for the person's other computers.
+    overview: Vec<Shown>,
     key_changes: Vec<KeyChange>,
     lists: Option<Lists>,
     owner: Option<Owner>,
@@ -286,9 +294,19 @@ fn look(
         Ok(tasks) => tasks,
         Err(error) => return (None, Err(error)),
     };
+    let overview = if settings.people.iter().any(|person| person.mine) {
+        tasks::overview(store, &settings)
+    } else {
+        Ok(Vec::new())
+    };
+    let overview = match overview {
+        Ok(overview) => overview,
+        Err(error) => return (None, Err(error)),
+    };
     let current = Current {
         version: 0,
         tasks,
+        overview,
         sessions: shareable(&settings, &reports),
         people: settings.people,
         projects: settings.projects.iter().map(|p| p.name.clone()).collect(),
@@ -328,8 +346,14 @@ fn without_times(current: &Current) -> Result<String> {
         session["updated_at"] = 0.into();
     }
     Ok(format!(
-        "{:?}{:?}{:?}{:?}{}{:?}{value}",
-        current.people, current.lists, current.projects, current.models, current.paused, current.working
+        "{:?}{:?}{:?}{:?}{}{:?}{:?}{value}",
+        current.people,
+        current.lists,
+        current.projects,
+        current.models,
+        current.paused,
+        current.working,
+        current.overview
     ))
 }
 
@@ -439,13 +463,16 @@ async fn send_updates(
     machine: &EndpointId,
     current: &mut watch::Receiver<Arc<Current>>,
 ) -> Result<()> {
+    let mut shown = None;
     loop {
         let now = current.borrow_and_update().clone();
         // Checked for every message, right before sending.
         let Some(person) = now.people.with_machine(machine) else {
             return Ok(());
         };
+        let overview = Some(&now.overview).filter(|all| person.mine && shown.as_ref() != Some(*all));
         let mut message = Outgoing {
+            tasks: overview.cloned(),
             version: version::this(),
             sessions: now.sessions.clone(),
             models: models::offers(&now.models, machine, now.paused, &now.working),
@@ -453,11 +480,15 @@ async fn send_updates(
             owner: now.owner.clone().filter(|_| person.mine),
         };
         while serde_json::to_vec(&message)?.len() > MAX_MESSAGE {
-            message.sessions.pop();
+            // The oldest task goes first.
+            if message.tasks.as_mut().and_then(Vec::pop).is_none() {
+                message.sessions.pop();
+            }
         }
         let mut stream = timeout(PATIENCE, connection.open_uni()).await??;
         timeout(PATIENCE, send(&mut stream, &message)).await??;
         stream.finish()?;
+        shown = Some(now.overview.clone());
 
         let sent = Instant::now();
         let news = current.wait_for(|c| c.version != now.version);
@@ -647,6 +678,11 @@ async fn receive_updates(
                     && let Some(owner) = &message.owner
                 {
                     computers::receive_owner(&store, &person, owner)?;
+                }
+                if let Some(all) = message.tasks
+                    && let Err(error) = tasks::receive_overview(&store, &person, all)
+                {
+                    eprintln!("Ignored the tasks on {:?}: {error:#}", person.name);
                 }
                 inbox::save(
                     &store,

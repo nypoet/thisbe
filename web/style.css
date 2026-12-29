@@ -23,6 +23,7 @@ main:focus, #pane:focus, #list:focus { outline: none; }
 
 header { display: flex; align-items: center; gap: 1rem; padding: 0 1.25rem; background: var(--card); border-bottom: 1px solid var(--line); }
 .name { display: flex; align-items: center; gap: .6rem; padding: .7rem 0; color: inherit; font-weight: 650; font-size: 1.07rem; text-decoration: none; }
+.name .quiet { font-weight: 400; font-size: .92rem; }
 nav { display: flex; gap: 1.25rem; margin-left: auto; align-self: stretch; }
 nav a { display: flex; align-items: center; border-block: 2px solid transparent; color: var(--quiet); text-decoration: none; }
 nav .button { align-self: center; }

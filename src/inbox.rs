@@ -238,6 +238,11 @@ pub fn tidy(store: &Store, settings: &Settings) -> Result<()> {
     Ok(())
 }
 
+/// Another file about this machine, which goes when it is no longer connected.
+pub(crate) fn file_of(machine: &EndpointId, what: &str) -> PathBuf {
+    Path::new(FOLDER).join(format!("{machine}.{what}"))
+}
+
 fn latest_file(machine: &EndpointId) -> PathBuf {
     Path::new(FOLDER).join(format!("{machine}.json"))
 }

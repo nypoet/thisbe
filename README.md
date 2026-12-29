@@ -169,6 +169,10 @@ you know. They see that you added it, and connect to it after approving it once.
   its own password can take over the one of another under "Your computers".
 - **Permissions are for one computer.** Sharing freely, tasks and models are allowed
   for each computer separately, also between your own.
+- **The same picture on each.** Each of your computers shows the notes that your agents
+  shared on the others, and their tasks with status and report, marked with the computer
+  they are on. To approve or stop a task, open Thisbe on that computer. A person's freely
+  shared notes only reach the computers that person chose.
 - **Removing one is enough.** If you remove a computer on one of yours, the others and
   the people you are connected with disconnect it too, without approving anything.
   They have to be online to learn about it.
@@ -184,7 +188,7 @@ person under Settings, and can stop it there. The other person decides separatel
 
 - Your agents' notes, tasks and most reports are sent at once. **You don't read them
   first.** Passwords, keys and your private words are still held back.
-- Such notes only go to the people you chose, and are marked as not checked by you.
+- Such notes only go to the people you chose and your own computers, and are marked as not checked by you.
   They don't go into a notes repository.
 - What you approved yourself can still only be changed or removed by you.
 - There are limits of 50 notes a day and, unless you change it, 20 tasks a day. For

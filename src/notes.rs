@@ -170,7 +170,7 @@ impl Content {
 }
 
 /// Ordinary text of several lines, without characters that can hide something from the person.
-fn clean_body(text: &str) -> Result<String> {
+pub(crate) fn clean_body(text: &str) -> Result<String> {
     let text = text.replace("\r\n", "\n");
     let text = text.trim_matches('\n').trim_end();
     ensure!(!text.trim().is_empty(), "the text is empty");
@@ -553,7 +553,7 @@ pub struct OutgoingNote {
     signed: Signed,
     /// Whether the person approved it for everyone they are connected with.
     approved: bool,
-    /// If they did not: the machines that get such notes.
+    /// If they did not: the machines that get such notes, which always include the person's own.
     free_for: Vec<EndpointId>,
 }
 
@@ -592,6 +592,7 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<OutgoingNote>>
             free_for: match &saved.note.content {
                 Some(content) if !saved.approved => free_for(settings, &content.project)
                     .into_iter()
+                    .chain(settings.people.iter().filter(|person| person.mine))
                     .map(|person| person.machine)
                     .collect(),
                 _ => Vec::new(),

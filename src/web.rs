@@ -415,6 +415,14 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
             "progress": one.progress, "report": one.report, "withdrawn": one.withdrawn, "waits_for": one.waits_for,
         })
     });
+    let elsewhere = tasks::elsewhere(store, settings)?.into_iter().map(|(computer, one)| {
+        json!({
+            "on": computer, "id": one.id, "from": (!one.sent).then_some(&one.person), "to": one.sent.then_some(&one.person),
+            "agent": one.agent, "project": one.project, "title": one.title, "body": one.body, "at": one.at.min(now()),
+            "sent": !one.draft, "approved": one.approved, "progress": one.progress, "report": one.report,
+            "withdrawn": one.withdrawn, "waits_for": one.waits_for,
+        })
+    });
     let not_taken = Progress::Ended {
         reason: Reason::NotTaken,
     };
@@ -458,6 +466,7 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
         "minutes": if settings.tasks.minutes > 0 { settings.tasks.minutes } else { runner::DEFAULT_MINUTES },
         "sent": sent.collect::<Vec<_>>(),
         "received": received.collect::<Vec<_>>(),
+        "elsewhere": elsewhere.collect::<Vec<_>>(),
         "rules": rules.collect::<Vec<_>>(),
     }))
 }
