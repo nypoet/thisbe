@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
 use crate::approval::{Approver, Purpose, Signed, open_free, open_signed, sign_freely, to_hex};
+use crate::links::{Listing, label};
 use crate::notes::{self, Content, full_id, new_id};
+use crate::projects::Sees;
 use crate::settings::{KeyChange, Person, Settings};
 use crate::status::clean_line;
 use crate::store::{Store, now};
@@ -293,6 +295,9 @@ pub enum Message {
         /// its own, because older versions would refuse that and then get nothing else. They ignore this.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         withdrawn: bool,
+        /// What the project is called there, because the task can arrive before the status that says so.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listed: Option<Box<Listing>>,
     },
     Progress {
         id: String,
@@ -360,6 +365,9 @@ pub struct Sent {
 pub struct Received {
     pub from: EndpointId,
     pub task: Task,
+    /// What the project was called here when it came, if that was something else.
+    #[serde(default)]
+    here: Option<String>,
     pub agent: String,
     pub approval: Option<Signed>,
     pub received_at: u64,
@@ -442,10 +450,17 @@ pub(crate) fn overview(store: &Store, settings: &Settings) -> Result<Vec<Shown>>
         return Ok(Vec::new());
     }
     let person = |machine: EndpointId| settings.people.with_machine(&machine);
-    let passes = |task: &Task| task.content().blocked(settings).is_empty();
+    let passes = |task: &Task, project: &str| {
+        let project = project.to_owned();
+        let content = Content {
+            project,
+            ..task.content()
+        };
+        content.blocked(settings).is_empty()
+    };
     let mut all = Vec::new();
     for one in all_sent(store)? {
-        if let Some(person) = person(one.task.to).filter(|_| passes(&one.task)) {
+        if let Some(person) = person(one.task.to).filter(|_| passes(&one.task, &one.task.project)) {
             all.push(Shown {
                 sent: true,
                 person: person.name.clone(),
@@ -455,6 +470,7 @@ pub(crate) fn overview(store: &Store, settings: &Settings) -> Result<Vec<Shown>>
                 progress: one.progress,
                 waits_for: one.waits_for,
                 report: one.report,
+                project: settings.projects.now(&one.task.project).to_owned(),
                 ..Shown::new(one.task, one.agent)
             });
         }
@@ -464,7 +480,7 @@ pub(crate) fn overview(store: &Store, settings: &Settings) -> Result<Vec<Shown>>
         reason: Reason::NotTaken,
     };
     for one in received.iter().filter(|one| one.progress != not_taken) {
-        if let Some(person) = person(one.from).filter(|_| passes(&one.task)) {
+        if let Some(person) = person(one.from).filter(|_| passes(&one.task, one.project())) {
             let may_show = crate::runner::report_blocked(settings, one).is_empty();
             all.push(Shown {
                 person: person.name.clone(),
@@ -472,6 +488,7 @@ pub(crate) fn overview(store: &Store, settings: &Settings) -> Result<Vec<Shown>>
                 progress: Some(one.progress.clone()),
                 waits_for: waits_for(settings, &received, one),
                 report: one.report.clone().filter(|_| may_show),
+                project: settings.projects.now(one.project()).to_owned(),
                 ..Shown::new(one.task.clone(), one.agent.clone())
             });
         }
@@ -520,7 +537,10 @@ pub fn elsewhere(store: &Store, settings: &Settings) -> Result<Vec<(String, Show
     for computer in settings.people.iter().filter(|person| person.mine) {
         let file = crate::inbox::file_of(&computer.machine, SHOWN);
         let all: Vec<Shown> = store.read(&file)?.unwrap_or_default();
-        for one in all.into_iter().filter(|one| known.insert(one.id.clone())) {
+        let listed = crate::inbox::latest(store, &computer.machine)?.projects;
+        for mut one in all.into_iter().filter(|one| known.insert(one.id.clone())) {
+            let here = (settings.links).named(&settings.projects, &computer.machine, &listed, &one.project);
+            one.project = label(&settings.projects, here, &computer.name, &one.project);
             found.push((computer.name.clone(), one));
         }
     }
@@ -537,7 +557,20 @@ struct Start {
 impl Received {
     /// Identifies what the person was shown.
     pub fn seal(&self) -> String {
-        seal(&(&self.from, &self.task, &self.agent, &self.report))
+        seal(&(&self.from, &self.task, &self.agent, &self.report, &self.here))
+    }
+
+    /// What the person approves when it may start: the task, and in which project.
+    fn start_seal(&self) -> String {
+        match &self.here {
+            None => seal(&self.task),
+            Some(here) => seal(&(&self.task, here)),
+        }
+    }
+
+    /// The name of its project here, as it was then.
+    pub fn project(&self) -> &str {
+        self.here.as_deref().unwrap_or(&self.task.project)
     }
 
     pub fn report_shared(&self) -> bool {
@@ -617,7 +650,8 @@ pub fn draft(store: &Store, folder: &Path, new: NewTask, alone: bool) -> Result<
 /// Whether the person allowed their agents to send this without asking.
 fn may_go_alone(settings: &Settings, sent: &[Sent], one: &Sent) -> bool {
     let task = &one.task;
-    let rule = settings.tasks.rule(&task.to, &task.project);
+    let now = |task: &Task| settings.projects.now(&task.project).to_owned();
+    let rule = settings.tasks.rule(&task.to, &now(task));
     let Some(limit) = rule.and_then(|rule| rule.send_per_day) else {
         return false;
     };
@@ -625,7 +659,7 @@ fn may_go_alone(settings: &Settings, sent: &[Sent], one: &Sent) -> bool {
         other.send
             && other.approval.is_none()
             && other.task.id != task.id
-            && (other.task.to, &other.task.project) == (task.to, &task.project)
+            && (other.task.to, now(&other.task)) == (task.to, now(task))
             && other.task.written_at <= task.written_at
             && other.task.written_at + DAY > task.written_at
     });
@@ -709,7 +743,7 @@ pub fn let_go(store: &Store, settings: &Settings) -> Result<usize> {
         }
     }
     for one in all_received(store)? {
-        if one.progress == Progress::Waiting && !settings.is_shown(&one.from, &one.task.project) {
+        if one.progress == Progress::Waiting && !settings.is_shown(&one.from, one.project()) {
             let progress = Progress::Ended {
                 reason: Reason::NotTaken,
             };
@@ -737,6 +771,13 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<(EndpointId, M
     let old_keys = settings.key_changes.iter().map(|change| change.old_key.as_str());
     let keys: Vec<_> = [owner.public_key()].into_iter().chain(old_keys).collect();
     let me = store.machine_key()?.public();
+    let listed = |task: &Task| {
+        let project = settings.projects.now(&task.project);
+        let all = settings
+            .projects
+            .listed_for(settings.people.with_machine(&task.to)?, &settings.private_words);
+        all.into_iter().find(|one| one.name == project)
+    };
     let busy = received.iter().any(runs_alone);
     for one in &sent {
         let old = one.task.written_at + WAIT_SECONDS < now();
@@ -767,6 +808,7 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<(EndpointId, M
                     agent: one.agent.clone(),
                     approval: one.approval.clone(),
                     withdrawn: false,
+                    listed: listed(&one.task).map(Box::new),
                 },
             ));
         }
@@ -777,14 +819,14 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<(EndpointId, M
         .collect();
     for (one, waits_for) in received.into_iter().zip(waits) {
         // Checked again, because only an approved report may leave.
-        let shown = settings.is_shown(&one.from, &one.task.project);
-        let report = one.report_approval.filter(|_| shown).filter(|signed| {
+        let shown = settings.is_shown(&one.from, one.project());
+        let report = one.report_approval.clone().filter(|_| shown).filter(|signed| {
             keys.iter().any(|key| {
                 open_signed::<Report>(key, Purpose::TaskReport, signed)
                     .is_ok_and(|report| report.task == one.task.id)
-            }) || (settings.tasks.shares_freely(&one.from, &one.task.project)
+            }) || (settings.shares_freely(&one.from, one.project())
                 && open_free::<Report>(&me, Purpose::FreeReport, signed).is_ok_and(|report| {
-                    report.task == one.task.id && report_is_clean(settings, &one.task, &report)
+                    report.task == one.task.id && report_is_clean(settings, &one, &report)
                 }))
         });
         messages.push((
@@ -812,6 +854,7 @@ fn withdrawal(task: &Task) -> Message {
         agent: gone,
         approval: None,
         withdrawn: true,
+        listed: None,
     }
 }
 
@@ -836,7 +879,8 @@ pub fn receive(store: &Store, person: &Person, message: Message) -> Result<()> {
             agent,
             approval,
             withdrawn: false,
-        } => receive_task(store, person, task, agent, approval),
+            listed,
+        } => receive_task(store, person, task, agent, approval, listed.map(|one| *one)),
         Message::Progress {
             id,
             progress,
@@ -855,8 +899,10 @@ fn receive_task(
     task: Task,
     agent: String,
     approval: Option<Signed>,
+    listed: Option<Listing>,
 ) -> Result<()> {
     task.check()?;
+    listed.iter().try_for_each(Listing::check)?;
     ensure!(
         task.to == store.machine_key()?.public(),
         "this task is for another machine"
@@ -881,7 +927,15 @@ fn receive_task(
     }
     let settings = store.settings()?;
     // Someone who gets nothing of the project gets the same answer as if there were none.
-    let taken = settings.tasks.take && settings.is_shown(&person.machine, &task.project);
+    let listed = match listed {
+        Some(one) => vec![one],
+        None => crate::inbox::latest(store, &person.machine)?.projects,
+    };
+    let project = (settings.links).named(&settings.projects, &person.machine, &listed, &task.project);
+    let taken = settings.tasks.take && project.is_some_and(|project| project.sees(person) != Sees::Nothing);
+    let here = project
+        .map(|project| project.name.clone())
+        .filter(|name| *name != task.project);
     let progress = if taken {
         Progress::Waiting
     } else {
@@ -891,6 +945,7 @@ fn receive_task(
     };
     let new = Received {
         from: person.machine,
+        here,
         agent,
         approval,
         received_at: now(),
@@ -994,7 +1049,7 @@ pub fn accept(store: &Store, approver: &Approver, id: &str, seal: &str, level: L
         ensure!(one.progress == Progress::Waiting, "it is no longer waiting");
         ensure!(one.seal() == seal, "this task has changed; read it again");
         let start = Start {
-            task: self::seal(&one.task),
+            task: one.start_seal(),
             level,
         };
         one.start = Some(approver.sign(Purpose::TaskStart, &start)?);
@@ -1018,7 +1073,7 @@ pub fn for_session(store: &Store, folder: &Path) -> Result<Vec<Received>> {
     let allowed = |one: &Received| {
         // What was approved on another computer of the person doesn't start here.
         if one.task.to != me
-            || one.task.project != project.name
+            || settings.projects.now(one.project()) != project.name
             || !settings.is_shown(&one.from, &project.name)
         {
             return false;
@@ -1027,7 +1082,7 @@ pub fn for_session(store: &Store, folder: &Path) -> Result<Vec<Received>> {
         if let Some(signed) = &one.start {
             let start = owner.open::<Start>(Purpose::TaskStart, signed);
             return one.progress == Progress::Working
-                && start.is_ok_and(|start| start.level == Level::Session && start.task == seal(&one.task));
+                && start.is_ok_and(|start| start.level == Level::Session && start.task == one.start_seal());
         }
         // Allowed in advance. If they can start in the background, that is where they run.
         settings.tasks.take
@@ -1047,12 +1102,12 @@ pub fn for_session(store: &Store, folder: &Path) -> Result<Vec<Received>> {
 
 /// Ends a task that an open session worked on. Returns whether the report is sent without asking.
 pub fn finish(store: &Store, folder: &Path, id: &str, report: &str) -> Result<bool> {
-    let known = for_session(store, folder)?.into_iter().map(|one| one.task);
-    let mut found = known.filter(|task| id.len() >= 8 && task.id.starts_with(id));
-    let task = found
-        .next()
+    let mut known = for_session(store, folder)?.into_iter();
+    let one = known
+        .find(|one| id.len() >= 8 && one.task.id.starts_with(id))
         .context("your user approved no such task for this project")?;
-    let content = Content::new(task.project, &task.title, report)?;
+    let content = Content::new(one.project().to_owned(), &one.task.title, report)?;
+    let task = one.task;
     let reasons = content.blocked(&store.settings()?);
     ensure!(
         reasons.is_empty(),
@@ -1096,7 +1151,7 @@ pub fn approve_report(store: &Store, approver: &Approver, id: &str, seal: &str) 
     change_received(store, id, |one| {
         ensure!(one.seal() == seal, "the report has changed; read it again");
         let text = one.report.clone().context("there is no report")?;
-        let content = Content::new(one.task.project.clone(), &one.task.title, &text)?;
+        let content = Content::new(one.project().to_owned(), &one.task.title, &text)?;
         let reasons = content.blocked(&settings);
         ensure!(reasons.is_empty(), "this can't be sent: {}", reasons.join("; "));
         let report = Report {
@@ -1121,17 +1176,15 @@ pub(crate) fn share_report(store: &Store, id: &str) -> Result<()> {
             task: id.to_owned(),
             text,
         };
-        if settings.tasks.shares_freely(&one.from, &one.task.project)
-            && report_is_clean(&settings, &one.task, &report)
-        {
+        if settings.shares_freely(&one.from, one.project()) && report_is_clean(&settings, one, &report) {
             one.report_approval = Some(sign_freely(&key, Purpose::FreeReport, &report)?);
         }
         Ok(())
     })
 }
 
-fn report_is_clean(settings: &Settings, task: &Task, report: &Report) -> bool {
-    Content::new(task.project.clone(), &task.title, &report.text)
+fn report_is_clean(settings: &Settings, one: &Received, report: &Report) -> bool {
+    Content::new(one.project().to_owned(), &one.task.title, &report.text)
         .is_ok_and(|content| content.body == report.text && content.blocked(settings).is_empty())
 }
 
@@ -1157,14 +1210,15 @@ pub(crate) fn must_stop(store: &Store, id: &str) -> Result<bool> {
 
 /// Whether the person allowed the sender's tasks in advance, and today's limit is not reached.
 fn may_start(settings: &Settings, all: &[Received], one: &Received) -> bool {
-    let rule = settings.tasks.rule(&one.from, &one.task.project);
+    let name = |one: &Received| settings.projects.now(one.project()).to_owned();
+    let rule = settings.tasks.rule(&one.from, &name(one));
     let Some(accept) = rule.and_then(|rule| rule.accept.as_ref()) else {
         return false;
     };
     let today = all.iter().filter(|other| {
         other.in_advance
             && other.started_at + DAY > now()
-            && (other.from, &other.task.project) == (one.from, &one.task.project)
+            && (other.from, name(other)) == (one.from, name(one))
     });
     accept.until.is_none_or(|until| now() < until) && below(accept.per_day, today.count())
 }
@@ -1177,7 +1231,8 @@ pub fn waits_for(settings: &Settings, all: &[Received], one: &Received) -> Optio
     if one.start.is_some() {
         return Some(WaitsFor::Turn);
     }
-    let rule = settings.tasks.rule(&one.from, &one.task.project);
+    let name = |one: &Received| settings.projects.now(one.project()).to_owned();
+    let rule = settings.tasks.rule(&one.from, &name(one));
     let accept = rule.and_then(|rule| rule.accept.as_ref());
     let allowed = accept.is_some_and(|accept| accept.until.is_none_or(|until| now() < until));
     Some(if !allowed {
@@ -1246,12 +1301,12 @@ pub(crate) fn start_next(store: &Store) -> Result<Option<(Received, Level)>> {
     all.retain(|one| one.task.to == me);
     all.sort_by_key(|one| one.received_at);
     let allowed = |one: &Received| -> Option<(Level, bool)> {
-        if !settings.is_shown(&one.from, &one.task.project) {
+        if !settings.is_shown(&one.from, one.project()) {
             return None;
         }
         if let Some(signed) = &one.start {
             let start: Start = owner.open(Purpose::TaskStart, signed).ok()?;
-            let ours = start.level != Level::Session && start.task == seal(&one.task);
+            let ours = start.level != Level::Session && start.task == one.start_seal();
             return ours.then_some((start.level, false));
         }
         (settings.starts_alone(&one.from) && may_start(&settings, &all, one)).then_some((Level::Edit, true))

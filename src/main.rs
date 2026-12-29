@@ -21,7 +21,7 @@ use thisbe::sessions::{self, Agent};
 use thisbe::settings::Settings;
 use thisbe::status::{Activity, Outcome, Report, prepare};
 use thisbe::store::{Store, now};
-use thisbe::{connect, daemon, inbox, mcp, passkeys, repo, service, tasks, version, web};
+use thisbe::{connect, daemon, inbox, links, mcp, passkeys, repo, service, tasks, version, web};
 use zeroize::Zeroizing;
 
 /// Share what your coding agents are working on with people you trust.
@@ -269,6 +269,20 @@ enum ProjectCommand {
         #[arg(value_enum)]
         who: WhoMerges,
     },
+    /// Give a project another name here. Others keep the name they use
+    Rename {
+        name: String,
+        new: String,
+    },
+    /// Say which of your projects is the one that someone else calls differently
+    Link {
+        /// The person or computer, as in `thisbe people`
+        person: String,
+        /// What they call it
+        theirs: String,
+        /// What you call it. Without this, it is none of yours
+        mine: Option<String>,
+    },
     /// Stop sharing a project
     Remove {
         name: String,
@@ -468,6 +482,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
             }
             say_if_empty(settings.projects.iter(), "No projects are shared.");
+            for person in settings.people.iter() {
+                let listed = inbox::latest(&store, &person.machine)?.projects;
+                for one in links::all_of(&settings, person, &listed) {
+                    match one.mine {
+                        Some(mine) if mine == one.name => {}
+                        Some(mine) => say!("{:?} from {} is your {mine:?}.", one.name, person.name),
+                        None if one.chosen => {}
+                        None => say!(
+                            "{:?} from {} is none of yours yet. If it is: thisbe project link",
+                            one.name,
+                            person.name
+                        ),
+                    }
+                }
+            }
         }
         Commands::Project(ProjectCommand::Add { name, folder }) => {
             let root = dunce::canonicalize(&folder).unwrap_or(folder);
@@ -507,6 +536,28 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 s.projects.named(&name)?.merge = merge;
                 Ok(())
             })?;
+            say!("Saved.");
+        }
+        Commands::Project(ProjectCommand::Rename { name, new }) => {
+            let question = format!("Call {name:?} {new:?} from now on?");
+            change(&store, &question, |s| s.rename_project(&name, &new))?;
+            thisbe::models::rename_used(&store, &name, new.trim())?;
+            say!("Renamed. Others keep the name they use, if their Thisbe is as new as yours.");
+        }
+        Commands::Project(ProjectCommand::Link { person, theirs, mine }) => {
+            let question = match &mine {
+                Some(mine) => format!("Is {theirs:?} from {person} your {mine:?}?"),
+                None => format!("Is {theirs:?} from {person} none of your projects?"),
+            };
+            change(&store, &question, |s| {
+                let found = s.people.iter().find(|one| one.name == person);
+                let machine = found.context("nobody connected has this name")?.machine;
+                let listed = inbox::latest(&store, &machine)?.projects;
+                let listed = listed.iter().find(|one| one.name == theirs);
+                let listed = listed.context("they share no project with this name")?;
+                s.link(machine, &listed.id, mine.as_deref())
+            })?;
+            tasks::let_go(&store, &store.settings()?)?;
             say!("Saved.");
         }
         Commands::Project(ProjectCommand::Remove { name }) => {
@@ -1250,7 +1301,7 @@ fn show_status(store: &Store, history: bool) -> Result<()> {
     let settings = store.settings()?;
     warn_agents();
     for person in settings.people.iter() {
-        let latest = inbox::latest(store, &person.machine)?;
+        let latest = inbox::latest_here(store, &settings, person)?;
         let age = now().saturating_sub(latest.last_seen);
         let seen = match latest.last_seen {
             0 => "nothing received yet".into(),
@@ -1427,7 +1478,7 @@ fn show_models(store: &Store) -> Result<()> {
                 names.join(", ")
             ));
         }
-        for offer in inbox::latest(store, &person.machine)?.models {
+        for offer in inbox::latest_here(store, &settings, person)?.models {
             let mut borrow = settings.models.borrow.iter();
             let private = |name: &str| settings.models.private.iter().any(|p| p.name == name);
             let used = borrow.any(|one| {

@@ -22,6 +22,7 @@ use tokio::time::{Instant, sleep, timeout};
 use crate::approval::{Owner, Signed};
 use crate::computers::{self, Lists};
 use crate::inbox::{self, MAX_SESSIONS, ReceivedStatus};
+use crate::links::{Links, Listing};
 use crate::models::lend::{Lender, Working, keep_working};
 use crate::models::{self, ModelSettings, Offer};
 use crate::network::{Network, own_address, receive, send};
@@ -29,6 +30,7 @@ use crate::notes::{self, Message, OutgoingNote};
 use crate::projects::{Projects, Sees};
 use crate::repo;
 use crate::runner;
+use crate::scan::PrivateWords;
 use crate::sessions;
 use crate::settings::{KeyChange, People, Settings};
 use crate::status::{Outcome, OutgoingStatus, prepare};
@@ -78,6 +80,8 @@ struct Outgoing {
     /// For the person's own computers: where this one is in its network, also if they only meet through a relay.
     #[serde(skip_serializing_if = "Option::is_none")]
     address: Option<IpAddr>,
+    /// What the shared projects are called here.
+    projects: Vec<Listing>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +101,8 @@ struct IncomingMessage {
     tasks: Option<serde_json::Value>,
     #[serde(default)]
     address: Option<IpAddr>,
+    #[serde(default)]
+    projects: Vec<Listing>,
 }
 
 /// What may be sent right now, and to whom.
@@ -106,6 +112,8 @@ pub(crate) struct Current {
     version: u64,
     pub people: People,
     pub projects: Projects,
+    pub links: Links,
+    private_words: PrivateWords,
     pub models: ModelSettings,
     /// Whether the use of this computer's models is paused.
     pub paused: bool,
@@ -317,6 +325,8 @@ fn look(
         sessions: shareable(&settings, &reports),
         people: settings.people,
         projects: settings.projects,
+        links: settings.links,
+        private_words: settings.private_words,
         models: settings.models,
         paused,
         working,
@@ -491,6 +501,7 @@ async fn send_updates(
             computers: now.lists.as_ref().map(|lists| lists.for_person(person).clone()),
             owner: now.owner.clone().filter(|_| person.mine),
             address: person.mine.then(own_address).flatten(),
+            projects: now.projects.listed_for(person, &now.private_words),
         };
         while serde_json::to_vec(&message)?.len() > MAX_MESSAGE {
             // The oldest task goes first.
@@ -714,7 +725,8 @@ async fn receive_updates(
                     message.sessions,
                     message.models,
                 )?;
-                inbox::save_addresses(&store, &machine, addresses)
+                inbox::save_addresses(&store, &machine, addresses)?;
+                inbox::save_projects(&store, &machine, message.projects)
             })
             .await??;
             RECEIVE_GAP

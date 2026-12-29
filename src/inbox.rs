@@ -13,7 +13,9 @@ use anyhow::{Context, Result, ensure};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
+use crate::links::{Listing, label};
 use crate::models::{Offer, check_offers};
+use crate::projects::{ANY, PRIVATE};
 use crate::settings::{Person, Settings};
 use crate::status::{Activity, MAX_FILE_NAME, MAX_FILES, MAX_SUMMARY, clean_line, is_hidden, session_label};
 use crate::store::{Store, now};
@@ -60,6 +62,9 @@ pub struct Latest {
     /// Where the computer is in its network. Only kept for the person's own computers.
     #[serde(default)]
     pub addresses: Vec<IpAddr>,
+    /// Their projects that they share with this machine.
+    #[serde(default)]
+    pub projects: Vec<Listing>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +180,7 @@ pub fn save(
             sessions,
             models,
             addresses: before.addresses,
+            projects: before.projects,
         },
     )
 }
@@ -186,6 +192,41 @@ pub fn save_addresses(store: &Store, machine: &EndpointId, addresses: Vec<IpAddr
         return Ok(());
     }
     store.write(&latest_file(machine), &Latest { addresses, ..latest })
+}
+
+/// Remembers what someone calls the projects they share.
+pub fn save_projects(store: &Store, machine: &EndpointId, projects: Vec<Listing>) -> Result<()> {
+    crate::links::check_all(&projects)?;
+    let latest = latest(store, machine)?;
+    if latest.projects == projects {
+        return Ok(());
+    }
+    store.write(&latest_file(machine), &Latest { projects, ..latest })
+}
+
+/// The latest from someone, with the names that their projects have here. Models for a project that is none
+/// of the person's are left out.
+pub fn latest_here(store: &Store, settings: &Settings, person: &Person) -> Result<Latest> {
+    let mut latest = latest(store, &person.machine)?;
+    let projects = &settings.projects;
+    let find = |name: &str| (settings.links).named(projects, &person.machine, &latest.projects, name);
+    let mut sessions = std::mem::take(&mut latest.sessions);
+    for session in &mut sessions {
+        session.project = label(projects, find(&session.project), &person.name, &session.project);
+    }
+    let mut models = std::mem::take(&mut latest.models);
+    models.retain_mut(|offer| {
+        if [PRIVATE, ANY].contains(&&*offer.project) {
+            return true;
+        }
+        let found = find(&offer.project).map(|project| project.name.clone());
+        found.map(|name| offer.project = name).is_some()
+    });
+    Ok(Latest {
+        sessions,
+        models,
+        ..latest
+    })
 }
 
 pub fn latest(store: &Store, machine: &EndpointId) -> Result<Latest> {

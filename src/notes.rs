@@ -15,6 +15,7 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
 use crate::approval::{Approver, Owner, Purpose, Signed, open_free, open_signed, sign_freely, to_hex};
+use crate::links::label;
 use crate::projects::Sees;
 use crate::settings::{KeyChange, Person, Settings};
 use crate::status::{block_reasons, clean_line, is_hidden, mentions_home_folder};
@@ -145,7 +146,7 @@ impl Content {
             close_versions: _,
         } = self;
         let mut reasons = Vec::new();
-        match settings.projects.iter().find(|p| p.name == *project) {
+        match settings.projects.own(project) {
             None => reasons.push(format!("the project {project:?} is not shared")),
             Some(shared) => {
                 if [title, body]
@@ -360,12 +361,15 @@ pub struct NewDraft<'a> {
 
 /// Every draft with its id, oldest first.
 pub fn drafts(store: &Store) -> Result<Vec<(String, Draft)>> {
+    let settings = store.settings()?;
     let mut drafts = Vec::new();
     for id in ids(store, DRAFTS)? {
-        if let Some(draft) = store.read::<Draft>(&file(DRAFTS, &id))? {
+        if let Some(mut draft) = store.read::<Draft>(&file(DRAFTS, &id))? {
             // The file could have been written by anything, and the person is about to see it.
             draft.content.check()?;
             clean_line("the agent's name", &draft.agent, 40)?;
+            // The project may have been renamed since.
+            draft.content.project = settings.projects.now(&draft.content.project).to_owned();
             drafts.push((id, draft));
         }
     }
@@ -429,7 +433,7 @@ pub fn approve(store: &Store, owner: &Owner, approver: &Approver, id: &str, draf
 
 /// The people who get notes about this project without asking.
 pub fn free_for<'a>(settings: &'a Settings, project: &str) -> Vec<&'a Person> {
-    let free = |person: &&Person| settings.tasks.shares_freely(&person.machine, project);
+    let free = |person: &&Person| settings.shares_freely(&person.machine, project);
     audience(settings, project).filter(free).collect()
 }
 
@@ -599,7 +603,7 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<OutgoingNote>>
             to: match &saved.note.content {
                 Some(content) => audience(settings, &content.project)
                     .filter(|person| {
-                        let free = || settings.tasks.shares_freely(&person.machine, &content.project);
+                        let free = || settings.shares_freely(&person.machine, &content.project);
                         saved.approved || person.mine || free()
                     })
                     .map(|person| person.machine)
@@ -837,14 +841,15 @@ pub fn all(store: &Store, settings: &Settings) -> Result<All> {
     let mut all = All::default();
     // The person's own notes come first, so nobody can take over their ids.
     let mut taken = BTreeSet::new();
-    let mut add = |author: Option<&str>, stored: Stored| {
+    let mut add = |author: Option<&str>, stored: Stored, called: &dyn Fn(&str) -> String| {
         all.refused += stored.refused;
         for Saved { note, approved, .. } in stored.notes {
             if !taken.insert(note.id.clone()) {
                 all.refused += 1;
                 continue;
             }
-            let Some(content) = note.content else { continue };
+            let Some(mut content) = note.content else { continue };
+            content.project = called(&content.project);
             all.notes.push(Listed {
                 hidden: hidden.contains(&note.id),
                 topic: None,
@@ -863,6 +868,7 @@ pub fn all(store: &Store, settings: &Settings) -> Result<All> {
     add(
         None,
         read_folder(store, Path::new(MINE), &Keys::mine(store, &store.owner()?)?)?,
+        &|name| settings.projects.now(name).to_owned(),
     );
     for person in settings.people.iter() {
         let folder = received_folder(&person.machine);
@@ -871,7 +877,12 @@ pub fn all(store: &Store, settings: &Settings) -> Result<All> {
             person: current_key(person, &keys)?,
             machine: person.machine,
         };
-        add(Some(&person.name), read_folder(store, &folder, &keys)?);
+        let listed = crate::inbox::latest(store, &person.machine)?.projects;
+        let called = |name: &str| {
+            let found = (settings.links).named(&settings.projects, &person.machine, &listed, name);
+            label(&settings.projects, found, &person.name, name)
+        };
+        add(Some(&person.name), read_folder(store, &folder, &keys)?, &called);
     }
     all.notes.sort_by_key(|n| std::cmp::Reverse(n.written_at));
     let reopened: BTreeSet<String> = store.read(Path::new(REOPENED))?.unwrap_or_default();

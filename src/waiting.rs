@@ -86,9 +86,9 @@ fn from_others(store: &Store, settings: &Settings, project: &str) -> Result<Vec<
 }
 
 /// The tasks sent from here that ended, or whose report came.
-fn answered(store: &Store, project: &str) -> Result<BTreeSet<String>> {
+fn answered(store: &Store, settings: &Settings, project: &str) -> Result<BTreeSet<String>> {
     let all = tasks::all_sent(store)?.into_iter();
-    let ended = all.filter(|one| one.task.project == project && !one.withdrawn);
+    let ended = all.filter(|one| settings.projects.now(&one.task.project) == project && !one.withdrawn);
     Ok(ended
         .filter(|one| one.report.is_some() || matches!(one.progress, Some(Progress::Ended { .. })))
         .map(|one| one.task.id)
@@ -130,8 +130,9 @@ impl Waiting {
 
     /// Remembers that the agent knows how the tasks it sent are going.
     pub fn saw_answers(&self, store: &Store, folder: &Path) -> Result<()> {
-        let project = project_of(&store.settings()?, folder)?;
-        lock(&self.seen).answers = Some(answered(store, &project)?);
+        let settings = store.settings()?;
+        let project = project_of(&settings, folder)?;
+        lock(&self.seen).answers = Some(answered(store, &settings, &project)?);
         Ok(())
     }
 
@@ -245,7 +246,7 @@ impl Waiting {
             return Ok(None);
         }
         *notes_at = now();
-        let answers = answered(store, project)?;
+        let answers = answered(store, settings, project)?;
         let notes = from_others(store, settings, project)?;
         let ids = |notes: &[Listed]| notes.iter().map(|note| (note.id.clone(), note.version)).collect();
         // What was there before the agent began to wait is no news.

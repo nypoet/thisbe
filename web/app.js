@@ -119,7 +119,7 @@ function render() {
   $("home").classList.toggle("chosen", chosen);
   $("home").classList.toggle("closed", closed);
   const pane = current && panes[current[0]](current[1]);
-  draw("people", [minute, current, state.people, state.suggested, state.mine, state.hooks], peopleList);
+  draw("people", [minute, current, state.people, state.suggested, state.mine, state.hooks, state.theirs], peopleList);
   draw("list", [minute, current, state.drafts, state.notes, state.tasks, state.refused_notes, state.last_sync, state.notes_repo], noteList);
   draw("pane", [current, pane ? pane.from : null], () => [back(), closeButton(), pane ? pane.make() : nothing(chosen)]);
 }
@@ -218,11 +218,34 @@ const whoFields = (project) => [
 const chooseWho = (project) => confirm(`Who gets what of ${project.name}`, null, "Save", "set-project", { name: project.name }, [
   ...whoFields(project), quiet("With “Nothing”, tasks they haven’t started are taken back, and what you allowed them for this project ends. What they already received stays with them.")]);
 
+const renameProject = ({ name }) => confirm(`Rename ${name}`, "Only the name here changes. What you allowed, notes and tasks stay, and others keep the name they use.", "Rename", "rename-project", { name }, [
+  ...field("title", "New name", { maxlength: 40, value: name }),
+  quiet("People who get something of this project can also see its earlier names. Anyone whose Thisbe is older than yours has to use the new name too.")]);
+
+/** Projects of other people that could be one here, but nobody said so yet. */
+const toLink = () => state.theirs.filter((one) => !one.mine && !one.chosen && (one.suggested || !isMine(one.person)));
+
+/** Asks which project here is this one of someone else's. */
+const linkProject = (one) => confirm(`Which of your projects is “${one.name}”?`, `${one.person} calls it that. Choose only the same project, because notes and tasks are then shared between the two.`, "Save", "link-project", { person: one.person, id: one.id }, [
+  h("label", { for: "link-name" }, "Your project"),
+  h("select", { id: "link-name", name: "name" }, h("option", { value: "" }, "None of mine"),
+    state.projects.map(({ name }) => h("option", { value: name, selected: name === (one.mine ?? one.suggested) }, name))),
+  quiet(`This doesn’t change what ${one.person} gets. You choose that for each of your projects.`)]);
+
+const theirProjects = () => {
+  const all = state.theirs.filter((one) => one.chosen || one.mine !== one.name);
+  return all.length > 0 && h("section", {}, h("h2", {}, "Projects of others"),
+    quiet("Everyone can use their own names. Projects with the same name belong together by themselves, so only the others are listed here."),
+    rows(all.map((one) => row(`${one.name}, from ${one.person}`,
+      quiet(one.mine ? `Your ${one.mine}${seesOf(one.mine, one.person) === "nothing" ? `. ${one.person} gets nothing of it yet` : ""}` : one.chosen ? "None of yours" : one.suggested ? `Probably your ${one.suggested}` : "Is it one of yours?"),
+      button(one.mine || one.chosen ? "Change" : "Choose", () => linkProject(one), toLink().includes(one) ? "main" : "")))));
+};
+
 function shareProject() {
   const folder = state.suggestion ?? "";
   confirm("Add a project", null, "Add", "add-project", {}, [
       ...field("name", "Name that others see", { maxlength: 40, value: folder.split(/[\\/]/).pop() }),
-      quiet("Use the same name as the people you share it with."),
+      quiet("You can call it what you like. If others call it something else, Thisbe asks which one is which."),
       ...field("folder", "Folder on this computer, the top of its git repository", { value: folder, placeholder: "/home/you/code/project" }), ...whoFields()]);
 }
 
@@ -300,7 +323,8 @@ function peopleList() {
         h("span", { class: "quiet what" }, text)));
     })),
     state.people.length === 0 && quiet("Connect with someone in Settings."),
-    state.suggested.length > 0 && h("p", { class: "quiet" }, h("a", { href: "#settings/people" }, state.suggested.length === 1 ? "A computer is waiting to be connected" : `${state.suggested.length} computers are waiting to be connected`))];
+    state.suggested.length > 0 && h("p", { class: "quiet" }, h("a", { href: "#settings/people" }, state.suggested.length === 1 ? "A computer is waiting to be connected" : `${state.suggested.length} computers are waiting to be connected`)),
+    toLink().length > 0 && h("p", { class: "quiet" }, h("a", { href: "#settings/projects" }, `Which of your projects is “${toLink()[0].name}” from ${toLink()[0].person}?`))];
 }
 
 function sessionCard(session, online) {
@@ -1373,8 +1397,9 @@ const projectSettings = () => [h("section", {},
   h("div", { class: "heading" }, h("h2", {}, "Your projects"), button("Add a project", shareProject)),
   rows(state.projects.map((project) => row(project.name, [h("p", { class: "quiet" }, h("code", {}, project.folder)), project.missing && h("p", { class: "error" }, "This folder is gone."),
     quiet(state.people.length ? state.people.map(({ name }) => `${name}: ${inWords(project.sees[name])}`).join(" · ") : "Nobody is connected yet."), project.merge && quiet("Your agents may merge what others did for you if every check passes.")],
-    button("Change", () => chooseWho(project)), button("Stop sharing", () => confirm(`Stop sharing “${project.name}”?`, "Others no longer see this project. They keep what they already received.", "Stop sharing", "remove-project", { name: project.name })))),
+    button("Change", () => chooseWho(project)), button("Rename", () => renameProject(project)), button("Stop sharing", () => confirm(`Stop sharing “${project.name}”?`, "Others no longer see this project. They keep what they already received.", "Stop sharing", "remove-project", { name: project.name })))),
   "No project is shared, so nothing is sent.")),
+theirProjects(),
 state.models.private.length > 0 && h("section", {}, h("h2", {}, "Private, only using someone’s models"),
   h("ul", { class: "rows" }, state.models.private.map(({ name }) => row(name, quiet("Uses the models of ",
     state.models.borrow.filter((one) => one.project === name).map(({ person }, index) => [index > 0 && ", ", personLink(person)])))))) ];

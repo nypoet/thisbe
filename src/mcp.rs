@@ -649,7 +649,7 @@ const MAY_MERGE: &str = "If they changed the project: review it yourself. Your u
 
 fn list_tasks(store: &Store) -> Result<Value> {
     let settings = store.settings()?;
-    let may_merge = |project: &str| settings.projects.iter().any(|p| p.name == project && p.merge);
+    let may_merge = |project: &str| settings.projects.own(project).is_some_and(|p| p.merge);
     let tasks = tasks::all_sent(store)?.into_iter().take(MAX_LISTED).map(|one| {
         let done = one.progress == Some(Progress::Finished);
         json!({
@@ -671,7 +671,7 @@ fn team_status(store: &Store) -> Result<Value> {
     let settings = store.settings()?;
     let mut people = Vec::new();
     for person in settings.people.iter() {
-        let latest = inbox::latest(store, &person.machine)?;
+        let latest = inbox::latest_here(store, &settings, person)?;
         let age = now().saturating_sub(latest.last_seen);
         people.push(json!({
             "person": person.name,

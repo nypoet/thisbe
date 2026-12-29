@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::approval::{Approver, Owner, Purpose, Signed};
 use crate::computers::{Lists, Named};
+use crate::links::{Link, Links};
 use crate::models::{self, ModelSettings};
 use crate::projects::{Projects, Sees};
 use crate::scan::{Allowed, PrivateWords};
@@ -24,6 +25,9 @@ pub struct Settings {
     /// The name other people see.
     pub person: String,
     pub projects: Projects,
+    /// Which projects of others are which ones here.
+    #[serde(default)]
+    pub links: Links,
     pub allowed: Allowed,
     pub private_words: PrivateWords,
     pub people: People,
@@ -65,6 +69,7 @@ impl Settings {
             machine: None,
             person: clean_line("your name", person, 40)?,
             projects: Projects::default(),
+            links: Links::default(),
             allowed: Allowed::new()?,
             private_words: PrivateWords::default(),
             people: People::default(),
@@ -133,6 +138,7 @@ impl Settings {
             self.removed.drain(..extra);
         }
         self.tasks.rules.retain(|rule| rule.machine != person.machine);
+        self.links.retain(|link| link.machine != person.machine);
         models::forget(self, |machine, _| *machine == person.machine);
         Ok(())
     }
@@ -177,7 +183,7 @@ impl Settings {
             (None, Some(folder)) => {
                 let new = private.add(name, folder)?;
                 ensure!(
-                    !(self.projects.iter()).any(|p| p.name == new.name || p.root == new.root),
+                    !(self.projects.iter()).any(|p| p.is_called(&new.name) || p.root == new.root),
                     "this name or folder is already a project that you share"
                 );
                 new.name.clone()
@@ -189,11 +195,50 @@ impl Settings {
         Ok(())
     }
 
+    /// Gives a project another name here. Others keep theirs, and everything that was chosen stays.
+    pub fn rename_project(&mut self, old: &str, new: &str) -> Result<()> {
+        let mut projects = self.projects.clone();
+        let new = projects.rename(old, new)?;
+        ensure!(
+            self.models.private.iter().all(|p| p.name != new),
+            "another folder that uses other people's models has this name already"
+        );
+        self.projects = projects;
+        self.links.rename(old, &new);
+        let rules = self.tasks.rules.iter_mut().map(|one| &mut one.project);
+        let alone = self.tasks.alone.iter_mut().map(|one| &mut one.project);
+        let lend = self.models.lend.iter_mut().map(|one| &mut one.project);
+        let borrow = self.models.borrow.iter_mut().map(|one| &mut one.project);
+        let all = rules.chain(alone).chain(lend).chain(borrow);
+        all.filter(|name| *name == old)
+            .for_each(|name| name.clone_from(&new));
+        Ok(())
+    }
+
+    /// Chooses which project here is the one that someone else calls `theirs`, or none.
+    pub fn link(&mut self, machine: EndpointId, theirs: &str, mine: Option<&str>) -> Result<()> {
+        if let Some(mine) = mine {
+            self.projects.named(mine)?;
+        }
+        self.links.set(Link {
+            machine,
+            theirs: theirs.to_owned(),
+            mine: mine.map(str::to_owned),
+        });
+        Ok(())
+    }
+
+    /// Whether notes and reports about this project may go to this machine without asking.
+    pub fn shares_freely(&self, machine: &EndpointId, project: &str) -> bool {
+        self.tasks.shares_freely(machine, self.projects.now(project))
+    }
+
     /// Stops sharing a project. The same name could mean something else later.
     pub fn remove_project(&mut self, name: &str) -> Result<()> {
         self.projects.remove(name)?;
         self.tasks.rules.retain(|rule| rule.project != name);
         self.tasks.stop_alone(name);
+        self.links.retain(|link| link.mine.as_deref() != Some(name));
         models::forget(self, |_, project| project == name);
         Ok(())
     }

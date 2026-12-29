@@ -44,7 +44,7 @@ use crate::status::{Outcome, prepare};
 use crate::store::{Store, now};
 use crate::tasks::{self, Accept, Alone, Level, NewTask, Progress, Reason, Rule};
 use crate::workers::Worker;
-use crate::{daemon, inbox, passkeys, repo, runner, sessions, version, workers};
+use crate::{daemon, inbox, links, passkeys, repo, runner, sessions, version, workers};
 
 mod meeting;
 use meeting::{Free, Meeting};
@@ -305,8 +305,10 @@ fn everything(store: &Store) -> Result<Value> {
     }
     let settings = store.settings()?;
     let mut people = Vec::new();
+    let mut theirs = Vec::new();
     for person in settings.people.iter() {
-        let latest = inbox::latest(store, &person.machine)?;
+        let latest = inbox::latest_here(store, &settings, person)?;
+        theirs.extend(links::all_of(&settings, person, &latest.projects));
         people.push(json!({
             "name": person.name,
             "mine": person.mine,
@@ -375,6 +377,7 @@ fn everything(store: &Store) -> Result<Value> {
         "notes": notes.collect::<Vec<_>>(),
         "refused_notes": all.refused,
         "projects": projects.collect::<Vec<_>>(),
+        "theirs": theirs,
         "passkeys": passkeys::all(store)?.iter().map(|p| {
             json!({"id": p.id, "name": p.name, "added_at": p.added_at})
         }).collect::<Vec<_>>(),
@@ -413,7 +416,7 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
     let sent = tasks::all_sent(store)?.into_iter().map(|one| {
         json!({
             "id": one.task.id, "seal": one.seal(), "to": name(one.task.to), "agent": one.agent,
-            "project": one.task.project, "title": one.task.title, "body": one.task.body,
+            "project": settings.projects.now(&one.task.project), "title": one.task.title, "body": one.task.body,
             "at": one.task.written_at.min(now()), "sent": one.send, "alone": one.approval.is_none(),
             "progress": one.progress, "report": one.report, "withdrawn": one.withdrawn, "waits_for": one.waits_for,
         })
@@ -441,7 +444,7 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
             let person = settings.people.with_machine(&one.from)?;
             Some(json!({
                 "id": one.task.id, "seal": one.seal(), "from": person.name, "agent": one.agent,
-                "project": one.task.project, "title": one.task.title, "body": one.task.body,
+                "project": settings.projects.now(one.project()), "title": one.task.title, "body": one.task.body,
                 "at": one.received_at, "approved": tasks::is_approved(store, person, &one), "waits_for": waits_for,
                 "progress": one.progress, "in_advance": one.in_advance, "in_session": one.in_session, "stopping": one.stop,
                 "report": one.report, "report_shared": one.report_shared(),
@@ -501,7 +504,7 @@ fn shared_models(store: &Store, settings: &Settings) -> Result<Value> {
     });
     let mut offers = Vec::new();
     for person in settings.people.iter() {
-        let latest = inbox::latest(store, &person.machine)?;
+        let latest = inbox::latest_here(store, settings, person)?;
         let online = now().saturating_sub(latest.last_seen) < inbox::OFFLINE_SECONDS;
         for offer in latest.models {
             // Nothing can be allowed for another project of theirs that isn't shared here.
@@ -1067,6 +1070,26 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
         })?,
         "set-project" => {
             change(&|s| show(s, &input.name, &input))?;
+            tasks::let_go(store, &store.settings()?)?;
+        }
+        "rename-project" => {
+            change(&|s| s.rename_project(&input.name, &input.title))?;
+            models::rename_used(store, &input.name, input.title.trim())?;
+        }
+        "link-project" => {
+            change(&|s| {
+                let machine = find_person(s, &input.person)?;
+                let listed = inbox::latest(store, &machine)?.projects;
+                ensure!(
+                    listed.iter().any(|one| one.id == input.id),
+                    "they no longer share this project"
+                );
+                s.link(
+                    machine,
+                    &input.id,
+                    Some(&*input.name).filter(|name| !name.is_empty()),
+                )
+            })?;
             tasks::let_go(store, &store.settings()?)?;
         }
         "remove-project" => {
