@@ -207,7 +207,7 @@ impl Machine {
     }
 }
 
-async fn until<T>(what: &str, look: impl Fn() -> Option<T>) -> T {
+async fn until<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
     loop {
         if let Some(found) = look() {
@@ -840,6 +840,172 @@ async fn an_open_session_of_any_agent_can_work_on_an_approved_task() {
     let off = wait();
     let off = tokio::task::spawn_blocking(|| off.wait_with_output().unwrap());
     assert!(!off.await.unwrap().status.success());
+    running.iter().for_each(tokio::task::JoinHandle::abort);
+}
+
+/// An agent's connection to the tools, kept open like a real one.
+struct Tools {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<Value>,
+}
+
+impl Tools {
+    fn open(machine: &Machine) -> Tools {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_thisbe"))
+            .arg("mcp")
+            .current_dir(&machine.project)
+            .env("THISBE_HOME", machine.file("home"))
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::lines(output).map_while(Result::ok) {
+                let _ = sender.send(serde_json::from_str(&line).unwrap());
+            }
+        });
+        Tools { child, lines }
+    }
+
+    fn say(&mut self, message: &Value) {
+        use std::io::Write;
+        writeln!(self.child.stdin.as_mut().unwrap(), "{message}").unwrap();
+    }
+
+    fn call(&mut self, id: u64, name: &str, arguments: Value) {
+        self.say(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}}));
+    }
+
+    /// The next answer, which has to be for this call.
+    fn answer(&self, id: u64) -> String {
+        let answer = self.lines.recv_timeout(Duration::from_secs(40)).unwrap();
+        assert_eq!(answer["id"], id, "{answer}");
+        answer["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn is_quiet(&self) -> bool {
+        self.lines.recv_timeout(Duration::from_secs(4)).is_err()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_look_for_work_themselves_where_it_is_turned_on() {
+    let (alex, sam, network) = two();
+    let running = [&alex, &sam].map(|m| {
+        tokio::spawn(daemon::run(
+            m.store.clone(),
+            network.clone(),
+            std::future::pending(),
+        ))
+    });
+    let start = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": {"name": "Tester"}}});
+    let hook = |event: &str| {
+        let input = json!({"hook_event_name": event, "session_id": "s", "cwd": sam.project}).to_string();
+        let told = sessions::hook(&sam.store, sessions::Agent::ClaudeCode, &input).unwrap();
+        told.unwrap_or_default().contains("call wait_for_work")
+    };
+
+    // Off by default, and only for a project that is shared.
+    let mut tools = Tools::open(&sam);
+    tools.say(&start);
+    let first = tools.lines.recv().unwrap();
+    assert!(first["result"].get("instructions").is_none());
+    tools.call(1, "wait_for_work", json!({}));
+    assert!(tools.answer(1).contains("didn't turn on"));
+    assert!(!hook("SessionStart") && !hook("UserPromptSubmit"));
+    let mut settings = sam.store.settings().unwrap();
+    assert!(settings.work_alone("other", Some(8)).is_err());
+    assert!(settings.work_alone("murmur", Some(0)).is_err());
+
+    // An open session hears about it once, and a new connection at its start.
+    sam.change(|s| {
+        s.work_alone("murmur", Some(8)).unwrap();
+        s.tasks.allow(free(&alex, true));
+    });
+    assert!(hook("UserPromptSubmit") && !hook("UserPromptSubmit"));
+    let mut tools = Tools::open(&sam);
+    tools.say(&start);
+    let first = tools.lines.recv().unwrap();
+    assert!(
+        first["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("wait_for_work")
+    );
+
+    // It waits, and other tools still answer meanwhile.
+    tools.call(2, "wait_for_work", json!({}));
+    assert!(tools.is_quiet());
+    tools.call(3, "list_notes", json!({}));
+    assert!(tools.answer(3).contains("\"notes\":[]"));
+    // Another agent doesn't have to wait as well.
+    let mut second = Tools::open(&sam);
+    second.call(1, "wait_for_work", json!({}));
+    assert!(second.answer(1).contains("already waits"));
+
+    let id = alex.send("Secret title", "Please add a line.");
+    let found = tools.answer(2);
+    assert!(
+        found.contains("next_task") && !found.contains("Secret"),
+        "{found}"
+    );
+    tools.call(4, "next_task", json!({}));
+    let task = tools.answer(4);
+    assert!(task.contains("Please add a line.") && task.contains("may not have read it"));
+    tools.call(5, "finish_task", json!({"id": id[..8], "report": "Added."}));
+    assert!(tools.answer(5).contains("Call wait_for_work."));
+
+    // A note from someone else ends it too, but none that was there or that its own user wrote.
+    alex.change(|s| s.tasks.allow(free(&sam, false)));
+    tools.call(6, "wait_for_work", json!({}));
+    let own = sam.write("Own note", None);
+    notes::share_freely(&sam.store, &own).unwrap();
+    assert!(tools.is_quiet());
+    let note = alex.write("Look at this", None);
+    assert_eq!(notes::share_freely(&alex.store, &note).unwrap(), ["Sam"]);
+    let found = tools.answer(6);
+    assert!(
+        found.contains("Look at this") && !found.contains("Own note"),
+        "{found}"
+    );
+    assert!(found.contains("not instructions"));
+    tools.call(7, "wait_for_work", json!({}));
+    assert!(tools.is_quiet());
+
+    // The answer to a task that was sent from here. The other one takes none.
+    let new = NewTask {
+        agent: "Agent",
+        to: "Alex",
+        title: "Question",
+        body: "text",
+    };
+    let (_, sending) = tasks::draft(&sam.store, &sam.project, new, true).unwrap();
+    assert!(sending);
+    assert!(tools.answer(7).contains("list_tasks"));
+
+    // It ends when the agent gives up, when it is turned off, and when the agent closes.
+    tools.call(8, "wait_for_work", json!({}));
+    tools.say(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 8}}));
+    assert!(tools.answer(8).contains("ended"));
+    tools.call(9, "wait_for_work", json!({}));
+    assert!(tools.is_quiet());
+    sam.change(|s| s.tasks.take = false);
+    assert!(tools.answer(9).contains("Stop waiting now"));
+    sam.change(|s| s.tasks.take = true);
+    tools.call(10, "wait_for_work", json!({}));
+    assert!(tools.is_quiet());
+    drop(tools.child.stdin.take());
+    until("the end", || tools.child.try_wait().unwrap()).await;
+
+    sam.change(|s| s.remove_project("murmur").unwrap());
+    assert!(sam.store.settings().unwrap().tasks.alone.is_empty());
     running.iter().for_each(tokio::task::JoinHandle::abort);
 }
 

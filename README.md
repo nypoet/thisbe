@@ -246,10 +246,17 @@ choose how your agent works on it:
 - **While you watch.** Open any agent that Thisbe was added to and tell it "Work on
   the next Thisbe task". It works in your own copy of the project and asks you what
   it always asks. This works with every agent that supports MCP.
-  Or tell it once "Wait for Thisbe tasks". It then runs `thisbe wait` in the background, which
-  uses no tokens, and takes each task you approve or allowed in advance. If your agent may do
-  everything without asking, so may those tasks. An agent that can't run commands in the
-  background may stop waiting early.
+- **While you are away.** Turn on "Agents here work on their own" for a project in Settings,
+  and open an agent in it. Thisbe tells it to check notes and tasks, and to call the tool
+  `wait_for_work` when it has nothing left to do. That returns when there is an allowed task, a
+  new note or an answer to a task it sent. The agent follows its usual rules: if it may do
+  everything without asking, so may those tasks, and if it has to ask you, it waits for you.
+  Codex asks before it sends its first report. To leave it alone, choose "Allow and don't ask
+  me again" there first.
+  One agent waits for each project. It stops after 8 hours without work, or what you choose.
+  Waiting itself uses no tokens, but agents only let a tool run for a while, so each
+  takes a small step now and then to keep waiting: Claude Code about 2 an hour, Codex about 15.
+  One that Thisbe doesn't know waits 50 seconds for each step and stops after about 3 hours.
 - **In the background, reading and changing files.** Thisbe starts your agent in a
   separate copy of the project, without internet. This is only offered
   for agents whose limits were [tried and hold](#agents).

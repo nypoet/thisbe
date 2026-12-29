@@ -549,7 +549,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Mcp => {
             let folder = std::env::var_os("CLAUDE_PROJECT_DIR")
                 .map_or_else(std::env::current_dir, |d| Ok(d.into()))?;
-            mcp::serve(&store, &folder, std::io::stdin().lock(), std::io::stdout().lock())?;
+            mcp::serve(&store, &folder, std::io::stdin().lock(), std::io::stdout())?;
         }
     }
     Ok(ExitCode::SUCCESS)

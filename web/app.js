@@ -215,7 +215,7 @@ const FREE = "Your agents’ notes, tasks and reports go to them at once, withou
 /** Whether tasks from this person that were allowed in advance start in the background. */
 const startAlone = (name) => Boolean(state.tasks.on && state.tasks.background?.[isMine(name) ? "limited" : "for_others"]);
 const starts = (person) => (startAlone(person) ? isMine(person) ? STARTS : `${STARTS} ${WITH_KEY}` : WHEN_ASKED) + (state.tasks.on ? "" : " This only matters once you take tasks, in Settings, “Agents and tasks”.");
-const WHEN_ASKED = "With the settings you have now, they don’t start by themselves. Open your agent in the project and tell it once: “Wait for Thisbe tasks.” It then takes them as they come, before you have read them, and asks you what it always asks you. If you let it do everything without asking, their tasks can do everything too.";
+const WHEN_ASKED = "An agent you have open in the project then takes them, before you have read them: by itself if “Agents here work on their own” is on for the project in Settings, “Agents and tasks”, and otherwise once you tell it to. It asks you what it always asks you. If you let it do everything without asking, their tasks can do everything too.";
 const STARTS = "Their agents’ tasks then start in the background. They can only read and change files in a separate copy of the project and have no internet, so they can’t merge or publish anything. If someone broke into their computer, they could start such tasks too.";
 const WITH_KEY = "They use your API key and never your subscription, so each one costs you money.";
 
@@ -479,7 +479,7 @@ function changesOf(task) {
 
 const tellAgent = (...more) => [h("p", {}, "Open your agent in this project and tell it:"),
   h("p", { class: "text exact" }, "Work on the next Thisbe task."),
-  quiet("Or tell it once: “Wait for Thisbe tasks.” It then takes each one you allow. It gets the text above, works in your own copy of the project, and reports when it is done. ", ...more)];
+  quiet("Agents can also take the tasks you allowed by themselves: turn that on in Settings, “Agents and tasks”. They get the text above, work in your own copy of the project, and report when it is done. ", ...more)];
 
 function taskPane(id) {
   const task = [...state.tasks.received, ...state.tasks.sent, ...state.tasks.elsewhere].find((one) => one.id === id);
@@ -1024,6 +1024,27 @@ divider("list", 315, 200, 720);
 
 const number = (name, label, value, max) => field(name, label, { type: "number", min: 0, max, value });
 
+/** Whether open agents look for work themselves, for each project. */
+function aloneSettings() {
+  const { on, alone, idle_hours, rules } = state.tasks;
+  const hours = (count) => (count === 1 ? "1 hour" : `${count} hours`);
+  return rows(state.projects.map(({ name }) => {
+    const now = alone.find(({ project }) => project === name);
+    const change = () => confirm(`Agents in ${name} work on their own`,
+      `Agents you open in ${name} check notes, take the tasks you allowed and wait for more, without you telling them each time. You can walk away.`,
+      now ? "Save" : "Turn on", "set-alone", { name, on: true }, [
+        quiet("They follow their usual rules. If an agent may do everything without asking, so can those tasks. If it has to ask you something, it waits for you. Codex, for example, asks before it sends its first report. If you are fine with that, choose “Allow and don’t ask me again” before you leave."),
+        !on && quiet("This also turns on taking tasks from others."),
+        ...field("idle_hours", "Stop waiting after this many hours without work", { type: "number", min: 1, max: 72, value: now?.idle_hours ?? idle_hours }),
+        quiet("Waiting itself is free, but to keep waiting an agent takes a small step now and then: Claude Code about 2 an hour, Codex about 15. Each task uses your agent as usual.")]);
+    const from = rules.filter((rule) => rule.project === name && rule.accept && rule.person).map(({ person }) => person);
+    return row(name, quiet(now ? `On. They stop after ${hours(now.idle_hours)} without work. ` : "Off. They take tasks when you ask them to.",
+      now && (from.length ? `Tasks from ${from.join(", ")} start without asking you.` : "Each task still waits for your approval. To change that, open a person under “People and computers”.")),
+    button(now ? "Change" : "Turn on", change),
+    now && button("Turn off", () => confirm(`Agents in ${name} no longer work on their own?`, "One that waits now is told to stop.", "Turn off", "set-alone", { name, on: false })));
+  }), "Share a project first.");
+}
+
 function taskSettings() {
   const { on, background, minutes, workers } = state.tasks;
   const take = () => confirm("Take tasks from others?",
@@ -1054,7 +1075,7 @@ function taskSettings() {
   const limits = background && (background.for_others ? "For tasks from other people it uses your API key." : "It only works on tasks from your own computers. Those from other people wait until you have an agent open.");
   return h("ul", { class: "rows" },
     h("li", {}, h("div", { class: "grow" }, h("b", {}, on ? "Taking tasks" : "Not taking tasks"),
-      quiet(on ? "Any agent you have open can work on them. Tell it “Wait for Thisbe tasks”, and it takes the ones you allow as they come." : "Tasks from others are refused. You can still send some.")),
+      quiet(on ? "Any agent you have open can work on them. Tell it “Work on the next Thisbe task”, or let agents work on their own below." : "Tasks from others are refused. You can still send some.")),
     on ? button("Turn off", () => confirm("Stop taking tasks?", "A task that is running stops.", "Turn off", "set-tasks", { on: false })) : button("Take tasks", take)),
     on && h("li", {}, h("div", { class: "grow" }, h("b", {}, "In the background"),
       quiet(background ? `${background.name}, up to ${minutes} minutes for each task. ${limits}` : "Off. Thisbe can also start an agent for you, so that you don’t have to watch.")),
@@ -1325,7 +1346,9 @@ state.models.private.length > 0 && h("section", {}, h("h2", {}, "Private, only u
     state.models.borrow.filter((one) => one.project === name).map(({ person }, index) => [index > 0 && ", ", personLink(person)])))))) ];
 
 const agentSettings = () => [h("section", {}, h("h2", {}, "Your agents"), agentList()),
-  h("section", {}, h("h2", {}, "Tasks from others"), taskSettings())];
+  h("section", {}, h("h2", {}, "Tasks from others"), taskSettings()),
+  h("section", {}, h("h2", {}, "Agents here work on their own"),
+    quiet("Agents you open in a project check notes, take the tasks you allowed and wait for more, without you telling them each time. You can walk away."), aloneSettings())];
 
 function modelSettings() {
   const { paused, lend, borrow } = state.models;

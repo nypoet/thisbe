@@ -461,6 +461,8 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
         "on": settings.tasks.take,
         "background": background,
         "workers": workers.collect::<Vec<_>>(),
+        "alone": settings.tasks.alone.iter().filter(|_| settings.tasks.take).collect::<Vec<_>>(),
+        "idle_hours": tasks::IDLE_HOURS,
         "send_per_day": tasks::FREE_TASKS_PER_DAY,
         "accept_per_day": tasks::STARTS_PER_DAY,
         "minutes": if settings.tasks.minutes > 0 { settings.tasks.minutes } else { runner::DEFAULT_MINUTES },
@@ -546,6 +548,8 @@ struct Input {
     on: bool,
     #[serde(default)]
     minutes: u64,
+    #[serde(default)]
+    idle_hours: u64,
     /// What to call this computer, when connecting one of the person's own.
     #[serde(default)]
     computer: String,
@@ -860,6 +864,7 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             s.tasks.take = input.on;
             Ok(())
         })?,
+        "set-alone" => change(&|s| s.work_alone(&input.name, input.on.then_some(input.idle_hours)))?,
         "set-background" => {
             // No key is kept before the password was checked.
             let (owner, approver) = unlock()?;

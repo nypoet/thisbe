@@ -149,6 +149,7 @@ impl Settings {
     pub fn remove_project(&mut self, name: &str) -> Result<()> {
         self.projects.remove(name)?;
         self.tasks.rules.retain(|rule| rule.project != name);
+        self.tasks.alone.retain(|one| one.project != name);
         models::forget(self, |_, project| project == name);
         Ok(())
     }

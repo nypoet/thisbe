@@ -24,6 +24,7 @@ pub mod status;
 pub mod store;
 pub mod tasks;
 pub mod version;
+pub mod waiting;
 pub mod web;
 mod words;
 pub mod workers;

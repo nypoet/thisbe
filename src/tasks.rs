@@ -47,7 +47,21 @@ pub struct TaskSettings {
     /// How long one task may run in the background.
     pub minutes: u64,
     pub rules: Vec<Rule>,
+    /// Projects where open agents look for tasks and notes themselves.
+    #[serde(default)]
+    pub alone: Vec<Alone>,
 }
+
+/// Open agents in this project keep looking for work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alone {
+    pub project: String,
+    /// They stop after this long without anything to do.
+    pub idle_hours: u64,
+}
+
+pub const IDLE_HOURS: u64 = 8;
+const MOST_IDLE_HOURS: u64 = 72;
 
 /// What the person allowed for one other person and project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +129,11 @@ impl TaskSettings {
         self.rule(machine, project).is_some_and(|rule| rule.share)
     }
 
+    /// Whether open agents look for work in this project themselves.
+    pub fn alone(&self, project: &str) -> Option<&Alone> {
+        self.alone.iter().find(|one| self.take && one.project == project)
+    }
+
     /// Replaces what was allowed for this person and project.
     pub fn allow(&mut self, rule: Rule) {
         self.rules
@@ -126,6 +145,25 @@ impl TaskSettings {
 }
 
 impl Settings {
+    /// Lets open agents look for work in a project themselves, or no longer. They need tasks for that.
+    pub fn work_alone(&mut self, project: &str, idle_hours: Option<u64>) -> Result<()> {
+        ensure!(
+            idle_hours.is_none() || self.projects.iter().any(|one| one.name == project),
+            "no shared project is called {project:?}"
+        );
+        ensure!(
+            idle_hours.is_none_or(|hours| (1..=MOST_IDLE_HOURS).contains(&hours)),
+            "choose between 1 and {MOST_IDLE_HOURS} hours"
+        );
+        self.tasks.alone.retain(|one| one.project != project);
+        if let Some(idle_hours) = idle_hours {
+            self.tasks.take = true;
+            let project = project.to_owned();
+            self.tasks.alone.push(Alone { project, idle_hours });
+        }
+        Ok(())
+    }
+
     /// Whether the background agent may work on a task from this machine.
     pub fn may_run(&self, level: Level, from: &EndpointId) -> bool {
         let worker = self.tasks.worker();

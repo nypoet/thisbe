@@ -451,6 +451,7 @@ fn agents_get_other_peoples_text_only_as_labelled_data() {
             "send_task",
             "withdraw_task",
             "next_task",
+            "wait_for_work",
             "finish_task",
             "list_tasks"
         ]
