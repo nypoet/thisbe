@@ -444,10 +444,11 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
     });
     let background = settings.tasks.background.as_ref().map(|worker| {
         json!({"id": worker.known.as_deref().unwrap_or("other"), "name": worker.name(),
-            "command": worker.command.join(" "), "limited": worker.can_be_limited()})
+            "command": worker.command.join(" "), "limited": worker.can_be_limited(), "key": worker.key,
+            "for_others": worker.may(Level::Edit, false)})
     });
     let workers = workers::found().into_iter();
-    let workers = workers.map(|(id, name, _)| json!({"id": id, "name": name}));
+    let workers = workers.map(|one| json!({"id": one.id, "name": one.name, "for_others": one.for_others}));
     Ok(json!({
         "on": settings.tasks.take,
         "background": background,
@@ -522,6 +523,8 @@ struct Input {
     passkey: Option<String>,
     secret: Option<Zeroizing<String>>,
     new_password: Option<Zeroizing<String>>,
+    /// The API key for the background agent.
+    key: Option<Zeroizing<String>>,
     /// The other person's name.
     #[serde(default)]
     person: String,
@@ -814,13 +817,15 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
         "withdraw-task" => tasks::withdraw(store, &input.id, false)?,
         "forget-task" => tasks::forget(store, &input.id)?,
         "accept-task" => {
-            let tasks = store.settings()?.tasks;
+            let settings = store.settings()?;
             let level = input.level.context("choose what your agent may do")?;
+            let one = tasks::all_received(store)?.into_iter();
+            let one = one.into_iter().find(|one| one.task.id == input.id);
+            let from = one.context("that task is gone")?.from;
             ensure!(
                 match level {
-                    Level::Session => tasks.take,
-                    Level::Edit => tasks.starts_alone(),
-                    Level::Full => tasks.worker().is_some(),
+                    Level::Session => settings.tasks.take,
+                    Level::Edit | Level::Full => settings.may_run(level, &from),
                 },
                 "your settings don't allow that"
             );
@@ -843,12 +848,20 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             Ok(())
         })?,
         "set-background" => {
+            // No key is kept before the password was checked.
+            let (owner, approver) = unlock()?;
             let worker = match input.id.as_str() {
                 "" => None,
                 "other" => Some(Worker::other(&input.name)?),
-                known => Some(Worker::known(known)?),
+                known => Some(match input.key.as_deref().map(|key| key.trim()) {
+                    None | Some("") => Worker::known(known)?.with_kept_key(store)?,
+                    Some(key) => Worker::known(known)?.with_key(store, key)?,
+                }),
             };
-            change(&|s| match &worker {
+            if worker.as_ref().is_none_or(|worker| !worker.key) {
+                workers::forget_key(store)?;
+            }
+            store.change(&owner, &approver, |s| match &worker {
                 Some(worker) => s.tasks.work_in_background(worker.clone(), input.minutes),
                 None => {
                     s.tasks.background = None;

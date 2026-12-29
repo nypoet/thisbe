@@ -103,11 +103,6 @@ impl TaskSettings {
         self.background.as_ref().filter(|_| self.take)
     }
 
-    /// Whether tasks that were allowed in advance start in the background.
-    pub fn starts_alone(&self) -> bool {
-        self.worker().is_some_and(Worker::can_be_limited)
-    }
-
     fn rule(&self, machine: &EndpointId, project: &str) -> Option<&Rule> {
         self.rules
             .iter()
@@ -129,13 +124,27 @@ impl TaskSettings {
     }
 }
 
+impl Settings {
+    /// Whether the background agent may work on a task from this machine.
+    pub fn may_run(&self, level: Level, from: &EndpointId) -> bool {
+        let worker = self.tasks.worker();
+        worker.is_some_and(|worker| worker.may(level, self.is_mine(from)))
+    }
+
+    /// Whether tasks from this machine that were allowed in advance start in the background.
+    pub fn starts_alone(&self, from: &EndpointId) -> bool {
+        self.may_run(Level::Edit, from)
+    }
+}
+
 /// What the agent may do while it works on a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
-    /// Read and change files in its own copy of the project. No commands and no internet.
+    /// Read and change files in its own copy of the project, without internet. If the agent can run commands,
+    /// they have the same limits.
     Edit,
-    /// Whatever the person's own agent may do.
+    /// Whatever the person's own agent may do. Only for tasks from their own computers.
     Full,
     /// Not started by Thisbe: an agent in a session that the person has open works on it, with any limits
     /// and questions it always has. So this works with every agent that can use Thisbe's tools.
@@ -788,7 +797,7 @@ pub fn for_session(store: &Store, folder: &Path) -> Result<Vec<Received>> {
         }
         // Allowed in advance. If they can start in the background, that is where they run.
         settings.tasks.take
-            && !settings.tasks.starts_alone()
+            && !settings.starts_alone(&one.from)
             && match one.progress {
                 Progress::Working => one.in_advance && one.in_session,
                 Progress::Waiting => may_start(&settings, &all, one),
@@ -941,7 +950,7 @@ pub fn waits_for(settings: &Settings, all: &[Received], one: &Received) -> Optio
         WaitsFor::Approval
     } else if !may_start(settings, all, one) {
         WaitsFor::Limit
-    } else if settings.tasks.starts_alone() {
+    } else if settings.starts_alone(&one.from) {
         WaitsFor::Turn
     } else {
         WaitsFor::Agent
@@ -1009,7 +1018,7 @@ pub(crate) fn start_next(store: &Store) -> Result<Option<(Received, Level)>> {
             let ours = start.level != Level::Session && start.task == seal(&one.task);
             return ours.then_some((start.level, false));
         }
-        (settings.tasks.starts_alone() && may_start(&settings, &all, one)).then_some((Level::Edit, true))
+        (settings.starts_alone(&one.from) && may_start(&settings, &all, one)).then_some((Level::Edit, true))
     };
     let next = all.iter().find_map(|one| {
         let ready = one.progress == Progress::Waiting && one.received_at + WAIT_SECONDS > now();

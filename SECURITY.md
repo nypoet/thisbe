@@ -50,12 +50,15 @@ otherwise.
   approved, it could also put those back.
 - **What your agents share freely.** If you allow it, nobody reads it first. The scan
   doesn't recognise every secret, and can't know what else is private to you.
-- **What you approve or merge.** A task with "everything your own agent may do"
-  can reach whatever your agent can. Read the changes from any task before you run
-  or merge them: tests, build files and agent settings can contain commands.
+- **What you approve or merge.** A task from your own computers with "everything your
+  own agent may do" can reach whatever your agent can. Read the changes from any task before
+  you run or merge them: tests, build files and agent settings can contain commands.
 - **Mistakes in an agent's own limits.** For background work within limits, Thisbe
   relies on the agent's own restricted mode to keep it inside the copy. It only offers
-  this for agents where those limits were tried.
+  this for agents where those limits were tried. If the agent can run commands, Thisbe tries
+  before each task whether one can see a file outside the copy, and starts nothing if it can.
+- **Your API key for background work.** It is kept in a file that only your account can read,
+  not encrypted, so programs that run as you can read it. Set a spending limit with the vendor.
 - **An agent that changes Thisbe's files.** It could reset the count behind a
   daily limit, though not the limit itself or who is allowed.
 - **An agent that controls your browser.** While a tab of the web page is

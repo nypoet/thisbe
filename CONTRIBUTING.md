@@ -107,3 +107,5 @@ the vendor belongs in one of these places, and nowhere else:
   unless you tried to break them: reading and writing outside the folder, also
   through links, running commands, opening web pages, and changing the agent's own
   settings from inside the project. `scripts/try-antigravity.sh` shows how.
+  Leave `key` empty unless the agent itself can say that it uses an API key and not a
+  subscription, because only then it may work on other people's tasks.

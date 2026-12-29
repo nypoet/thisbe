@@ -19,7 +19,7 @@ use crate::settings::Settings;
 use crate::status::is_hidden;
 use crate::store::Store;
 use crate::tasks::{self, Level, Progress, Reason, Received, TaskSettings};
-use crate::workers::Worker;
+use crate::workers::{self, Worker};
 
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// Set for the agent, so that Thisbe's own tools refuse to pass work on.
@@ -31,7 +31,7 @@ const MAX_DIFF: usize = 300 * 1024;
 /// Starts tasks as they become allowed. Problems here never stop sharing.
 pub(crate) async fn run(store: Store) {
     // Nothing can be running yet, so these are from when Thisbe stopped in the middle.
-    if let Err(error) = blocking(&store, clean_up).await {
+    if let Err(error) = blocking(&store, |store| clean_up(store).and(workers::clean_up(store))).await {
         eprintln!("Could not clean up after an earlier task: {error:#}");
     }
     let mut last_problem = String::new();
@@ -137,7 +137,17 @@ async fn agent(
 ) -> Result<Outcome> {
     let worker = settings.tasks.worker().context("tasks were turned off")?;
     let output = tempfile::NamedTempFile::new()?;
-    let (mut command, input) = worker.start(level, &prompt(settings, one))?;
+    let mine = settings.is_mine(&one.from);
+    let prepared = {
+        let (worker, task) = (worker.clone(), prompt(settings, one));
+        blocking(store, move |store| worker.start(store, level, mine, &task)).await?
+    };
+    // The settings folder is deleted when this function ends.
+    let workers::Prepared {
+        mut command,
+        input,
+        home: _home,
+    } = prepared;
     command
         .current_dir(&copy.folder)
         .env(TASK_VARIABLE, "1")

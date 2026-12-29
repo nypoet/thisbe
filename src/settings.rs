@@ -81,6 +81,13 @@ impl Settings {
     }
 
     /// Disconnects someone. What was allowed for them must not come back if they are connected again.
+    /// Whether this machine is another computer of the person at this one.
+    pub fn is_mine(&self, machine: &EndpointId) -> bool {
+        self.people
+            .with_machine(machine)
+            .is_some_and(|person| person.mine)
+    }
+
     pub fn remove_person(&mut self, name: &str) -> Result<()> {
         let person = self.people.remove(name)?;
         if person.mine {

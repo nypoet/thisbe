@@ -20,11 +20,20 @@ use thisbe::workers::Worker;
 use thisbe::{daemon, mcp, runner, sessions};
 
 const PASSWORD: &str = "correct horse battery";
+const KEY: &str = "sk-ant-api03-made-up";
 
 /// Does what the real one could do to its copy, and writes down how it was started.
 const AGENT: &str = r#"#!/bin/sh
 [ "$1" = --help ] && { echo "--restricted --strict-mcp-config"; exit; }
 here=$(dirname "$0")
+if [ "$1" = auth ]; then
+    # Like the real one: a sign-in in its usual folder, unless it gets another folder and a key.
+    [ -n "$CLAUDE_CONFIG_DIR" ] && [ -n "$ANTHROPIC_API_KEY" ] && [ ! -e "$here/subscription" ] \
+        && echo '{"authMethod": "api_key", "apiProvider": "firstParty"}' \
+        || echo '{"authMethod": "claude.ai", "apiProvider": "firstParty"}'
+    exit
+fi
+echo "$CLAUDE_CONFIG_DIR $ANTHROPIC_API_KEY" > "$here/account"
 echo "$@" > "$here/arguments"
 echo "$THISBE_TASK" > "$here/variable"
 cat > "$here/prompt"
@@ -127,9 +136,20 @@ impl Machine {
         fs::write(&program, AGENT).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
         let worker = Worker::known_at("claude-code", &program).unwrap();
+        let worker = worker.with_key(&self.store, KEY).unwrap();
         self.change(|s| {
             s.tasks.take = true;
             s.tasks.work_in_background(worker, 1).unwrap();
+        });
+    }
+
+    /// Makes a machine that is connected already another computer of the same person.
+    fn owns(&self, other: &Machine) {
+        self.change(|s| {
+            let name = s.people.with_machine(&other.id()).unwrap().name.clone();
+            let mut person = s.people.remove(&name).unwrap();
+            person.mine = true;
+            s.people.add(person).unwrap();
         });
     }
 
@@ -406,6 +426,7 @@ async fn people_can_allow_tasks_in_advance_within_limits() {
 async fn a_running_task_can_be_stopped() {
     let (alex, sam, network) = two();
     sam.takes_tasks();
+    sam.owns(&alex);
     let running = [alex.run(&network), sam.run(&network)];
     let id = alex.send("Slow", "SLEEP");
     let declined = alex.send("Not this", "text");
@@ -414,7 +435,8 @@ async fn a_running_task_can_be_stopped() {
     tasks::end(&sam.store, &declined).unwrap();
     sam.accept(&id, Level::Full);
     until("the start", || sam.file("folder").exists().then_some(())).await;
-    // What the person's own agent may do needs no limits here.
+    // From the person's own computer, so it needs no limits and uses their usual sign-in.
+    assert_eq!(fs::read_to_string(sam.file("account")).unwrap().trim(), "");
     assert!(
         !fs::read_to_string(sam.file("arguments"))
             .unwrap()
@@ -493,7 +515,7 @@ async fn a_task_can_be_taken_back_until_it_starts() {
     // Too late: it goes on, and the sender sees that.
     let late = alex.send("Slow", "SLEEP");
     waiting(&late).await;
-    sam.accept(&late, Level::Full);
+    sam.accept(&late, Level::Edit);
     until("the start", || sam.file("folder").exists().then_some(())).await;
     receive("Alex", task(&late)).unwrap();
     assert_eq!(sam.received(&late).unwrap().progress, Progress::Working);
@@ -614,6 +636,49 @@ async fn with_free_sharing_tasks_and_reports_need_no_approval() {
             .unwrap()
             .contains("--restricted")
     );
+    let account = fs::read_to_string(sam.file("account")).unwrap();
+    let (folder, key) = account.trim().split_once(' ').unwrap();
+    assert_eq!(key, KEY);
+    assert!(
+        folder.contains("home-") && !PathBuf::from(folder).exists(),
+        "{folder}"
+    );
+
+    // The agent finds a subscription after all, so it must not start.
+    fs::write(sam.file("subscription"), "").unwrap();
+    fs::remove_file(sam.file("prompt")).unwrap();
+    let (id, _) = alex.draft("Not on a subscription", "text", true);
+    let one = sam.gets(&id, "the refusal", |one| one.problem.is_some()).await;
+    assert!(one.problem.unwrap().contains("API key") && !sam.file("prompt").exists());
+    fs::remove_file(sam.file("subscription")).unwrap();
+
+    // Without a key, such tasks wait for an open session.
+    let worker = |key| {
+        let mut worker = sam.store.settings().unwrap().tasks.background.unwrap();
+        worker.key = key;
+        sam.change(|s| s.tasks.work_in_background(worker, 1).unwrap());
+    };
+    worker(false);
+    let (id, _) = alex.draft("For a session", "text", true);
+    until("the reason", || {
+        (alex.sent(&id).waits_for == Some(WaitsFor::Agent)).then_some(())
+    })
+    .await;
+    assert_eq!(tasks::new_for_session(&sam.store, &sam.project).unwrap().len(), 1);
+    assert!(!sam.file("prompt").exists());
+    tasks::end(&sam.store, &id).unwrap();
+    worker(true);
+
+    // Everything the agent may do is only for the person's own computers.
+    let (id, _) = {
+        sam.change(|s| s.tasks.allow(free(&alex, false)));
+        alex.draft("Everything", "text", true)
+    };
+    sam.gets(&id, "the task", |_| true).await;
+    sam.accept(&id, Level::Full);
+    sam.gets(&id, "the refusal", |one| one.problem.is_some()).await;
+    assert!(!sam.file("prompt").exists());
+    sam.owns(&alex);
 
     // With everything allowed, the agent may have read private files, so its report waits.
     sam.change(|s| {
@@ -791,6 +856,7 @@ async fn any_program_can_work_in_the_background_but_only_on_approved_tasks() {
         s.tasks.work_in_background(worker, 1).unwrap();
         s.tasks.allow(free(&alex, true));
     });
+    sam.owns(&alex);
     let running = [alex.run(&network), sam.run(&network)];
     let id = alex.send("Say hello", "It's \"quoted\"; $(x)");
     let waiting = sam.gets(&id, "the task", |_| true).await;

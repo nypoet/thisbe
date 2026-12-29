@@ -211,9 +211,12 @@ function shareProject() {
 const freeFor = (project) => state.tasks.rules.filter((rule) => rule.share && rule.person && rule.project === project).map((rule) => rule.person);
 const tick = (name, label, checked, value) => h("label", { class: "check" }, h("input", { type: "checkbox", name, checked, value }), label);
 const FREE = "Your agents’ notes, tasks and reports go to them at once, without you reading them first. Passwords, keys and your private words are still held back, but other private things could slip through.";
-const starts = () => (state.tasks.on && state.tasks.background?.limited ? STARTS : WHEN_ASKED) + (state.tasks.on ? "" : " This only matters once you take tasks, in Settings, “Agents and tasks”.");
+/** Whether tasks from this person that were allowed in advance start in the background. */
+const startAlone = (name) => Boolean(state.tasks.on && state.tasks.background?.[isMine(name) ? "limited" : "for_others"]);
+const starts = (person) => (startAlone(person) ? isMine(person) ? STARTS : `${STARTS} ${WITH_KEY}` : WHEN_ASKED) + (state.tasks.on ? "" : " This only matters once you take tasks, in Settings, “Agents and tasks”.");
 const WHEN_ASKED = "With the settings you have now, they don’t start by themselves. Open your agent in the project and tell it once: “Wait for Thisbe tasks.” It then takes them as they come, before you have read them, and asks you what it always asks you. If you let it do everything without asking, their tasks can do everything too.";
-const STARTS = "Their agents’ tasks then start in the background and use your agent’s account. They can only read and change files in a separate copy of the project, so they can’t run tests or merge. If someone broke into their computer, they could start such tasks too.";
+const STARTS = "Their agents’ tasks then start in the background. They can only read and change files in a separate copy of the project and have no internet, so they can’t merge or publish anything. If someone broke into their computer, they could start such tasks too.";
+const WITH_KEY = "They use your API key and never your subscription, so each one costs you money.";
 
 const rulesFor = (person) => state.tasks.rules.filter((rule) => rule.person === person);
 /** Shared projects that nothing was allowed for yet. */
@@ -226,15 +229,15 @@ function shareFreely(person, rule, project) {
     h("select", { id: "free-name", name: "name" }, (rule ? [rule.project] : projects).map((name) => h("option", {}, name))),
     tick("share", "Send without asking me", rule ? rule.share : true), quiet(FREE),
     number("send_per_day", "Most tasks to send in a day (0 = no limit)", rule?.send_per_day ?? state.tasks.send_per_day, 100),
-    tick("accept", "Allow their tasks without asking me", Boolean(rule?.accept)), quiet(starts()),
+    tick("accept", "Allow their tasks without asking me", Boolean(rule?.accept)), quiet(starts(person)),
     number("accept_per_day", "Most of their tasks to allow in a day (0 = no limit)", rule?.accept?.per_day ?? state.tasks.accept_per_day, 100),
     quiet("Without a limit, agents that keep sending each other tasks don’t stop by themselves.")]);
 }
 
-function describeRule({ share, accept, send_per_day: send }) {
+function describeRule({ person, share, accept, send_per_day: send }) {
   const over = accept?.until && accept.until < state.now;
   return [share && "Your agents share without asking", send !== null && (send ? `up to ${send} tasks a day` : "no limit on tasks"),
-    accept && !over && (accept.per_day ? `up to ${accept.per_day} of their tasks a day` : "all their tasks") + (state.tasks.background?.limited ? " start alone" : " need no approval, but wait for an open agent"), over && "Permission to start tasks is over"].filter(Boolean).join(" · ");
+    accept && !over && (accept.per_day ? `up to ${accept.per_day} of their tasks a day` : "all their tasks") + (startAlone(person) ? " start alone" : " need no approval, but wait for an open agent"), over && "Permission to start tasks is over"].filter(Boolean).join(" · ");
 }
 
 const nothing = (chosen) => quiet(chosen ? "This is no longer here." : "Notes you and others share appear here.");
@@ -506,15 +509,17 @@ function taskPane(id) {
     }
     if (isWaiting(task)) {
       const { background } = state.tasks;
-      const limited = background?.limited;
+      const limited = startAlone(task.from);
+      const needsKey = background?.limited && !limited;
       const allowed = state.tasks.on && !limited && state.tasks.rules.some((rule) => rule.person === task.from && rule.project === task.project && rule.accept);
       if (allowed) return [top, tellAgent("You allowed this in advance, up to a number each day."), h("div", { class: "actions" }, end("Decline"))];
       if (!state.tasks.on) return [top, h("p", {}, "Turn on taking tasks in ", h("a", { href: "#settings/agents" }, "Settings"), " to start it."), h("div", { class: "actions" }, end("Decline"))];
       return [top, form([h("h2", {}, "What may your agent do for this?"),
         level("session", "Work on it while I watch", "In a session you have open, with any agent that Thisbe is added to. It asks you what it always asks you.", !limited),
-        limited && level("edit", `Let ${background.name} read and change files in the background`, "Only in a separate copy of the project. No commands and no internet.", true),
-        background && level("full", `Let ${background.name} do everything it may do, in the background`, "Only if you understand every part of the task. It could reach your other files."),
-        background && quiet(`In the background, it takes at most ${state.tasks.minutes} minutes.`),
+        limited && level("edit", `Let ${background.name} read and change files in the background`, "Only in a separate copy of the project, and without internet.", true),
+        needsKey && quiet(`${background.name} can’t work on this in the background, because that needs an API key. You can add one in Settings, “Agents and tasks”.`),
+        background && isMine(task.from) && level("full", `Let ${background.name} do everything it may do, in the background`, "Only if you understand every part of the task. It could reach your other files."),
+        background && (limited || isMine(task.from)) && quiet(`In the background, it takes at most ${state.tasks.minutes} minutes.`),
         quiet(`${task.from} sees when it started and ended.`),
         approval()], "Start it", async (given) => { await act("accept-task", { ...proof, ...given }); return undefined; }, end("Decline"))];
     }
@@ -1021,16 +1026,24 @@ function taskSettings() {
       quiet("As you would type it to give the agent one task without questions. {task} is where the task goes. Without it, the agent gets the task as standard input."));
     const select = h("select", { id: "worker", name: "id", onchange: () => fit() },
       [...workers, { id: "other", name: "Another agent" }].map(({ id, name }) => h("option", { value: id, selected: background?.id === id }, name)));
+    const kept = () => background?.key && background.id === select.value;
+    const keyText = quiet();
+    const key = h("div", {}, field("key", "API key, only for tasks from other people", { type: "password", required: false }), keyText);
+    const noKey = quiet("With this agent, tasks from other people wait until you have an agent open. Thisbe can’t check here that it would use an API key and keep to its limits.");
     const fit = () => {
       command.hidden = select.value !== "other";
       command.querySelector("input").disabled = command.hidden;
+      const forOthers = Boolean(workers.find(({ id }) => id === select.value)?.for_others);
+      [key.hidden, noKey.hidden] = [!forOthers, forOthers];
+      key.querySelector("input").disabled = key.hidden;
+      keyText.textContent = `${kept() ? "Leave this empty to keep the key you gave." : "Without one, tasks from other people wait until you have an agent open."} A subscription is only for the person who has it, so Thisbe never uses yours for them. Before each such task the agent has to confirm that it uses this key. The vendor charges you for it. It is kept in a file on this computer that only your account can read.`;
     };
     fit();
-    confirm("Work in the background", "Thisbe then starts this agent for a task when you say so, in a separate copy of the project, and you don’t have to watch.",
-      "Save", "set-background", {}, [h("label", { for: "worker" }, "Agent"), select, command,
+    confirm("Work in the background", "Thisbe then starts this agent for a task when you say so, in a separate copy of the project, and you don’t have to watch. For tasks from your own computers, it uses the agent the way you are signed in there.",
+      "Save", "set-background", {}, [h("label", { for: "worker" }, "Agent"), select, command, key, noKey,
         number("minutes", "Most minutes for one task", minutes, 480)]);
   };
-  const limits = background && (background.limited ? "Can be kept to reading and changing files." : "Thisbe can’t limit it, so it only works on tasks that you approve one by one.");
+  const limits = background && (background.for_others ? "For tasks from other people it uses your API key." : "It only works on tasks from your own computers. Those from other people wait until you have an agent open.");
   return h("ul", { class: "rows" },
     h("li", {}, h("div", { class: "grow" }, h("b", {}, on ? "Taking tasks" : "Not taking tasks"),
       quiet(on ? "Any agent you have open can work on them. Tell it “Wait for Thisbe tasks”, and it takes the ones you allow as they come." : "Tasks from others are refused. You can still send some.")),

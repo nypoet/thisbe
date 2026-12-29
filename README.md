@@ -247,10 +247,18 @@ choose how your agent works on it:
   everything without asking, so may those tasks. An agent that can't run commands in the
   background may stop waiting early.
 - **In the background, reading and changing files.** Thisbe starts your agent in a
-  separate copy of the project, without commands or internet. This is only offered
+  separate copy of the project, without internet. This is only offered
   for agents whose limits were [tried and hold](#agents).
-- **In the background, with everything your own agent may do.** Only for tasks you
-  understand completely.
+- **In the background, with everything your own agent may do.** Only for tasks from your
+  own computers.
+
+**Other people's tasks never run in the background on your subscription**, because a
+subscription is only for the person who has it. They need an API key, which you add when you
+choose the agent and pay for by use. Thisbe starts the vendor's own program with an empty settings
+folder where it finds nothing but that key, and asks it before each task how it is signed in. If the
+answer isn't an API key, the task doesn't start. The key is kept in a file that only your
+account can read. Without a key, such tasks wait for an agent you have open.
+Vendors' terms differ and change, so check that yours fit how you use this.
 
 You can take back a task until it starts, and agents can do that with tasks they sent without
 your approval. A computer that is off or has an older Thisbe may still start it.
@@ -312,13 +320,14 @@ review or change sharing.
 
 Thisbe doesn't depend on one vendor. These parts differ between agents:
 
-| | Any agent with MCP | [Antigravity](https://antigravity.google) | [Claude Code](https://code.claude.com) |
-|---|---|---|---|
-| Reads status, notes and tasks, and writes them | Yes | Yes | Yes |
-| Works on tasks while you watch | Yes | Yes | Yes |
-| Status without the agent's help, through hooks | No, it sets its own summary | Yes | Yes |
-| Works in the background, approved one by one | Yes, with a command you enter | Yes, not tried yet | Yes |
-| Works in the background within limits | Not yet | Not yet | Yes |
+| | Any agent with MCP | [Antigravity](https://antigravity.google) | [Claude Code](https://code.claude.com) | [Codex](https://developers.openai.com/codex) |
+|---|---|---|---|---|
+| Reads status, notes and tasks, and writes them | Yes | Yes | Yes | Yes |
+| Works on tasks while you watch | Yes | Yes | Yes | Yes |
+| Status without the agent's help, through hooks | No, it sets its own summary | Yes | Yes | No, it sets its own summary |
+| Works in the background for your own computers | Yes, with a command you enter | Yes, not tried yet | Yes | Yes |
+| Works in the background within limits | Not yet | Not yet | Yes | On Linux |
+| The same for other people, with an API key | Not yet | Not yet | Yes | On Linux |
 
 Thisbe can add itself to Antigravity, Claude Code, Codex, Gemini CLI and OpenCode:
 choose "Add" in the page under Settings, "Agents and tasks", or run
