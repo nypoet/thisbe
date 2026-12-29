@@ -566,6 +566,7 @@ pub fn set_up(store: &Store, machine: &SecretKey, computer: &str, joined: Joined
         }
     }
     store.set_up_like(machine, &welcome.owner, &approver, &settings)?;
+    let _lock = store.lock(crate::inbox::LOCK)?;
     store.write(&file(&via), &welcome.list)?;
     store.write(&owner_file(&via), &welcome.owner)?;
     Ok(name)

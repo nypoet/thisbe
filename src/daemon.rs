@@ -636,7 +636,7 @@ async fn receive_updates(
             let store = store.clone();
             tokio::task::spawn_blocking(move || {
                 // Two connections from one machine must not mix their writes.
-                let _lock = store.lock("inbox")?;
+                let _lock = store.lock(inbox::LOCK)?;
                 // It comes again every minute, for example when a new approval key is known here.
                 if let Some(list) = &message.computers
                     && let Err(error) = computers::receive(&store, &person, list)

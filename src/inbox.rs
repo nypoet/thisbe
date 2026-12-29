@@ -19,6 +19,8 @@ use crate::store::{Store, now};
 use crate::version::{self, Version};
 
 const FOLDER: &str = "inbox";
+/// Held while something is saved here.
+pub(crate) const LOCK: &str = "inbox";
 pub const KEEP_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// Someone is offline if nothing was heard for this long. Machines report every minute.
 pub const OFFLINE_SECONDS: u64 = 150;
@@ -202,6 +204,8 @@ pub fn history(store: &Store, machine: &EndpointId) -> Result<Vec<HistoryEntry>>
 
 /// Deletes what is older than 7 days, and everything from machines that are no longer connected.
 pub fn tidy(store: &Store, settings: &Settings) -> Result<()> {
+    // Otherwise it could take away a file that is just being saved.
+    let _lock = store.lock(LOCK)?;
     let Ok(entries) = fs::read_dir(store.path(FOLDER)) else {
         return Ok(());
     };
@@ -245,6 +249,26 @@ fn history_file(machine: &EndpointId) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tidying_waits_for_a_file_that_is_being_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().to_owned());
+        let settings = Settings::new("Alex").unwrap();
+        let lock = store.lock(LOCK).unwrap();
+        let half = store.path(Path::new(FOLDER).join(".tmp-half"));
+        fs::create_dir_all(half.parent().unwrap()).unwrap();
+        fs::write(&half, "half").unwrap();
+        std::thread::scope(|scope| {
+            let tidying = scope.spawn(|| tidy(&store, &settings));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(half.exists() && !tidying.is_finished());
+            drop(lock);
+            tidying.join().unwrap().unwrap();
+        });
+        // What a crash left behind still goes.
+        assert!(!half.exists());
+    }
 
     #[test]
     fn online_since_handles_old_files_heartbeat_gaps_and_clock_changes() {
