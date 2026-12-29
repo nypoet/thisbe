@@ -436,6 +436,76 @@ async fn a_running_task_can_be_stopped() {
     running.iter().for_each(tokio::task::JoinHandle::abort);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_can_be_taken_back_until_it_starts() {
+    let (alex, sam, network) = two();
+    let robin = Machine::new("Robin");
+    sam.knows("Robin", &robin);
+    sam.takes_tasks();
+    let running = [alex.run(&network), sam.run(&network)];
+    let taken_back = Progress::Ended {
+        reason: Reason::Withdrawn,
+    };
+    let waiting = async |id: &str| {
+        until("the answer", || {
+            (alex.sent(id).progress == Some(Progress::Waiting)).then_some(())
+        })
+        .await;
+    };
+
+    let (draft, _) = alex.draft("Only a draft", "text", true);
+    assert!(tasks::withdraw(&alex.store, &draft, false).is_err());
+    let id = alex.send("Old news", "PLANT text");
+    waiting(&id).await;
+    // What the person approved is theirs to take back, and someone else can't.
+    assert!(tasks::withdraw(&alex.store, &id, true).is_err());
+    let task = |id: &str| {
+        json!({"task": {"withdrawn": true, "agent": "x", "approval": null, "task":
+            {"id": id, "to": sam.id(), "project": "murmur", "title": "x", "body": "x", "written_at": now()}}})
+    };
+    let receive = |from: &str, message: Value| {
+        let settings = sam.store.settings().unwrap();
+        let person = settings
+            .people
+            .iter()
+            .find(|one| one.name == from)
+            .unwrap()
+            .clone();
+        tasks::receive(&sam.store, &person, serde_json::from_value(message).unwrap())
+    };
+    assert!(receive("Robin", task(&id)).is_err());
+    assert_eq!(sam.received(&id).unwrap().progress, Progress::Waiting);
+    // One that isn't known doesn't become a new task.
+    let unknown = "ab".repeat(16);
+    receive("Alex", task(&unknown)).unwrap();
+    assert!(sam.received(&unknown).is_none());
+
+    tasks::withdraw(&alex.store, &id, false).unwrap();
+    let one = sam.gets(&id, "the end", |one| one.progress == taken_back).await;
+    assert_eq!(one.task.title, "Old news");
+    until("the answer", || {
+        (alex.sent(&id).progress == Some(taken_back.clone())).then_some(())
+    })
+    .await;
+    tasks::forget(&alex.store, &id).unwrap();
+    assert!(!sam.file("prompt").exists());
+
+    // Too late: it goes on, and the sender sees that.
+    let late = alex.send("Slow", "SLEEP");
+    waiting(&late).await;
+    sam.accept(&late, Level::Full);
+    until("the start", || sam.file("folder").exists().then_some(())).await;
+    receive("Alex", task(&late)).unwrap();
+    assert_eq!(sam.received(&late).unwrap().progress, Progress::Working);
+    until("the news", || {
+        (alex.sent(&late).progress == Some(Progress::Working)).then_some(())
+    })
+    .await;
+    assert!(tasks::withdraw(&alex.store, &late, false).is_err());
+    tasks::end(&sam.store, &late).unwrap();
+    running.iter().for_each(tokio::task::JoinHandle::abort);
+}
+
 fn free(other: &Machine, accept: bool) -> Rule {
     Rule::free(other.id(), "murmur".into(), accept)
 }

@@ -175,6 +175,8 @@ pub enum Reason {
     Declined,
     Expired,
     Stopped,
+    /// The sender took it back before it started.
+    Withdrawn,
     TooLong,
     Failed,
 }
@@ -195,6 +197,10 @@ pub enum Message {
         agent: String,
         /// The sender's signature, unless their agent sent it alone.
         approval: Option<Signed>,
+        /// The sender took back the task with this id, and the rest is a placeholder. It isn't a message of
+        /// its own, because older versions would refuse that and then get nothing else. They ignore this.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        withdrawn: bool,
     },
     Progress {
         id: String,
@@ -247,6 +253,9 @@ pub struct Sent {
     pub progress: Option<Progress>,
     /// Approved by the other person.
     pub report: Option<String>,
+    /// Taken back. Until the other machine knows, it may still start there.
+    #[serde(default)]
+    pub withdrawn: bool,
 }
 
 /// A task for this machine.
@@ -361,6 +370,7 @@ pub fn draft(store: &Store, folder: &Path, new: NewTask, alone: bool) -> Result<
         approval: None,
         progress: None,
         report: None,
+        withdrawn: false,
     };
     new.send = alone && may_go_alone(&settings, &sent, &new);
     store.write(&file(SENT, &new.task.id), &new)?;
@@ -425,6 +435,23 @@ pub fn approve(store: &Store, approver: &Approver, id: &str, seal: &str) -> Resu
     store.write(&file(SENT, id), &sent)
 }
 
+/// Takes back a task that nobody started yet. An agent alone may only do that with what it sent alone.
+pub fn withdraw(store: &Store, id: &str, alone: bool) -> Result<()> {
+    let _lock = store.lock(LOCK)?;
+    let mut sent: Sent = find(store, SENT, id)?;
+    ensure!(sent.send, "this wasn't sent yet");
+    ensure!(
+        matches!(sent.progress, None | Some(Progress::Waiting)),
+        "it already started or is over"
+    );
+    ensure!(
+        !alone || sent.approval.is_none(),
+        "your user approved this task, so only they can take it back, on the web page"
+    );
+    sent.withdrawn = true;
+    store.write(&file(SENT, id), &sent)
+}
+
 /// Deletes a draft, or the record of a task that is over.
 pub fn forget(store: &Store, id: &str) -> Result<()> {
     let _lock = store.lock(LOCK)?;
@@ -446,6 +473,13 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<(EndpointId, M
     let busy = received.iter().any(runs_alone);
     for one in &sent {
         let old = one.task.written_at + WAIT_SECONDS < now();
+        if one.withdrawn {
+            // Only to a machine that has it, because an older version would take it for a new task.
+            if one.progress == Some(Progress::Waiting) && !old {
+                messages.push((one.task.to, withdrawal(&one.task)));
+            }
+            continue;
+        }
         let approved = match &one.approval {
             // Checked again, so that editing the file sends nothing.
             Some(signed) => keys.iter().any(|key| {
@@ -465,6 +499,7 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<(EndpointId, M
                     task: one.task.clone(),
                     agent: one.agent.clone(),
                     approval: one.approval.clone(),
+                    withdrawn: false,
                 },
             ));
         }
@@ -492,6 +527,21 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<(EndpointId, M
     Ok(messages)
 }
 
+/// Says nothing about the task again, except which one it is.
+fn withdrawal(task: &Task) -> Message {
+    let gone = "Taken back".to_owned();
+    Message::Task {
+        task: Task {
+            title: gone.clone(),
+            body: gone.clone(),
+            ..task.clone()
+        },
+        agent: gone,
+        approval: None,
+        withdrawn: true,
+    }
+}
+
 /// Changes whenever [`outgoing`] could return something new for the same settings.
 pub fn last_change(store: &Store) -> [Option<SystemTime>; 2] {
     [SENT, RECEIVED].map(|folder| fs::metadata(store.path(folder)).and_then(|m| m.modified()).ok())
@@ -505,8 +555,14 @@ pub fn receive(store: &Store, person: &Person, message: Message) -> Result<()> {
         Message::KeyChanges(changes) => notes::receive(store, person, notes::Message::KeyChanges(changes)),
         Message::Task {
             task,
+            withdrawn: true,
+            ..
+        } => receive_withdrawal(store, person, &task.id),
+        Message::Task {
+            task,
             agent,
             approval,
+            withdrawn: false,
         } => receive_task(store, person, task, agent, approval),
         Message::Progress { id, progress, report } => receive_progress(store, person, &id, progress, report),
     }
@@ -571,6 +627,23 @@ fn receive_task(
         task,
     };
     store.write(&file(RECEIVED, &new.task.id), &new)
+}
+
+/// The answer that comes back tells the sender whether it was in time.
+fn receive_withdrawal(store: &Store, person: &Person, id: &str) -> Result<()> {
+    full_id(id)?;
+    let _lock = store.lock(LOCK)?;
+    let Some(one) = store.read::<Received>(&file(RECEIVED, id))? else {
+        return Ok(());
+    };
+    ensure!(one.from == person.machine, "someone else sent that task");
+    if one.progress != Progress::Waiting {
+        return Ok(());
+    }
+    let progress = Progress::Ended {
+        reason: Reason::Withdrawn,
+    };
+    store.write(&file(RECEIVED, id), &Received { progress, ..one })
 }
 
 fn receive_progress(

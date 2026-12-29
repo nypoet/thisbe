@@ -412,7 +412,7 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
             "id": one.task.id, "seal": one.seal(), "to": name(one.task.to), "agent": one.agent,
             "project": one.task.project, "title": one.task.title, "body": one.task.body,
             "at": one.task.written_at.min(now()), "sent": one.send, "alone": one.approval.is_none(),
-            "progress": one.progress, "report": one.report,
+            "progress": one.progress, "report": one.report, "withdrawn": one.withdrawn,
         })
     });
     let not_taken = Progress::Ended {
@@ -806,6 +806,7 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             tasks::approve(store, &approver, &input.id, &input.seal)?;
         }
         "send-task" => tasks::send_freely(store, &input.id, &input.seal)?,
+        "withdraw-task" => tasks::withdraw(store, &input.id, false)?,
         "forget-task" => tasks::forget(store, &input.id)?,
         "accept-task" => {
             let tasks = store.settings()?.tasks;

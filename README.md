@@ -248,6 +248,9 @@ choose how your agent works on it:
 - **In the background, with everything your own agent may do.** Only for tasks you
   understand completely.
 
+You can take back a task until it starts, and agents can do that with tasks they sent without
+your approval. A computer that is off or has an older Thisbe may still start it.
+
 Working in the background is off until you choose an agent for it under Settings.
 You can choose one that was found, or enter the command of any other. The changes
 end up in a branch of their own on your machine, such as `thisbe/1a2b3c4d`.

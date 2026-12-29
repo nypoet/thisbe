@@ -34,6 +34,7 @@ All notable changes to this project are documented here. The format follows
 - The list of models to choose from stays up to date while it is open.
 - To use another person's models for projects that already use someone's, tick them together
   instead of typing their folders again.
+- Tasks can be taken back until they start, and finished ones have a list of their own.
 - Sharing freely: for a person and project you choose, your agents' notes, tasks and
   reports are sent without asking each time.
 - `thisbe` without a command starts everything and opens the page, which guides

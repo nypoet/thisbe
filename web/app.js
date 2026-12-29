@@ -381,7 +381,11 @@ function closePane(place) {
   };
 }
 
-const closedPane = () => ({
+const closedPane = (what) => (what === "tasks" ? {
+  from: [Math.floor(state.now / 60), allTasks()],
+  make: () => [h("h1", {}, "Finished tasks"), quiet("Also those that were declined, taken back or too old. They are deleted after a while."),
+    h("ul", { class: "rows" }, allTasks().filter(isOver).map(taskRow))],
+} : {
   from: [Math.floor(state.now / 60), summaries()],
   make: () => [h("h1", {}, "Closed topics"), quiet("Your agents only see these summaries, unless they search."),
     h("ul", { class: "rows" }, summaries().map(noteRow))],
@@ -409,18 +413,22 @@ function answerTo(content) {
 // Tasks
 
 const isWaiting = (task) => task.progress?.state === "waiting";
+/** Until the other computer answers, it may still start there. */
+const isTakenBack = (task) => task.withdrawn && (!task.progress || isWaiting(task));
+const isOver = (task) => isTakenBack(task) || ["finished", "ended"].includes(task.progress?.state);
 /** Whether the person still has to decide something about it. */
 const needsYou = (task) => (task.from ? isWaiting(task) || (task.report && !task.report_shared && task.progress.state === "finished") : !task.sent);
 const waiting = () => state.drafts.length + [...state.tasks.sent, ...state.tasks.received].filter(needsYou).length;
 
 const reasons = {
   not_taken: "Doesn’t take tasks", declined: "Declined", expired: "Nobody started it in 7 days", stopped: "Stopped",
-  too_long: "Took too long", failed: "Failed",
+  withdrawn: "Taken back", too_long: "Took too long", failed: "Failed",
 };
 
 function progressOf(task) {
   const { progress } = task;
   if (!task.from && !task.sent) return "Draft";
+  if (isTakenBack(task)) return reasons.withdrawn;
   if (!progress) return "On its way";
   return { waiting: task.from ? "Waiting for you" : "Waiting for their approval", working: task.stopping ? "Stopping" : "Working", finished: "Finished", ended: reasons[progress.reason] }[progress.state];
 }
@@ -434,11 +442,15 @@ const taskRow = (task) => h("li", {}, h("a", { href: `#task/${task.id}`, "aria-c
   byline(task.from ? `Task from ${task.from}` : `Task for ${task.to}`,
     task.from && task.progress.state === "finished" && !task.report_shared && task.report ? "report to approve" : progressOf(task), ago(task.at))));
 
+const allTasks = () => [...state.tasks.received, ...state.tasks.sent].filter((task) => !needsYou(task)).sort((a, b) => b.at - a.at);
+
 function taskList() {
-  const others = [...state.tasks.received, ...state.tasks.sent].filter((task) => !needsYou(task)).sort((a, b) => b.at - a.at);
+  const all = allTasks();
+  const others = all.filter((task) => !isOver(task));
   return [h("div", { class: "heading later" }, h("h2", {}, "Tasks"),
     state.people.length > 0 && h("a", { class: "button", href: "#send/new" }, "Send a task")),
-  others.length ? h("ul", { class: "rows" }, others.map(taskRow)) : quiet("Ask someone’s agent to do something in a project you share.")];
+  others.length ? h("ul", { class: "rows" }, others.map(taskRow)) : quiet(all.length ? "None are going on." : "Ask someone’s agent to do something in a project you share."),
+  all.length > others.length && h("p", {}, h("a", { href: "#closed/tasks" }, `Finished tasks (${all.length - others.length})`))];
 }
 
 /** What tasks changed, once it has been asked for. */
@@ -481,8 +493,11 @@ function taskPane(id) {
             : form([approval()], "Approve and send", async (given) => { await act("approve-task", { ...proof, ...given }); return undefined; }, forget("Delete draft"))];
       }
       const over = ["finished", "ended"].includes(task.progress?.state);
+      const early = !task.progress || isWaiting(task);
       return [top, task.report && [h("h2", {}, `Report from ${task.to}’s agent`), h("div", { class: "text" }, task.report)],
         task.progress?.state === "finished" && quiet(`The changes are in a branch on ${task.to}’s machine.`, !task.report && ` Their agent’s report comes once ${task.to} approves it.`),
+        early && (task.withdrawn ? quiet(`If ${task.to}’s computer is off or has an older Thisbe, they can still start it.`)
+          : h("div", { class: "actions" }, button("Take back", async () => { await act("withdraw-task", { id }).catch(() => {}); refresh(); }))),
         over && h("div", { class: "actions" }, forget("Delete"))];
     }
     if (isWaiting(task)) {
