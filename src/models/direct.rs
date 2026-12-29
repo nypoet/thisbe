@@ -8,6 +8,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 use super::*;
 use crate::inbox;
+use crate::network::own_address;
 use crate::store::now;
 
 /// An entry in this computer's Murmur for a computer that also lends its models through Thisbe.
@@ -92,11 +93,16 @@ async fn direct(store: &Store, settings: &Settings) -> Result<Vec<Direct>> {
         };
         let names = node["models"].as_array().into_iter().flatten();
         let names = names.filter_map(|model| model.as_str().or_else(|| model["id"].as_str()));
+        let (there, missing): (Vec<_>, Vec<_>) = names.partition(|name| offered(name));
+        // Another network can use the same address for something else.
+        if there.is_empty() {
+            continue;
+        }
         found.push(Direct {
             name: name.to_owned(),
             url: url.to_owned(),
             person: person.name.clone(),
-            missing: names.filter(|name| !offered(name)).map(Into::into).collect(),
+            missing: missing.into_iter().map(Into::into).collect(),
             everywhere: (borrow.iter()).any(|one| one.machine == person.machine && one.project == ANY),
         });
     }
@@ -165,13 +171,7 @@ pub async fn remove_direct(store: &Store, name: &str) -> Result<()> {
 
 /// Whether Ollama answers at this computer's own address in the network, and not only on the computer itself.
 async fn open_ollama(settings: &ModelSettings) -> Option<SocketAddr> {
-    // Nothing is sent. This only finds out which address would be used.
-    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
-    let address = SocketAddr::new(socket.local_addr().ok()?.ip(), settings.port(Engine::Ollama));
-    if address.ip().is_loopback() || address.ip().is_unspecified() {
-        return None;
-    }
+    let address = SocketAddr::new(own_address()?, settings.port(Engine::Ollama));
     let ask = async {
         let stream = TcpStream::connect(address).await.ok()?;
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.ok()?;

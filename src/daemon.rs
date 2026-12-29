@@ -5,6 +5,7 @@
 //! read or were changed without approval, everything stops.
 
 use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -23,7 +24,7 @@ use crate::computers::{self, Lists};
 use crate::inbox::{self, MAX_SESSIONS, ReceivedStatus};
 use crate::models::lend::{Lender, Working, keep_working};
 use crate::models::{self, ModelSettings, Offer};
-use crate::network::{Network, receive, send};
+use crate::network::{Network, own_address, receive, send};
 use crate::notes::{self, Message, OutgoingNote};
 use crate::repo;
 use crate::runner;
@@ -73,6 +74,9 @@ struct Outgoing {
     /// For the person's own computers: the tasks on this one, if that changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     tasks: Option<Vec<Shown>>,
+    /// For the person's own computers: where this one is in its network, also if they only meet through a relay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address: Option<IpAddr>,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +94,8 @@ struct IncomingMessage {
     /// Read later, so that something new in it doesn't stop the rest.
     #[serde(default)]
     tasks: Option<serde_json::Value>,
+    #[serde(default)]
+    address: Option<IpAddr>,
 }
 
 /// What may be sent right now, and to whom.
@@ -479,6 +485,7 @@ async fn send_updates(
             models: models::offers(&now.models, person, now.paused, &now.working),
             computers: now.lists.as_ref().map(|lists| lists.for_person(person).clone()),
             owner: now.owner.clone().filter(|_| person.mine),
+            address: person.mine.then(own_address).flatten(),
         };
         while serde_json::to_vec(&message)?.len() > MAX_MESSAGE {
             // The oldest task goes first.
@@ -666,13 +673,16 @@ async fn receive_updates(
                 return Ok(());
             };
             let store = store.clone();
-            let addresses: Vec<_> = (connection.paths().iter())
-                .filter(|_| person.mine)
+            let mut addresses: Vec<_> = (connection.paths().iter())
                 .filter_map(|path| match path.remote_addr() {
                     TransportAddr::Ip(address) => Some(address.ip().to_canonical()),
                     _ => None,
                 })
+                .chain(message.address.map(|address| address.to_canonical()))
+                .filter(|_| person.mine)
                 .collect();
+            addresses.sort_unstable();
+            addresses.dedup();
             tokio::task::spawn_blocking(move || {
                 // Two connections from one machine must not mix their writes.
                 let _lock = store.lock(inbox::LOCK)?;

@@ -1,5 +1,6 @@
 //! Setting up connections between machines.
 
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -76,4 +77,13 @@ pub(crate) async fn receive<T: DeserializeOwned>(
     .await
     .context("the other side took too long")??;
     serde_json::from_slice(&bytes).context("the other side sent something unexpected")
+}
+
+/// This computer's address in the network it is in, such as the one at home.
+pub(crate) fn own_address() -> Option<IpAddr> {
+    // Nothing is sent. This only finds out which address would be used.
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    let address = socket.local_addr().ok()?.ip();
+    (!address.is_loopback() && !address.is_unspecified()).then_some(address)
 }

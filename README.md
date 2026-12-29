@@ -335,8 +335,8 @@ restart Ollama. It needs more graphics memory.
 **Connections from before Thisbe.** If this computer's Murmur still reaches another of your
 computers directly, Settings, "Models" says so once that computer lends its models through Thisbe. You
 can keep both, or let Thisbe ask Murmur to remove the direct one. Thisbe knows that it is the same computer
-because its own connection goes to the same address, so it only says this while both are in
-one network. On a computer that lends models, it also tells you if Ollama is open to
+because the address and the models match. For that, your own computers tell each other their address
+in the home network; nobody else gets it. On a computer that lends models, it also tells you if Ollama is open to
 the network, and how to close it. It changes nothing by itself.
 
 Programs on this computer find the service through `models.json` in Thisbe's folder.

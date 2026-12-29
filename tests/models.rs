@@ -1390,8 +1390,8 @@ async fn an_old_direct_connection_is_only_removed_for_the_same_computer() {
     let all = json!([
         {"name": "old mac/1", "url": "http://10.1.2.3:11434", "models": ["fast:7b", "old:7b"]},
         {"name": "listed", "url": "http://10.1.2.3:11434", "models": [], "dynamic": true},
-        {"name": "other", "url": "http://10.1.2.4:11434", "models": []},
-        {"name": "sams", "url": "http://10.1.2.5:11434", "models": []},
+        {"name": "other", "url": "http://10.1.2.4:11434", "models": ["else:7b"]},
+        {"name": "sams", "url": "http://10.1.2.5:11434", "models": ["fast:7b"]},
         {"name": "here", "url": "http://127.0.0.1:11434", "models": []},
         {"name": "hosted", "url": "https://example.invalid/v1", "models": []},
         {"name": "odd", "url": "not an address", "models": []},
@@ -1422,6 +1422,9 @@ async fn an_old_direct_connection_is_only_removed_for_the_same_computer() {
     seen(&own, "10.1.2.3", "unavailable");
     assert!(found().await.is_empty());
     seen(&own, "10.9.9.9", "ready");
+    assert!(found().await.is_empty());
+    // The address alone is not enough, because another network can have the same one.
+    seen(&own, "10.1.2.4", "ready");
     assert!(found().await.is_empty());
 
     // Someone else's computer is never suggested, and neither is one that isn't certain.

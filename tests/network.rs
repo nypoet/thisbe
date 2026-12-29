@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -1572,5 +1572,71 @@ async fn a_machine_has_one_connection_of_each_kind() {
     stream.finish().unwrap();
     alex.wait_for(friend.id(), "the message", has_summary("Hello"))
         .await;
+    running.stop().await;
+}
+
+/// A computer that only writes down everything it is sent, exactly as it arrives.
+struct Listener {
+    heard: Arc<Mutex<String>>,
+    endpoint: Endpoint,
+}
+
+impl Listener {
+    async fn new(network: &Network, key: SecretKey) -> Self {
+        let all = [daemon::PROTOCOL, daemon::NOTES_PROTOCOL, daemon::TASKS_PROTOCOL];
+        let endpoint = network.endpoint(key, &all).await.unwrap();
+        let heard = Arc::new(Mutex::new(String::new()));
+        let (incoming, text) = (endpoint.clone(), heard.clone());
+        tokio::spawn(async move {
+            while let Some(connecting) = incoming.accept().await {
+                let text = text.clone();
+                tokio::spawn(async move {
+                    let connection = connecting.await?;
+                    while let Ok(mut stream) = connection.accept_uni().await {
+                        let bytes = stream.read_to_end(1 << 20).await?;
+                        *text.lock().unwrap() += &String::from_utf8_lossy(&bytes);
+                    }
+                    anyhow::Ok(())
+                });
+            }
+        });
+        Listener { heard, endpoint }
+    }
+
+    fn heard(&self) -> String {
+        self.heard.lock().unwrap().clone()
+    }
+
+    async fn wait_for(&self, text: &str) {
+        let start = Instant::now();
+        while !self.heard().contains(text) {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "never heard {text:?}: {}",
+                self.heard()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_own_computers_hear_the_address_in_the_network() {
+    let (alex, network) = (Machine::new("Alex"), network());
+    let own = Listener::new(&network, SecretKey::generate()).await;
+    let other = Listener::new(&network, SecretKey::generate()).await;
+    alex.add("Friend", other.endpoint.id());
+    alex.approve(|s| {
+        let laptop = Person::new("laptop".into(), own.endpoint.id(), String::new());
+        s.people.add(Person { mine: true, ..laptop }).unwrap();
+    });
+    alex.summary("Hello");
+    let running = alex.run(&network);
+    own.wait_for("Hello").await;
+    other.wait_for("Hello").await;
+    assert!(!other.heard().contains("\"address\""), "{}", other.heard());
+    // A computer without any network has none to tell.
+    let online = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9"));
+    assert_eq!(own.heard().contains("\"address\""), online.is_ok());
     running.stop().await;
 }

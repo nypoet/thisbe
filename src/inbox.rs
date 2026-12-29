@@ -57,7 +57,7 @@ pub struct Latest {
     /// Their models that may be used here.
     #[serde(default)]
     pub models: Vec<Offer>,
-    /// Where the last message came from, only kept for the person's own computers. Empty through a relay.
+    /// Where the computer is in its network. Only kept for the person's own computers.
     #[serde(default)]
     pub addresses: Vec<IpAddr>,
 }
