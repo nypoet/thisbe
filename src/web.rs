@@ -539,6 +539,9 @@ struct Input {
     accept_per_day: Option<usize>,
     #[serde(default)]
     send_per_day: Option<usize>,
+    /// Private projects that use someone's models already, to use another person's too.
+    #[serde(default)]
+    projects: BTreeSet<String>,
     #[serde(default)]
     models: BTreeSet<String>,
     #[serde(default)]
@@ -916,13 +919,19 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
         "borrow-models" => change(&|s| {
             let machine = find_person(s, &input.person)?;
             let folder = Some(input.folder.as_path()).filter(|folder| !folder.as_os_str().is_empty());
+            for name in &input.projects {
+                s.borrow_private(machine, name, None, input.models.clone())?;
+            }
+            if !input.projects.is_empty() && input.name.is_empty() && folder.is_none() {
+                return Ok(());
+            }
             let private = folder.is_some() || s.models.private.iter().any(|p| p.name == input.name);
             if input.on && private {
                 return s.borrow_private(machine, &input.name, folder, input.models.clone());
             }
             ensure!(
                 private || s.projects.iter().any(|p| p.name == input.name),
-                "choose a shared project"
+                "choose a project"
             );
             let auto = input.on.then(|| input.models.clone());
             s.models.borrow(machine, &input.name, auto);

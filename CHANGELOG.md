@@ -32,6 +32,8 @@ All notable changes to this project are documented here. The format follows
   Your own Murmur can show who is connected and what they may use. The computer with the
   models needs only Ollama, or Murmur.
 - The list of models to choose from stays up to date while it is open.
+- To use another person's models for projects that already use someone's, tick them together
+  instead of typing their folders again.
 - Sharing freely: for a person and project you choose, your agents' notes, tasks and
   reports are sent without asking each time.
 - `thisbe` without a command starts everything and opens the page, which guides

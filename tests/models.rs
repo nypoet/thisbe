@@ -1069,6 +1069,29 @@ async fn the_page_only_lends_own_models_and_needs_the_password() {
     let (_, state) = send("state", None).await.unwrap();
     assert_eq!(state["models"]["private"][0]["name"], "plan");
     assert_eq!(state["projects"].as_array().unwrap().len(), 1);
+    // It can be ticked for someone else, together with others, and all of it counts or nothing.
+    let sam = Machine::new("Sam").id();
+    pair.owner.approve(|s| {
+        s.people
+            .add(Person::new("Sam".into(), sam, String::new()))
+            .unwrap();
+    });
+    let tick = |projects: Value| {
+        let body = json!({"person": "Sam", "projects": projects, "name": "", "folder": "",
+            "on": true, "models": ["x"], "password": PASSWORD});
+        send("do/borrow-models", Some(body))
+    };
+    let sams = || {
+        let models = pair.owner.store.settings().unwrap().models;
+        models.borrowed(&sam, "plan").map(|one| one.auto.len())
+    };
+    for wrong in [json!(["plan", "unknown"]), json!(["murmur"]), json!([])] {
+        assert_eq!(tick(wrong).await.unwrap().0, 400);
+        assert_eq!(sams(), None);
+    }
+    assert_eq!(tick(json!(["plan"])).await.unwrap().0, 200);
+    assert_eq!(sams(), Some(1));
+    pair.owner.approve(|s| s.models.borrow(sam, "plan", None));
     assert_eq!(hide(false).await.unwrap().0, 200);
     let (_, state) = send("state", None).await.unwrap();
     assert_eq!(state["models"]["private"], json!([]));

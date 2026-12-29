@@ -1033,7 +1033,7 @@ const plural = (count, one, more) => (count === 1 ? `1 ${one}` : `${count} ${mor
 // Keep the existing inputs (including edits, focus and password) across discovery updates.
 // An absent saved grant remains removable. A new model always requires a choice.
 /** `picked` are ticked when they show up first. */
-function modelPicker(title, saved, discover, picked = saved) {
+function modelPicker(title, saved, discover, picked = saved, none = "No models found.") {
   const choices = h("div");
   const info = h("p", { role: "status" });
   const retry = button("Refresh models", () => picker.refreshModels(true));
@@ -1067,7 +1067,7 @@ function modelPicker(title, saved, discover, picked = saved) {
         const text = status ? ` (${status})` : "";
         if (label.textContent !== text) label.textContent = text;
       }
-      info.textContent = names.length ? "" : "No models found. This list refreshes automatically.";
+      info.textContent = names.length ? "" : `${none} This list refreshes automatically.`;
     } catch (error) {
       info.textContent = sentence(error.message) + " Showing last known choices.";
     } finally {
@@ -1083,7 +1083,7 @@ function lendModels(person, rule, project) {
   const picker = modelPicker("Models", rule?.models ?? [], async () => {
     const { models } = await act("find-models");
     return new Map(models.map((name) => [name, null]));
-  });
+  }, undefined, `This computer has no models to share. To use ${person}’s models instead, close this and look for “${person}’s models”.`);
   const taken = byProject(person, state.models.lend);
   const projects = rule || project ? [rule?.project ?? project] : [...state.projects.map((project) => project.name), PRIVATE].filter((name) => !taken.has(name));
   confirm(title, "Their agents’ requests then run on this computer without asking you. Requests from your own computers go first.", "Save", "lend-models", { person }, [
@@ -1099,21 +1099,26 @@ function lendModels(person, rule, project) {
   picker.refreshModels();
 }
 
-/** Without a project, it is for a private one that isn't on the list yet. */
+/** Without a project, it is for private ones that don't use this person's models yet. */
 function borrowModels(person, project, offers, rule, early) {
   const picker = modelPicker("Murmur may choose these by itself", rule?.auto ?? [], () => {
     const current = early ? offers : offersOf(person, offers[0].project);
     return new Map(current.map((item) => [item.model, item.online === false ? "offline" : STATES[item.state]]));
   }, rule ? rule.auto : offers.map(({ model }) => model));
-  confirm(`Use ${person}’s models for ${project ?? "a private project"}`, `Text and code from this project may then go to ${person}’s computers.`, "Save", "borrow-models", { person, on: true, ...(project && { name: project }) }, [
+  const mine = isMine(person);
+  const known = project ? [] : state.models.private.map(({ name }) => name).filter((name) => !state.models.borrow.some((one) => one.person === person && one.project === name));
+  const another = !project && [
+    field("name", "Name that only you see", { maxlength: 40, required: !known.length }),
+    field("folder", "Folder on this computer, the top of its git repository", { placeholder: "/home/you/code/project", required: !known.length })];
+  confirm(`Use ${person}’s models for ${project ?? "projects you don’t share"}`, `Text and code from ${project ? "this project" : "these projects"} may then go to ${mine ? person : `${person}’s computers`}.`, "Save", "borrow-models", { person, on: true, ...(project && { name: project }) }, [
     early && h("p", {}, `${person} hasn’t allowed this yet. Nothing is sent until they do, and then it works without asking you again.`),
     !project && [
-      field("name", "Name that only you see", { maxlength: 40 }),
-      field("folder", "Folder on this computer, the top of its git repository", { placeholder: "/home/you/code/project" }),
-      quiet(`${person} isn’t told the name, and sees nothing else of this project. Don’t choose one with work that nobody else may read.`)],
+      known.length > 0 && h("fieldset", {}, h("legend", {}, "Your projects"), known.map((name) => tick("projects", name, false, name))),
+      known.length > 0 ? h("details", {}, h("summary", {}, "Add another project"), another) : another,
+      !mine && quiet(`${person} isn’t told the name, and sees nothing else of the project. Don’t choose one with work that nobody else may read.`)],
     picker,
     quiet("The others are only used when you or your agent names them. You always see whose computer was used."),
-    quiet(`Passwords, keys and your private words are held back, but other private things could slip through. Thisbe doesn’t save the text there, but ${person} could read it while a model works on it.`)]);
+    quiet(mine ? "Passwords, keys and your private words are held back." : `Passwords, keys and your private words are held back, but other private things could slip through. Thisbe doesn’t save the text there, but ${person} could read it while a model works on it.`)]);
   picker.refreshModels();
 }
 
@@ -1126,7 +1131,7 @@ const personLink = (name, text = name) => h("a", { href: `#settings/person/${enc
 /** What someone may use of yours for a project. */
 function lentRow(person, project) {
   const rule = state.models.lend.find((one) => one.person === person && one.project === project);
-  const title = `Your models for ${person}`;
+  const title = `${isMine(person) ? "This computer’s" : "Your"} models for ${person}`;
   if (!rule) return row(title, quiet("Not allowed."), button("Allow", () => lendModels(person, null, project)));
   return row(title, details(rule.models.join(", "), rule.per_day ? `up to ${plural(rule.per_day, "request", "requests")} a day` : "no daily limit",
     rule.hours && `from ${rule.hours[0]}:00 until ${rule.hours[1]}:00`, today(rule.today)),
@@ -1136,6 +1141,7 @@ function lentRow(person, project) {
 
 const STATES = { ready: null, paused: "paused", unavailable: "not available now" };
 const offersOf = (person, project) => state.models.offers.filter((one) => one.person === person && one.project === project);
+const isMine = (person) => state.people.some(({ name, mine }) => name === person && mine);
 const isPrivate = (project) => state.models.private.some(({ name }) => name === project);
 
 /** What you use of someone's for a project. */
@@ -1174,9 +1180,9 @@ function personSettings(name) {
     h("section", {}, h("h2", {}, "Projects you don’t share with each other"),
       quiet("Only for using each other’s models. The project’s name isn’t sent."),
       h("ul", { class: "rows" }, lentRow(name, PRIVATE), chosen.map((project) => borrowedRow(name, project.name, `${name}’s models for ${project.name}`)),
-        row(`${name}’s models for ${chosen.length ? "another project" : "you"}`,
-          quiet(forPrivate.length ? `${name} allows it for any project you choose.` : `${name} hasn’t allowed this yet.${likely.length ? " You can already choose a project." : ""}`),
-          (forPrivate.length || likely.length) > 0 && button("Choose a project", () => (forPrivate.length ? borrowModels(name, null, forPrivate) : borrowModels(name, null, likely, null, true)))))),
+        row(`${name}’s models for ${chosen.length ? "other projects" : "you"}`,
+          quiet(forPrivate.length ? `${name} allows it for the projects you choose.` : `${name} hasn’t allowed this yet.${likely.length ? " You can already choose projects." : ""}`),
+          (forPrivate.length || likely.length) > 0 && button("Choose projects", () => (forPrivate.length ? borrowModels(name, null, forPrivate) : borrowModels(name, null, likely, null, true)))))),
     h("section", {}, h("h2", {}, "Connection"), h("ul", { class: "rows" },
       person.mine && row("Name", quiet(name), rename(name, name)),
       row(person.mine ? "Disconnect this computer" : `Disconnect from ${name}`, quiet("Machine ", h("code", {}, person.machine)),
