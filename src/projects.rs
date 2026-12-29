@@ -19,6 +19,8 @@ pub struct Project {
 
 /// Stands for any project that isn't shared, so its name stays on this computer. No project can have it.
 pub const PRIVATE: &str = "*";
+/// Stands for every project of another computer of the same person, shared or not. No project can have it.
+pub const ANY: &str = "**";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Projects(Vec<Project>);
@@ -30,7 +32,10 @@ impl Projects {
 
     pub fn add(&mut self, name: &str, folder: &Path) -> Result<&Project> {
         let name = clean_line("the project name", name, 40)?;
-        ensure!(name != PRIVATE, "a project can't be called {name:?}");
+        ensure!(
+            name != PRIVATE && name != ANY,
+            "a project can't be called {name:?}"
+        );
         let root =
             dunce::canonicalize(folder).with_context(|| format!("could not find {}", folder.display()))?;
         ensure!(

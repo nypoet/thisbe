@@ -19,7 +19,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use thisbe::models::{self, Lend, borrow};
 use thisbe::network::Network;
-use thisbe::projects::PRIVATE;
+use thisbe::projects::{ANY, PRIVATE};
 use thisbe::settings::{Person, Settings};
 use thisbe::store::Store;
 use thisbe::{daemon, inbox, web};
@@ -1082,9 +1082,22 @@ async fn the_page_only_lends_own_models_and_needs_the_password() {
         send("do/borrow-models", Some(body))
     };
     let sams = || {
-        let models = pair.owner.store.settings().unwrap().models;
-        models.borrowed(&sam, "plan").map(|one| one.auto.len())
+        let settings = pair.owner.store.settings().unwrap();
+        let person = settings.people.with_machine(&sam).unwrap();
+        settings.models.borrowed(person, "plan").map(|one| one.auto.len())
     };
+    // Permission for all projects is only for the person's own computers.
+    let any = |action: &str| {
+        let body = json!({"person": "Sam", "name": ANY, "on": true, "models": [], "per_day": 0, "password": PASSWORD});
+        send(action, Some(body))
+    };
+    for action in ["do/lend-models", "do/borrow-models"] {
+        let (status, answer) = any(action).await.unwrap();
+        assert!(
+            status == 400 && answer.to_string().contains("own computers"),
+            "{answer}"
+        );
+    }
     for wrong in [json!(["plan", "unknown"]), json!(["murmur"]), json!([])] {
         assert_eq!(tick(wrong).await.unwrap().0, 400);
         assert_eq!(sams(), None);
@@ -1187,6 +1200,96 @@ async fn with_both_programs_only_murmur_is_used() {
     pair.murmur.not_private.store(true, Ordering::SeqCst);
     assert_eq!(pair.refused("fast:7b").await, (503, "unavailable".into()));
     assert_eq!((pair.murmur.asked(), ollama.asked()), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_permission_for_all_projects_is_only_for_own_computers() {
+    let (pair, _ollama) = Pair::with_ollama(&["fast:7b", "slow:7b"]).await;
+    let laptop = Machine::new("Sam O’Neil");
+    laptop.approve(|s| {
+        s.models.ollama_port = Some(NOTHING);
+        s.models.murmur_port = Some(NOTHING);
+        let owner = Person::new("Sam O’Neil".into(), pair.owner.id(), String::new());
+        s.people.add(Person { mine: true, ..owner }).unwrap();
+        // The owner's computer doesn't know this one.
+        s.projects.remove("murmur").unwrap();
+        s.projects.add("only here", &laptop.project).unwrap();
+    });
+    pair.owner.approve(|s| {
+        let new = Person::new("laptop".into(), laptop.id(), String::new());
+        s.people.add(Person { mine: true, ..new }).unwrap();
+    });
+    let plan = laptop.project.parent().unwrap().join("private");
+    let lend = |to: &Machine, project: &str, models: &[&str]| {
+        pair.owner.approve(|s| {
+            let new = Lend {
+                machine: to.id(),
+                project: project.into(),
+                models: models.iter().map(ToString::to_string).collect(),
+                per_day: 3,
+                hours: None,
+            };
+            s.models.lend(new).unwrap();
+        });
+    };
+    let auto = || Some(BTreeSet::from(["fast:7b".to_owned()]));
+    lend(&laptop, PRIVATE, &["slow:7b"]);
+    lend(&laptop, ANY, &["fast:7b"]);
+    laptop.approve(|s| s.models.borrow(pair.owner.id(), ANY, auto()));
+    tokio::spawn(daemon::run(
+        laptop.store.clone(),
+        pair.network.clone(),
+        std::future::pending(),
+    ));
+    let hi = json!({"messages": [{"role": "user", "content": "hi"}]});
+    let ask =
+        async |folder: &Path, model: &str| pair.ask_from(&laptop, Some(folder), model, hi.clone()).await;
+    pair.wait("the shared project", async || {
+        borrow::access(&laptop.store).unwrap().is_some()
+            && ask(&laptop.project, "fast:7b").await.status() == 200
+    })
+    .await;
+    // It took the place of the narrower one, and a folder still has to be known.
+    assert_eq!(
+        refusal(ask(&laptop.project, "slow:7b").await).await.1,
+        "model_off"
+    );
+    assert_eq!(refusal(ask(&plan, "fast:7b").await).await.1, "project_unknown");
+    laptop.approve(|s| {
+        s.borrow_private(pair.owner.id(), "plan", Some(&plan), BTreeSet::new())
+            .unwrap();
+    });
+    assert_eq!(laptop.store.settings().unwrap().models.borrow.len(), 1);
+    pair.wait("the private project", async || {
+        ask(&plan, "fast:7b").await.status() == 200
+    })
+    .await;
+    // The daily limit is for everything together.
+    assert_eq!(ask(&laptop.project, "fast:7b").await.status(), 200);
+    assert_eq!(refusal(ask(&plan, "fast:7b").await).await.1, "limit_reached");
+
+    // Someone else gets nothing from it, whatever the settings on either side say.
+    lend(&pair.asker, "murmur", &[]);
+    lend(&pair.asker, ANY, &["fast:7b"]);
+    pair.asker
+        .approve(|s| s.models.borrow(pair.owner.id(), ANY, auto()));
+    pair.wait("the refusal", async || {
+        pair.refused("fast:7b").await.1 == "project_off"
+    })
+    .await;
+    let latest = inbox::latest(&pair.asker.store, &pair.owner.id()).unwrap();
+    assert!(
+        latest.models.iter().all(|offer| offer.project != ANY),
+        "{latest:?}"
+    );
+
+    // Stopping it leaves nothing behind.
+    laptop.approve(|s| s.models.borrow(pair.owner.id(), ANY, None));
+    let models = laptop.store.settings().unwrap().models;
+    assert!(models.borrow.is_empty() && models.private.iter().next().is_none());
+    lend(&laptop, ANY, &[]);
+    let rules = pair.owner.store.settings().unwrap().models.lend;
+    assert!(rules.iter().all(|one| one.machine != laptop.id()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

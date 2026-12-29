@@ -21,7 +21,7 @@ use super::{
 use crate::daemon::Current;
 use crate::inbox;
 use crate::network::{receive, send};
-use crate::projects::PRIVATE;
+use crate::projects::{ANY, PRIVATE};
 use crate::settings::Person;
 use crate::store::{Store, now};
 
@@ -114,7 +114,7 @@ pub(crate) fn presence(store: &Store, current: &Current) -> Result<Vec<Presence>
     for person in current.people.iter() {
         let mut grants = Vec::new();
         for lent in &current.models.lend {
-            if lent.machine != person.machine || !is_open_to(current, &lent.project) {
+            if lent.machine != person.machine || !is_open_to(current, person, lent) {
                 continue;
             }
             let paused = current.paused || !lent.is_open();
@@ -135,6 +135,7 @@ pub(crate) fn presence(store: &Store, current: &Current) -> Result<Vec<Presence>
                     // Shown to the owner as it is.
                     project: match &*lent.project {
                         PRIVATE => "private projects".into(),
+                        ANY => "all projects".into(),
                         name => name.to_owned(),
                     },
                     model: model.clone(),
@@ -178,8 +179,12 @@ pub(crate) async fn keep_working(working: Working, mut current: watch::Receiver<
 }
 
 /// Projects that aren't shared are allowed as such, so they need no project here.
-fn is_open_to(now: &Current, project: &String) -> bool {
-    project == PRIVATE || now.projects.contains(project)
+fn is_open_to(now: &Current, person: &Person, lent: &Lend) -> bool {
+    match &*lent.project {
+        PRIVATE => true,
+        ANY => person.mine,
+        _ => now.projects.contains(&lent.project),
+    }
 }
 
 /// Checked again while the request is running and just before it goes to the model.
@@ -189,11 +194,8 @@ fn permission<'a>(
     ask: &Ask,
 ) -> Result<(&'a Person, &'a Lend), Refusal> {
     let person = now.people.with_machine(machine).ok_or(Refusal::ProjectOff)?;
-    let lent = now
-        .models
-        .lent(machine, &ask.project)
-        .ok_or(Refusal::ProjectOff)?;
-    if !is_open_to(now, &ask.project) {
+    let lent = now.models.lent(person, &ask.project).ok_or(Refusal::ProjectOff)?;
+    if !is_open_to(now, person, lent) {
         Err(Refusal::ProjectOff)
     } else if !lent.models.contains(ask.model()) {
         Err(Refusal::ModelOff)
@@ -296,7 +298,14 @@ impl Lender {
             }
         };
         let mut ended = pin!(ended);
-        if !count(&self.store, true, person, &ask.project, ask.model(), lent.per_day)? {
+        if !count(
+            &self.store,
+            true,
+            person,
+            &lent.project,
+            ask.model(),
+            lent.per_day,
+        )? {
             return Ok(Err(Refusal::LimitReached));
         }
         let chat = match own.engine {

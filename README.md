@@ -295,8 +295,15 @@ off until both of you open the other person under Settings and allow it, for eac
   itself. The others have to be named. Text and code from that project may then go to
   the owner's computer.
 
+**Between your own computers** one permission can cover every project, shared or not: choose
+"Allow for all projects" on the computer with the models, and turn it on once on the other.
+It never extends to anyone else, also not to people you share a project with. A folder that
+Thisbe doesn't know yet still has to be added once.
+
+A permission counts for the project on the computer that asks, wherever its folder is there.
+
 You can also use them for **projects that you don't share**. The owner allows
-"projects they don't share with me", with its own limit, and you choose the folder of each
+"Other projects", with its own limit, and you choose the folder of each
 project under Settings, also before the owner allows it. The owner sees which model you used and how often, but not the
 project's name, status or files. Their computer still has to read what you send, so
 don't use this for work that nobody else may see.

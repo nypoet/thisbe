@@ -475,7 +475,7 @@ async fn send_updates(
             tasks: overview.cloned(),
             version: version::this(),
             sessions: now.sessions.clone(),
-            models: models::offers(&now.models, machine, now.paused, &now.working),
+            models: models::offers(&now.models, person, now.paused, &now.working),
             computers: now.lists.as_ref().map(|lists| lists.for_person(person).clone()),
             owner: now.owner.clone().filter(|_| person.mine),
         };

@@ -37,7 +37,7 @@ use crate::models::{self, Lend};
 use crate::network::Network;
 use crate::notes::{self, Draft, NewDraft};
 use crate::pairing::Invite;
-use crate::projects::PRIVATE;
+use crate::projects::{ANY, PRIVATE};
 use crate::settings::Settings;
 use crate::status::{Outcome, prepare};
 use crate::store::{Store, now};
@@ -471,6 +471,8 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
     }))
 }
 
+const ONLY_OWN: &str = "only your own computers can use models for all projects";
+
 /// Which models people may use of each other, and how often they did today.
 fn shared_models(store: &Store, settings: &Settings) -> Result<Value> {
     let name = |machine: EndpointId| settings.people.with_machine(&machine).map(|p| p.name.as_str());
@@ -478,7 +480,9 @@ fn shared_models(store: &Store, settings: &Settings) -> Result<Value> {
     let today = |lent: bool, machine: EndpointId, project: &str| -> usize {
         let same = used
             .iter()
-            .filter(|one| one.lent == lent && one.machine == machine && one.project == project);
+            .filter(|one| one.lent == lent && one.machine == machine)
+            // Here it is counted for each project, and there for the permission that was used.
+            .filter(|one| one.project == project || (!lent && project == ANY));
         same.map(|one| one.requests).sum()
     };
     let lend = settings.models.lend.iter().map(|one| {
@@ -496,7 +500,7 @@ fn shared_models(store: &Store, settings: &Settings) -> Result<Value> {
         for offer in latest.models {
             // Nothing can be allowed for another project of theirs that isn't shared here.
             let shared = settings.projects.iter().any(|p| p.name == offer.project);
-            if shared || offer.project == PRIVATE {
+            if shared || offer.project == PRIVATE || (offer.project == ANY && person.mine) {
                 offers.push(
                     json!({"person": person.name, "project": offer.project, "model": offer.model,
                     "state": offer.state, "online": online}),
@@ -909,7 +913,8 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
         "lend-models" => {
             let settings = store.settings()?;
             let machine = find_person(&settings, &input.person)?;
-            let old = settings.models.lent(&machine, &input.name);
+            let mut old = settings.models.lend.iter();
+            let old = old.find(|one| one.machine == machine && one.project == input.name);
             let old = old.map(|old| old.models.clone()).unwrap_or_default();
             if !input.models.is_subset(&old) {
                 // Only what runs on this computer may be shared.
@@ -932,9 +937,10 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             };
             change(&|s| {
                 ensure!(
-                    input.name == PRIVATE || s.projects.iter().any(|p| p.name == input.name),
+                    [PRIVATE, ANY].contains(&&*input.name) || s.projects.iter().any(|p| p.name == input.name),
                     "choose a shared project"
                 );
+                ensure!(input.name != ANY || s.is_mine(&machine), "{ONLY_OWN}");
                 s.models.lend(Lend {
                     machine,
                     project: input.name.clone(),
@@ -946,6 +952,12 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
         }
         "borrow-models" => change(&|s| {
             let machine = find_person(s, &input.person)?;
+            if input.name == ANY {
+                ensure!(s.is_mine(&machine), "{ONLY_OWN}");
+                s.models
+                    .borrow(machine, ANY, input.on.then(|| input.models.clone()));
+                return Ok(());
+            }
             let folder = Some(input.folder.as_path()).filter(|folder| !folder.as_os_str().is_empty());
             for name in &input.projects {
                 s.borrow_private(machine, name, None, input.models.clone())?;

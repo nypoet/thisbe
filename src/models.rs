@@ -28,7 +28,7 @@ use serde_json::{Map, Value};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use crate::projects::Projects;
+use crate::projects::{ANY, Projects};
 use crate::settings::{Person, Settings};
 use crate::status::clean_line;
 use crate::store::Store;
@@ -72,8 +72,9 @@ pub struct ModelSettings {
     pub ollama_port: Option<u16>,
 }
 
-/// Someone may use these models of this computer's owner, for one project or, as [`PRIVATE`](crate::projects::PRIVATE), for any that
-/// they don't share.
+/// Someone may use these models of this computer's owner, for one project or, as
+/// [`PRIVATE`](crate::projects::PRIVATE), for any that they don't share. As [`ANY`], another computer of the same
+/// person may use them for everything, and nobody else ever may.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lend {
     pub machine: EndpointId,
@@ -85,7 +86,8 @@ pub struct Lend {
     pub hours: Option<(u8, u8)>,
 }
 
-/// This project may use what someone lends, so its text may go to their computer.
+/// This project may use what someone lends, so its text may go to their computer. As [`ANY`], every project here
+/// may use what another computer of the same person lends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Borrow {
     pub machine: EndpointId,
@@ -95,14 +97,14 @@ pub struct Borrow {
 }
 
 impl ModelSettings {
-    pub fn lent(&self, machine: &EndpointId, project: &str) -> Option<&Lend> {
+    pub fn lent(&self, person: &Person, project: &str) -> Option<&Lend> {
         let mut all = self.lend.iter();
-        all.find(|one| one.machine == *machine && one.project == project)
+        all.find(|one| one.machine == person.machine && covers(&one.project, person, project))
     }
 
-    pub fn borrowed(&self, machine: &EndpointId, project: &str) -> Option<&Borrow> {
+    pub fn borrowed(&self, person: &Person, project: &str) -> Option<&Borrow> {
         let mut all = self.borrow.iter();
-        all.find(|one| one.machine == *machine && one.project == project)
+        all.find(|one| one.machine == person.machine && covers(&one.project, person, project))
     }
 
     /// Replaces what this person may use for this project. Without models, that is nothing.
@@ -120,8 +122,16 @@ impl ModelSettings {
                 "choose two different hours from 0 to 23"
             );
         }
-        self.lend
-            .retain(|old| old.machine != new.machine || old.project != new.project);
+        let any = (self.lend.iter()).any(|old| old.machine == new.machine && old.project == ANY);
+        ensure!(
+            !any || new.project == ANY,
+            "this computer may already use models for all its projects; change or stop that instead"
+        );
+        // Permission for everything takes the place of all others.
+        self.lend.retain(|old| {
+            old.machine != new.machine
+                || (old.project != new.project && (new.project != ANY || new.models.is_empty()))
+        });
         if !new.models.is_empty() {
             self.lend.push(new);
         }
@@ -130,8 +140,17 @@ impl ModelSettings {
 
     /// Replaces what this project may use from this person.
     pub fn borrow(&mut self, machine: EndpointId, project: &str, auto: Option<BTreeSet<String>>) {
-        self.borrow
-            .retain(|old| old.machine != machine || old.project != project);
+        let any = (self.borrow.iter()).any(|old| old.machine == machine && old.project == ANY);
+        if any && project != ANY {
+            // It may do so anyway. Only the list of folders can change.
+            if auto.is_none() && !self.borrow.iter().any(|one| one.project == project) {
+                self.private.retain(|one| one.name != project);
+            }
+            return;
+        }
+        self.borrow.retain(|old| {
+            old.machine != machine || (old.project != project && (project != ANY || auto.is_none()))
+        });
         self.borrow.extend(auto.map(|auto| Borrow {
             machine,
             project: project.to_owned(),
@@ -143,7 +162,7 @@ impl ModelSettings {
     fn drop_unused(&mut self) {
         let borrow = &self.borrow;
         self.private
-            .retain(|project| borrow.iter().any(|one| one.project == project.name));
+            .retain(|project| (borrow.iter()).any(|one| one.project == project.name || one.project == ANY));
     }
 
     fn port(&self, engine: Engine) -> u16 {
@@ -151,6 +170,20 @@ impl ModelSettings {
             Engine::Murmur => self.murmur_port.unwrap_or(MURMUR_PORT),
             Engine::Ollama => self.ollama_port.unwrap_or(OLLAMA_PORT),
         }
+    }
+}
+
+/// Whether a permission is for this project. The one for everything only counts between computers of one person.
+fn covers(allowed: &str, person: &Person, project: &str) -> bool {
+    match allowed {
+        ANY => person.mine,
+        name => name == project,
+    }
+}
+
+impl Offer {
+    fn is_for(&self, person: &Person, project: &str) -> bool {
+        covers(&self.project, person, project)
     }
 }
 
@@ -217,11 +250,12 @@ pub struct Offer {
 /// What this machine may use, given the models that work at the moment.
 pub(crate) fn offers(
     settings: &ModelSettings,
-    machine: &EndpointId,
+    person: &Person,
     paused: bool,
     working: &BTreeSet<String>,
 ) -> Vec<Offer> {
-    let lent = settings.lend.iter().filter(|one| one.machine == *machine);
+    let lent = settings.lend.iter();
+    let lent = lent.filter(|one| one.machine == person.machine && (one.project != ANY || person.mine));
     let all = lent.flat_map(|one| one.models.iter().map(|model| (one.project.clone(), model)));
     all.take(MAX_OFFERS)
         .map(|(project, model)| Offer {

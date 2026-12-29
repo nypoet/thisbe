@@ -208,11 +208,11 @@ fn list(store: &Store, folder: Option<PathBuf>) -> Result<(String, Vec<Value>), 
     let Used { project, told } = project(&settings, folder)?;
     let mut peers = Vec::new();
     for (id, person) in ids(&settings) {
-        let Some(borrow) = settings.models.borrowed(&person.machine, &project) else {
+        let Some(borrow) = settings.models.borrowed(&person, &project) else {
             continue;
         };
         let latest = inbox::latest(store, &person.machine).map_err(|_| Refusal::Unavailable)?;
-        let offers = latest.models.iter().filter(|offer| offer.project == told);
+        let offers = latest.models.iter().filter(|offer| offer.is_for(&person, &told));
         let models = offers.map(|offer| {
             json!({
                 "id": offer.model, "project": project, "auto": borrow.auto.contains(&offer.model),
@@ -303,7 +303,7 @@ fn check(
     let settings = store.settings().map_err(|_| Refusal::Unavailable)?;
     let Used { project, told } = project(&settings, folder)?;
     let person = ids(&settings).remove(id).ok_or(Refusal::ProjectOff)?;
-    let borrow = settings.models.borrowed(&person.machine, &project);
+    let borrow = settings.models.borrowed(&person, &project);
     let borrow = borrow.ok_or(Refusal::ProjectOff)?;
     let body: Map<String, Value> = serde_json::from_slice(body).map_err(|_| Refusal::NotSupported)?;
     let ask = Ask {
@@ -312,7 +312,7 @@ fn check(
     };
     let latest = inbox::latest(store, &person.machine).map_err(|_| Refusal::Unavailable)?;
     let mut offers = latest.models.iter();
-    let offer = offers.find(|offer| offer.project == ask.project && offer.model == ask.model());
+    let offer = offers.find(|offer| offer.is_for(&person, &ask.project) && offer.model == ask.model());
     let offer = offer.ok_or(Refusal::ModelOff)?;
     if auto && !borrow.auto.contains(ask.model()) {
         return Err(Refusal::ModelOff);
@@ -347,7 +347,8 @@ async fn ask_for(service: &Service, person: Person, project: String, ask: Ask) -
     let mut current = service.current.clone();
     let (machine, borrower) = (person.machine, project.clone());
     let taken_back = move |now: &Arc<Current>| {
-        now.models.borrowed(&machine, &borrower).is_none() || now.people.with_machine(&machine).is_none()
+        let person = now.people.with_machine(&machine);
+        person.is_none_or(|person| now.models.borrowed(person, &borrower).is_none())
     };
     let begin = async {
         let (mut question, mut answer) = connection.0.open_bi().await?;

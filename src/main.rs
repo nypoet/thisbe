@@ -15,7 +15,7 @@ use thisbe::models::{self, State};
 use thisbe::network::Network;
 use thisbe::notes::{self, Content, Listed, NewDraft};
 use thisbe::pairing::{self, Invite, Me, Meet};
-use thisbe::projects::PRIVATE;
+use thisbe::projects::{ANY, PRIVATE};
 use thisbe::scan::scan;
 use thisbe::sessions::{self, Agent};
 use thisbe::settings::Settings;
@@ -1328,6 +1328,7 @@ fn use_models(store: &Store, person: &str, folder: &Path, name: Option<String>) 
 fn show_models(store: &Store) -> Result<()> {
     let called = |project: &str, whose: &str| match project {
         PRIVATE => format!("projects {whose} don’t share"),
+        ANY => "all projects".to_owned(),
         name => name.to_owned(),
     };
     let settings = store.settings()?;
@@ -1355,9 +1356,11 @@ fn show_models(store: &Store) -> Result<()> {
             let private = |name: &str| settings.models.private.iter().any(|p| p.name == name);
             let used = borrow.any(|one| {
                 one.machine == person.machine
-                    && match offer.project == PRIVATE {
-                        true => private(&one.project),
-                        false => one.project == offer.project,
+                    && match &*offer.project {
+                        // The page shows for which ones.
+                        ANY => true,
+                        PRIVATE => private(&one.project),
+                        name => one.project == name,
                     }
             });
             let state = match offer.state {
