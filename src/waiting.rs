@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::approval::to_hex;
+use crate::mcp::Client;
 use crate::notes::{self, Listed};
 use crate::settings::Settings;
 use crate::store::{Store, now};
@@ -35,6 +36,8 @@ pub const STOPPED: &str = "Stop waiting now. Don't call this again unless your u
 #[derive(Default)]
 pub struct Waiting {
     seen: Mutex<Seen>,
+    /// The task from someone else that this agent works on.
+    doing: Mutex<Option<String>>,
     /// The call that waits now, and whether it should end.
     current: Mutex<Option<(Value, Arc<AtomicBool>)>>,
 }
@@ -98,6 +101,22 @@ fn project_of(settings: &Settings, folder: &Path) -> Result<String> {
 }
 
 impl Waiting {
+    /// Remembers which task this agent got.
+    pub fn works_on(&self, id: &str) {
+        *lock(&self.doing) = Some(id.to_owned());
+    }
+
+    /// Whether this agent works on a task from another person now.
+    pub fn is_working_for_others(&self, store: &Store) -> Result<bool> {
+        let Some(id) = lock(&self.doing).clone() else {
+            return Ok(false);
+        };
+        let settings = store.settings()?;
+        let all = tasks::all_received(store)?;
+        let one = all.iter().find(|one| one.task.id == id);
+        Ok(one.is_some_and(|one| one.progress == Progress::Working && !settings.is_mine(&one.from)))
+    }
+
     /// Remembers that the agent knows the notes that are there now.
     pub fn saw_notes(&self, store: &Store, folder: &Path) -> Result<()> {
         let settings = store.settings()?;
@@ -138,7 +157,7 @@ impl Waiting {
         &self,
         store: &Store,
         folder: &Path,
-        client: &str,
+        client: &Client,
         end: &AtomicBool,
         mut alive: impl FnMut(),
     ) -> Result<Value> {
@@ -161,6 +180,9 @@ impl Waiting {
                     "your user didn't turn on that agents work on their own in this project, or turned it off. {STOPPED}"
                 );
             };
+            if !alone.is_for(&client.id) {
+                bail!("your user chose another agent to look for work in this project. {STOPPED}");
+            }
             if let Some(found) = self.look(store, &settings, folder, &project, &mut notes_at)? {
                 return Ok(found);
             }
@@ -183,7 +205,7 @@ impl Waiting {
                     let hours = alone.idle_hours;
                     return Ok(json!({"status": format!("Nothing came for {hours} hours. {STOPPED}")}));
                 }
-                if now().saturating_sub(started) >= longest(client).as_secs() {
+                if now().saturating_sub(started) >= longest(&client.id).as_secs() {
                     seen.empty += 1;
                     if seen.empty >= EMPTY_ANSWERS {
                         seen.empty = 0;

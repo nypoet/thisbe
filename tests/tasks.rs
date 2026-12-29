@@ -15,7 +15,7 @@ use thisbe::network::Network;
 use thisbe::notes::{self, Message, NewDraft};
 use thisbe::settings::{Person, Settings};
 use thisbe::store::{Store, now};
-use thisbe::tasks::{self, Accept, Level, NewTask, Progress, Reason, Received, Rule, Sent, WaitsFor};
+use thisbe::tasks::{self, Accept, Alone, Level, NewTask, Progress, Reason, Received, Rule, Sent, WaitsFor};
 use thisbe::workers::Worker;
 use thisbe::{daemon, mcp, runner, sessions};
 
@@ -895,6 +895,14 @@ impl Tools {
     }
 }
 
+fn alone(project: &str, idle_hours: u64, lead: Option<&str>) -> Alone {
+    Alone {
+        project: project.into(),
+        idle_hours,
+        lead: lead.map(Into::into),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_look_for_work_themselves_where_it_is_turned_on() {
     let (alex, sam, network) = two();
@@ -921,12 +929,12 @@ async fn agents_look_for_work_themselves_where_it_is_turned_on() {
     assert!(tools.answer(1).contains("didn't turn on"));
     assert!(!hook("SessionStart") && !hook("UserPromptSubmit"));
     let mut settings = sam.store.settings().unwrap();
-    assert!(settings.work_alone("other", Some(8)).is_err());
-    assert!(settings.work_alone("murmur", Some(0)).is_err());
+    assert!(settings.work_alone(alone("other", 8, None)).is_err());
+    assert!(settings.work_alone(alone("murmur", 0, None)).is_err());
 
     // An open session hears about it once, and a new connection at its start.
     sam.change(|s| {
-        s.work_alone("murmur", Some(8)).unwrap();
+        s.work_alone(alone("murmur", 8, None)).unwrap();
         s.tasks.allow(free(&alex, true));
     });
     assert!(hook("UserPromptSubmit") && !hook("UserPromptSubmit"));
@@ -1006,6 +1014,65 @@ async fn agents_look_for_work_themselves_where_it_is_turned_on() {
 
     sam.change(|s| s.remove_project("murmur").unwrap());
     assert!(sam.store.settings().unwrap().tasks.alone.is_empty());
+    running.iter().for_each(tokio::task::JoinHandle::abort);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_agent_can_be_chosen_to_look_for_work_and_does_not_pass_it_on() {
+    let (alex, sam, network) = two();
+    let running = [alex.run(&network), sam.run(&network)];
+    let open = |name: &str, title: &str| {
+        let mut tools = Tools::open(&sam);
+        tools.say(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"clientInfo": {"name": name, "title": title}}}));
+        let start = tools.lines.recv().unwrap();
+        (tools, start["result"].get("instructions").is_some())
+    };
+    sam.change(|s| {
+        s.work_alone(alone("murmur", 8, Some("lead-client"))).unwrap();
+        s.tasks.allow(free(&alex, true));
+    });
+    let (mut lead, told) = open("lead-client", "The Lead");
+    assert!(told);
+    let (mut helper, told) = open("helper-client", "The Helper");
+    assert!(!told);
+    let known = mcp::known_agents(&sam.store).unwrap();
+    let known: Vec<_> = known.iter().map(|one| (&*one.id, &*one.name)).collect();
+    assert_eq!(
+        known,
+        [("lead-client", "The Lead"), ("helper-client", "The Helper")]
+    );
+    helper.call(1, "wait_for_work", json!({}));
+    assert!(helper.answer(1).contains("chose another agent"));
+
+    // While it works on someone else's task, what it sends needs approval. That of others doesn't.
+    let id = alex.send("Fix the readme", "text");
+    lead.call(1, "wait_for_work", json!({}));
+    assert!(lead.answer(1).contains("next_task"));
+    lead.call(2, "next_task", json!({}));
+    assert!(lead.answer(2).contains("Fix the readme"));
+    let more = json!({"to": "Alex", "title": "Now you", "text": "text"});
+    lead.call(3, "send_task", more.clone());
+    assert!(
+        lead.answer(3)
+            .contains("not sent, because you are working on a task")
+    );
+    helper.call(2, "send_task", more.clone());
+    assert!(helper.answer(2).contains("It is being sent"));
+
+    // The report says who did it.
+    let report = |helpers: Value| json!({"id": id[..8], "report": "Fixed it.\n", "helpers": helpers});
+    lead.call(4, "finish_task", report(json!([5])));
+    assert!(lead.answer(4).contains("list of names"));
+    lead.call(5, "finish_task", report(json!(["The Helper", "a small model"])));
+    assert!(lead.answer(5).contains("report is sent"));
+    let text = until("the report", || alex.sent(&id).report).await;
+    assert_eq!(
+        text,
+        "Fixed it.\n\nDone by The Lead, with help from The Helper, a small model."
+    );
+    lead.call(6, "send_task", more);
+    assert!(lead.answer(6).contains("It is being sent"));
     running.iter().for_each(tokio::task::JoinHandle::abort);
 }
 

@@ -262,7 +262,7 @@ fn handle(store: &Store, agent: Agent, input: &str) -> Result<Option<String>> {
     // Nothing about tasks may keep an agent from its work.
     let tasks = tell.then(|| tasks::new_for_session(store, &folder).unwrap_or_default());
     let project = projects.containing(&folder);
-    let alone = project.is_some_and(|project| settings.tasks.alone(&project.name).is_some());
+    let alone = project.and_then(|project| settings.tasks.alone(&project.name));
     let (mut new, mut tell_alone) = (0, false);
     update(store, &label, agent.name(), &folder, |session| {
         session.folder = folder.clone();
@@ -278,16 +278,20 @@ fn handle(store: &Store, agent: Agent, input: &str) -> Result<Option<String>> {
         if let Some(tasks) = tasks {
             new = tasks.iter().filter(|id| !session.told.contains(id)).count();
             session.told = tasks;
-            tell_alone = alone && (started || !session.alone);
-            session.alone = alone;
+            // Its hooks and its tools can use different names.
+            let is_lead = alone.is_some_and(|one| {
+                (one.lead.as_ref()).is_none_or(|lead| lead.to_lowercase().contains(agent.id()))
+            });
+            tell_alone = is_lead && (started || !session.alone);
+            session.alone = is_lead;
         }
     })?;
     let about_status = started.then(|| instructions(&label));
     let texts: Vec<_> = about_status
         .into_iter()
         .chain(tell_alone.then(|| WORK_ALONE.to_owned()))
-        // One that looks for them itself doesn't need to hear about each.
-        .chain((new > 0 && !alone).then(|| about_tasks(new)))
+        // Where one looks for them itself, nobody needs to hear about each.
+        .chain((new > 0 && alone.is_none()).then(|| about_tasks(new)))
         .collect();
     let name = if started {
         "SessionStart"

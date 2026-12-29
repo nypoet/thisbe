@@ -253,7 +253,8 @@ choose how your agent works on it:
   everything without asking, so may those tasks, and if it has to ask you, it waits for you.
   Codex asks before it sends its first report. To leave it alone, choose "Allow and don't ask
   me again" there first.
-  One agent waits for each project. It stops after 8 hours without work, or what you choose.
+  One agent waits for each project: the one you choose, or else the first. It can use other agents
+  as helpers in its own way. It stops after 8 hours without work, or what you choose.
   Waiting itself uses no tokens, but agents only let a tool run for a while, so each
   takes a small step now and then to keep waiting: Claude Code about 2 an hour, Codex about 15.
   One that Thisbe doesn't know waits 50 seconds for each step and stops after about 3 hours.
@@ -270,6 +271,11 @@ folder where it finds nothing but that key, and asks it before each task how it 
 answer isn't an API key, the task doesn't start. The key is kept in a file that only your
 account can read. Without a key, such tasks wait for an agent you have open.
 Vendors' terms differ and change, so check that yours fit how you use this.
+
+Tasks go to a computer, and the agents there decide who does the work. The report ends with the
+agent that did it and any helpers it names. That is what the agent says; Thisbe can't check it.
+While an agent works on someone else's task, tasks that it sends wait for your approval, so that
+agents don't keep passing work on. A helper that sends one itself is only held back by your daily limit.
 
 You can take back a task until it starts, and agents can do that with tasks they sent without
 your approval. A computer that is off or has an older Thisbe may still start it.

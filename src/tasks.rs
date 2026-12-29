@@ -58,6 +58,15 @@ pub struct Alone {
     pub project: String,
     /// They stop after this long without anything to do.
     pub idle_hours: u64,
+    /// The only agent that does this, by the name its program gives. Any one if it is missing.
+    #[serde(default)]
+    pub lead: Option<String>,
+}
+
+impl Alone {
+    pub fn is_for(&self, agent: &str) -> bool {
+        self.lead.as_deref().is_none_or(|lead| lead == agent)
+    }
 }
 
 pub const IDLE_HOURS: u64 = 8;
@@ -134,6 +143,10 @@ impl TaskSettings {
         self.alone.iter().find(|one| self.take && one.project == project)
     }
 
+    pub fn stop_alone(&mut self, project: &str) {
+        self.alone.retain(|one| one.project != project);
+    }
+
     /// Replaces what was allowed for this person and project.
     pub fn allow(&mut self, rule: Rule) {
         self.rules
@@ -146,21 +159,26 @@ impl TaskSettings {
 
 impl Settings {
     /// Lets open agents look for work in a project themselves, or no longer. They need tasks for that.
-    pub fn work_alone(&mut self, project: &str, idle_hours: Option<u64>) -> Result<()> {
+    pub fn work_alone(&mut self, new: Alone) -> Result<()> {
+        let Alone {
+            project,
+            idle_hours,
+            lead,
+        } = &new;
         ensure!(
-            idle_hours.is_none() || self.projects.iter().any(|one| one.name == project),
+            self.projects.iter().any(|one| one.name == *project),
             "no shared project is called {project:?}"
         );
         ensure!(
-            idle_hours.is_none_or(|hours| (1..=MOST_IDLE_HOURS).contains(&hours)),
+            (1..=MOST_IDLE_HOURS).contains(idle_hours),
             "choose between 1 and {MOST_IDLE_HOURS} hours"
         );
-        self.tasks.alone.retain(|one| one.project != project);
-        if let Some(idle_hours) = idle_hours {
-            self.tasks.take = true;
-            let project = project.to_owned();
-            self.tasks.alone.push(Alone { project, idle_hours });
+        if let Some(lead) = lead {
+            clean_line("the agent's name", lead, 40)?;
         }
+        self.tasks.take = true;
+        self.tasks.stop_alone(project);
+        self.tasks.alone.push(new);
         Ok(())
     }
 

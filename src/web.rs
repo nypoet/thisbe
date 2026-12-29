@@ -33,6 +33,7 @@ use zeroize::Zeroizing;
 use crate::approval::{Approver, Owner, to_hex};
 use crate::computers;
 use crate::connect::Known;
+use crate::mcp;
 use crate::models::{self, Lend};
 use crate::network::Network;
 use crate::notes::{self, Draft, NewDraft};
@@ -41,7 +42,7 @@ use crate::projects::{ANY, PRIVATE};
 use crate::settings::Settings;
 use crate::status::{Outcome, prepare};
 use crate::store::{Store, now};
-use crate::tasks::{self, Accept, Level, NewTask, Progress, Reason, Rule};
+use crate::tasks::{self, Accept, Alone, Level, NewTask, Progress, Reason, Rule};
 use crate::workers::Worker;
 use crate::{daemon, inbox, passkeys, repo, runner, sessions, version, workers};
 
@@ -463,6 +464,7 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
         "workers": workers.collect::<Vec<_>>(),
         "alone": settings.tasks.alone.iter().filter(|_| settings.tasks.take).collect::<Vec<_>>(),
         "idle_hours": tasks::IDLE_HOURS,
+        "agents": mcp::known_agents(store)?,
         "send_per_day": tasks::FREE_TASKS_PER_DAY,
         "accept_per_day": tasks::STARTS_PER_DAY,
         "minutes": if settings.tasks.minutes > 0 { settings.tasks.minutes } else { runner::DEFAULT_MINUTES },
@@ -550,6 +552,9 @@ struct Input {
     minutes: u64,
     #[serde(default)]
     idle_hours: u64,
+    /// The agent that looks for work itself, or any.
+    #[serde(default)]
+    lead: String,
     /// What to call this computer, when connecting one of the person's own.
     #[serde(default)]
     computer: String,
@@ -864,7 +869,17 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             s.tasks.take = input.on;
             Ok(())
         })?,
-        "set-alone" => change(&|s| s.work_alone(&input.name, input.on.then_some(input.idle_hours)))?,
+        "set-alone" => change(&|s| {
+            if !input.on {
+                s.tasks.stop_alone(&input.name);
+                return Ok(());
+            }
+            s.work_alone(Alone {
+                project: input.name.clone(),
+                idle_hours: input.idle_hours,
+                lead: Some(input.lead.clone()).filter(|lead| !lead.is_empty()),
+            })
+        })?,
         "set-background" => {
             // No key is kept before the password was checked.
             let (owner, approver) = unlock()?;

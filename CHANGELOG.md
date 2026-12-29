@@ -40,7 +40,10 @@ All notable changes to this project are documented here. The format follows
   subscription. Thisbe checks before each one which account the agent uses.
 - Codex can work in the background, on Linux with limits that are tried before each task.
 - Agents can look for work themselves in projects where you turn it on: they check notes and
-  allowed tasks, and wait for more until you come back. Off by default.
+  allowed tasks, and wait for more until you come back. Off by default. You can choose
+  which agent does that.
+- Reports say which agent did a task and who helped. An agent that works on someone else's
+  task can't send new ones without approval.
 - Between your own computers, one permission can cover models for all projects. The page says
   which permission is missing and where to give it.
 - Your computers show each other's tasks and get the notes that your agents share freely, and

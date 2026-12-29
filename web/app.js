@@ -1026,19 +1026,24 @@ const number = (name, label, value, max) => field(name, label, { type: "number",
 
 /** Whether open agents look for work themselves, for each project. */
 function aloneSettings() {
-  const { on, alone, idle_hours, rules } = state.tasks;
+  const { on, alone, idle_hours, rules, agents } = state.tasks;
+  const called = (id) => agents.find((agent) => agent.id === id)?.name ?? id;
   const hours = (count) => (count === 1 ? "1 hour" : `${count} hours`);
   return rows(state.projects.map(({ name }) => {
     const now = alone.find(({ project }) => project === name);
+    const choices = now?.lead && !agents.some(({ id }) => id === now.lead) ? [...agents, { id: now.lead, name: now.lead }] : agents;
     const change = () => confirm(`Agents in ${name} work on their own`,
       `Agents you open in ${name} check notes, take the tasks you allowed and wait for more, without you telling them each time. You can walk away.`,
       now ? "Save" : "Turn on", "set-alone", { name, on: true }, [
         quiet("They follow their usual rules. If an agent may do everything without asking, so can those tasks. If it has to ask you something, it waits for you. Codex, for example, asks before it sends its first report. If you are fine with that, choose “Allow and don’t ask me again” before you leave."),
+        h("label", { for: "lead" }, "Which agent"),
+        h("select", { id: "lead", name: "lead" }, [{ id: "", name: "Any. The first one that waits" }, ...choices].map(({ id, name }) => h("option", { value: id, selected: (now?.lead ?? "") === id }, name))),
+        quiet("If you choose one, the others only help it, or work when you ask them. An agent is listed here once it was open with Thisbe’s tools."),
         !on && quiet("This also turns on taking tasks from others."),
         ...field("idle_hours", "Stop waiting after this many hours without work", { type: "number", min: 1, max: 72, value: now?.idle_hours ?? idle_hours }),
         quiet("Waiting itself is free, but to keep waiting an agent takes a small step now and then: Claude Code about 2 an hour, Codex about 15. Each task uses your agent as usual.")]);
     const from = rules.filter((rule) => rule.project === name && rule.accept && rule.person).map(({ person }) => person);
-    return row(name, quiet(now ? `On. They stop after ${hours(now.idle_hours)} without work. ` : "Off. They take tasks when you ask them to.",
+    return row(name, quiet(now ? `On, ${now.lead ? `only ${called(now.lead)}` : "for any agent"}. ${now.lead ? "It stops" : "They stop"} after ${hours(now.idle_hours)} without work. ` : "Off. They take tasks when you ask them to.",
       now && (from.length ? `Tasks from ${from.join(", ")} start without asking you.` : "Each task still waits for your approval. To change that, open a person under “People and computers”.")),
     button(now ? "Change" : "Turn on", change),
     now && button("Turn off", () => confirm(`Agents in ${name} no longer work on their own?`, "One that waits now is told to stop.", "Turn off", "set-alone", { name, on: false })));
