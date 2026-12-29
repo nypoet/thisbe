@@ -17,7 +17,7 @@ use iroh::EndpointId;
 use iroh::address_lookup::memory::MemoryLookup;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
-use thisbe::models::{self, Lend, borrow};
+use thisbe::models::{self, Lend, borrow, direct};
 use thisbe::network::Network;
 use thisbe::projects::{ANY, PRIVATE};
 use thisbe::settings::{Person, Settings};
@@ -997,6 +997,14 @@ async fn the_page_only_lends_own_models_and_needs_the_password() {
     pair.wait("the page", async || send("state", None).await.is_some())
         .await;
 
+    // Removing something in Murmur needs the password too.
+    let remove = json!({"name": "old", "password": "wrong password"});
+    let (status, answer) = send("do/remove-direct", Some(remove)).await.unwrap();
+    assert!(
+        status != 200 && !answer.to_string().contains("Murmur"),
+        "{answer}"
+    );
+
     let (_, found) = send("do/find-models", Some(json!({}))).await.unwrap();
     assert_eq!(
         found["models"],
@@ -1249,6 +1257,10 @@ async fn one_permission_for_all_projects_is_only_for_own_computers() {
             && ask(&laptop.project, "fast:7b").await.status() == 200
     })
     .await;
+    // Where the person's own computers are is remembered, and only that.
+    let address = |of: &Machine, who: &Machine| inbox::latest(&of.store, &who.id()).unwrap().addresses;
+    assert!(!address(&laptop, &pair.owner).is_empty());
+    assert!(address(&pair.asker, &pair.owner).is_empty());
     // It took the place of the narrower one, and a folder still has to be known.
     assert_eq!(
         refusal(ask(&laptop.project, "slow:7b").await).await.1,
@@ -1348,4 +1360,94 @@ async fn the_owners_other_computers_go_first() {
         pair.ask("fast:7b", "hi").await.status() == 200
     })
     .await;
+}
+
+/// A Murmur that knows some computers directly, and does or doesn't remove them when asked.
+async fn murmur_with(nodes: Value, works: bool) -> (u16, Arc<Mutex<Value>>) {
+    let nodes = Arc::new(Mutex::new(nodes));
+    let (listed, removed) = (nodes.clone(), nodes.clone());
+    let snapshot = move || async move { Json(json!({"remote_nodes": *listed.lock().unwrap()})) };
+    let remove = move |axum::extract::Path(name): axum::extract::Path<String>| async move {
+        if !works {
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+        let mut nodes = removed.lock().unwrap();
+        nodes.as_array_mut().unwrap().retain(|node| node["name"] != name);
+        StatusCode::OK
+    };
+    let router = Router::new()
+        .route("/api/v1/snapshot", get(snapshot))
+        .route("/api/v1/providers/nodes/{name}", axum::routing::delete(remove));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(axum::serve(listener, router).into_future());
+    (port, nodes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_direct_connection_is_only_removed_for_the_same_computer() {
+    let machine = Machine::new("Alex");
+    let all = json!([
+        {"name": "old mac/1", "url": "http://10.1.2.3:11434", "models": ["fast:7b", "old:7b"]},
+        {"name": "listed", "url": "http://10.1.2.3:11434", "models": [], "dynamic": true},
+        {"name": "other", "url": "http://10.1.2.4:11434", "models": []},
+        {"name": "sams", "url": "http://10.1.2.5:11434", "models": []},
+        {"name": "here", "url": "http://127.0.0.1:11434", "models": []},
+        {"name": "hosted", "url": "https://example.invalid/v1", "models": []},
+        {"name": "odd", "url": "not an address", "models": []},
+    ]);
+    let (port, nodes) = murmur_with(all.clone(), true).await;
+    let (own, sam) = (Machine::new("Alex").id(), Machine::new("Sam").id());
+    machine.approve(|s| {
+        s.models.murmur_port = Some(port);
+        let person = Person::new("mac".into(), own, String::new());
+        s.people.add(Person { mine: true, ..person }).unwrap();
+        s.people
+            .add(Person::new("Sam".into(), sam, String::new()))
+            .unwrap();
+        for one in [own, sam] {
+            s.models.borrow(one, "murmur", Some(BTreeSet::new()));
+        }
+    });
+    let seen = |id: &EndpointId, address: &str, state: &str| {
+        let offers = json!([{"project": "murmur", "model": "ollama/fast:7b", "state": state}]);
+        let offers = serde_json::from_value(offers).unwrap();
+        inbox::save(&machine.store, id, None, Vec::new(), offers).unwrap();
+        inbox::save_addresses(&machine.store, id, vec![address.parse().unwrap()]).unwrap();
+    };
+    let found = async || direct::connections(&machine.store).await.unwrap().direct;
+
+    // Not while it doesn't lend anything, or is somewhere else.
+    assert!(found().await.is_empty());
+    seen(&own, "10.1.2.3", "unavailable");
+    assert!(found().await.is_empty());
+    seen(&own, "10.9.9.9", "ready");
+    assert!(found().await.is_empty());
+
+    // Someone else's computer is never suggested, and neither is one that isn't certain.
+    seen(&own, "10.1.2.3", "ready");
+    seen(&sam, "10.1.2.5", "ready");
+    let all_found = found().await;
+    let [one] = &all_found[..] else {
+        panic!("{all_found:?}");
+    };
+    assert_eq!((&*one.name, &*one.person), ("old mac/1", "mac"));
+    assert_eq!(one.missing, ["old:7b"]);
+    assert!(!one.everywhere);
+    for name in ["other", "sams", "listed", "hosted", "unknown"] {
+        assert!(direct::remove_direct(&machine.store, name).await.is_err());
+    }
+    assert_eq!(*nodes.lock().unwrap(), all);
+
+    machine.approve(|s| s.models.borrow(own, ANY, Some(BTreeSet::new())));
+    assert!(found().await[0].everywhere);
+    direct::remove_direct(&machine.store, "old mac/1").await.unwrap();
+    assert!(found().await.is_empty());
+    assert_eq!(nodes.lock().unwrap().as_array().unwrap().len(), 6);
+
+    // A Murmur that can't do it is not reported as done.
+    let (port, nodes) = murmur_with(all.clone(), false).await;
+    machine.approve(|s| s.models.murmur_port = Some(port));
+    assert!(direct::remove_direct(&machine.store, "old mac/1").await.is_err());
+    assert_eq!(*nodes.lock().unwrap(), all);
 }

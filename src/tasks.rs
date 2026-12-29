@@ -65,8 +65,17 @@ pub struct Alone {
 
 impl Alone {
     pub fn is_for(&self, agent: &str) -> bool {
-        self.lead.as_deref().is_none_or(|lead| lead == agent)
+        self.lead.as_deref().is_none_or(|lead| same_agent(lead, agent))
     }
+}
+
+/// Whether two names are the same program, which may write its own with other capitals or spaces.
+pub fn same_agent(one: &str, other: &str) -> bool {
+    let letters = |name: &str| -> String {
+        let name = name.chars().filter(|c| c.is_alphanumeric());
+        name.flat_map(char::to_lowercase).collect()
+    };
+    one == other || (!letters(one).is_empty() && letters(one) == letters(other))
 }
 
 pub const IDLE_HOURS: u64 = 8;

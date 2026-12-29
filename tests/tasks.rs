@@ -1036,6 +1036,9 @@ async fn one_agent_can_be_chosen_to_look_for_work_and_does_not_pass_it_on() {
     assert!(told);
     let (mut helper, told) = open("helper-client", "The Helper");
     assert!(!told);
+    // Another way to write the same name is the same agent.
+    let (_, told) = open("Lead Client", "Another");
+    assert!(told);
     let known = mcp::known_agents(&sam.store).unwrap();
     let known: Vec<_> = known.iter().map(|one| (&*one.id, &*one.name)).collect();
     assert_eq!(

@@ -34,7 +34,7 @@ use crate::approval::{Approver, Owner, to_hex};
 use crate::computers;
 use crate::connect::Known;
 use crate::mcp;
-use crate::models::{self, Lend};
+use crate::models::{self, Lend, direct};
 use crate::network::Network;
 use crate::notes::{self, Draft, NewDraft};
 use crate::pairing::Invite;
@@ -928,6 +928,15 @@ fn perform(page: &Arc<Page>, action: &str, input: Input) -> Result<Value> {
             let settings = store.settings()?.models;
             let found = Handle::current().block_on(models::own_models(&settings))?;
             return Ok(json!({"models": found.models, "engine": found.engine}));
+        }
+        "check-connections" => {
+            return Ok(serde_json::to_value(
+                Handle::current().block_on(direct::connections(store))?,
+            )?);
+        }
+        "remove-direct" => {
+            unlock()?;
+            Handle::current().block_on(direct::remove_direct(store, &input.name))?;
         }
         "pause-models" => models::pause(store, input.on)?,
         "lend-models" => {

@@ -42,6 +42,8 @@ All notable changes to this project are documented here. The format follows
 - Agents can look for work themselves in projects where you turn it on: they check notes and
   allowed tasks, and wait for more until you come back. Off by default. You can choose
   which agent does that.
+- The page points out connections from before Thisbe: another of your computers that Murmur
+  still reaches directly, which it can remove, and an Ollama that is open to your network.
 - Reports say which agent did a task and who helped. An agent that works on someone else's
   task can't send new ones without approval.
 - Between your own computers, one permission can cover models for all projects. The page says

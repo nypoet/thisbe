@@ -183,7 +183,7 @@ impl Waiting {
             if !alone.is_for(&client.id) {
                 bail!("your user chose another agent to look for work in this project. {STOPPED}");
             }
-            if let Some(found) = self.look(store, &settings, folder, &project, &mut notes_at)? {
+            if let Some(found) = self.look(store, &settings, folder, &project, &mut notes_at, end)? {
                 return Ok(found);
             }
             if only_one.is_none() {
@@ -232,6 +232,7 @@ impl Waiting {
         folder: &Path,
         project: &str,
         notes_at: &mut u64,
+        end: &AtomicBool,
     ) -> Result<Option<Value>> {
         let mut seen = lock(&self.seen);
         let busy = |seen: &mut Seen| (seen.busy_at, seen.empty) = (now(), 0);
@@ -270,6 +271,10 @@ impl Waiting {
             found["new_notes"] = new_notes.into_iter().take(20).map(crate::mcp::describe).collect();
             found["next"] = "Read them with read_note.".into();
             found["notice"] = crate::mcp::NOTICE.into();
+        }
+        // Nobody would hear of it, so it stays new for the next call.
+        if end.load(Ordering::Relaxed) {
+            return Ok(None);
         }
         (seen.answers, seen.notes) = (Some(answers), Some(ids(&notes)));
         seen.news.push(now());

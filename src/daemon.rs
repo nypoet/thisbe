@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use iroh::TransportAddr;
 use iroh::endpoint::{Connection, Incoming};
 use iroh::{Endpoint, EndpointId, RelayUrl};
 use serde::{Deserialize, Serialize};
@@ -665,6 +666,13 @@ async fn receive_updates(
                 return Ok(());
             };
             let store = store.clone();
+            let addresses: Vec<_> = (connection.paths().iter())
+                .filter(|_| person.mine)
+                .filter_map(|path| match path.remote_addr() {
+                    TransportAddr::Ip(address) => Some(address.ip().to_canonical()),
+                    _ => None,
+                })
+                .collect();
             tokio::task::spawn_blocking(move || {
                 // Two connections from one machine must not mix their writes.
                 let _lock = store.lock(inbox::LOCK)?;
@@ -690,7 +698,8 @@ async fn receive_updates(
                     message.version,
                     message.sessions,
                     message.models,
-                )
+                )?;
+                inbox::save_addresses(&store, &machine, addresses)
             })
             .await??;
             RECEIVE_GAP

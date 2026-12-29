@@ -127,7 +127,7 @@ pub fn known_agents(store: &Store) -> Result<Vec<Client>> {
 }
 
 fn remember(store: &Store, client: &Client) -> Result<()> {
-    let is_new = |all: &[Client]| all.iter().all(|one| one.id != client.id);
+    let is_new = |all: &[Client]| !all.iter().any(|one| tasks::same_agent(&one.id, &client.id));
     if std::env::var_os(TASK_VARIABLE).is_some() || !store.is_set_up() || !is_new(&known_agents(store)?) {
         return Ok(());
     }

@@ -34,6 +34,7 @@ use crate::status::clean_line;
 use crate::store::Store;
 
 pub mod borrow;
+pub mod direct;
 pub(crate) mod lend;
 mod request;
 

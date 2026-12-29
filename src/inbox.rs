@@ -6,6 +6,7 @@
 use std::cmp::Ordering;
 use std::fs;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -56,6 +57,9 @@ pub struct Latest {
     /// Their models that may be used here.
     #[serde(default)]
     pub models: Vec<Offer>,
+    /// Where the last message came from, only kept for the person's own computers. Empty through a relay.
+    #[serde(default)]
+    pub addresses: Vec<IpAddr>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,8 +174,18 @@ pub fn save(
             version,
             sessions,
             models,
+            addresses: before.addresses,
         },
     )
+}
+
+/// Remembers where one of the person's own computers is reached.
+pub fn save_addresses(store: &Store, machine: &EndpointId, addresses: Vec<IpAddr>) -> Result<()> {
+    let latest = latest(store, machine)?;
+    if latest.addresses == addresses {
+        return Ok(());
+    }
+    store.write(&latest_file(machine), &Latest { addresses, ..latest })
 }
 
 pub fn latest(store: &Store, machine: &EndpointId) -> Result<Latest> {

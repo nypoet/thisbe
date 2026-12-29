@@ -103,7 +103,8 @@ function render() {
   if (settings) {
     const [, page, name] = location.hash.split("/");
     $("settings").classList.toggle("chosen", Boolean(page));
-    return draw("settings", [page, name, rest], () => settingsPage(page, name));
+    if (page === "models") lookForConnections();
+    return draw("settings", [page, name, rest, connections], () => settingsPage(page, name));
   }
 
   const asked = location.hash.slice(1).split("/");
@@ -849,12 +850,16 @@ function show(title, ...content) {
   if (!dialog.open) dialog.showModal();
 }
 
+let connections = null;
+let lookedAt = -Infinity;
+
 function confirm(title, text, label, action, input, fields = []) {
   show(title, text && h("p", {}, text), form([...fields, approval()], label, async ({ from, to, ...values }) => {
     // Empty number fields are not a number.
     const hours = Number.isNaN(from ?? NaN) && Number.isNaN(to ?? NaN) ? null : [from, to];
     if (hours?.some((hour) => Number.isNaN(hour ?? NaN))) throw new Error("Fill in both hours, or neither.");
     await act(action, { ...input, ...values, hours });
+    if (action === "remove-direct") { lookedAt = -Infinity; await lookForConnections(); }
     return () => { dialog.close(); if (action === "remove-note") go("notes"); };
   }, cancel()));
 }
@@ -1355,6 +1360,36 @@ const agentSettings = () => [h("section", {}, h("h2", {}, "Your agents"), agentL
   h("section", {}, h("h2", {}, "Agents here work on their own"),
     quiet("Agents you open in a project check notes, take the tasks you allowed and wait for more, without you telling them each time. You can walk away."), aloneSettings())];
 
+/** Connections from before Thisbe, looked for while this page is open. */
+async function lookForConnections() {
+  if (performance.now() - lookedAt < 60000) return;
+  lookedAt = performance.now();
+  connections = await act("check-connections", {}).catch(() => connections);
+  render();
+}
+
+const CLOSE_OLLAMA = [["Linux", "Run “sudo systemctl edit ollama.service” and remove the line with OLLAMA_HOST. Then run “sudo systemctl daemon-reload” and “sudo systemctl restart ollama”."],
+  ["Mac", "Turn off anything like “Expose Ollama to the network” in Ollama’s settings. If you set it in a terminal, run “launchctl unsetenv OLLAMA_HOST”. Then quit and open Ollama."],
+  ["Windows", "Quit Ollama, delete OLLAMA_HOST from your account’s environment variables, and start Ollama again."]];
+
+function oldConnections() {
+  const { direct = [], open_ollama } = connections ?? {};
+  if (!direct.length && !open_ollama) return null;
+  const remove = ({ name, url, person, missing, everywhere }) => confirm(`Remove “${name}” from Murmur?`,
+    `Murmur on this computer then reaches ${person} only through Thisbe. Nothing changes on ${person}. To undo it, add ${url} again on Murmur’s Providers page.`,
+    "Remove", "remove-direct", { name }, [
+      !everywhere && h("p", { class: "error" }, `Only the projects you allowed can use ${person} through Thisbe. All others lose it. To avoid that, allow it for all projects first.`),
+      missing.length > 0 && h("p", { class: "error" }, `These models are not offered through Thisbe now: ${missing.join(", ")}`),
+      quiet("Thisbe asks Murmur to do this. A Murmur from before 29 December 2026 also drops any comments in its settings file.")]);
+  return h("section", {}, h("h2", {}, "Old connections"), h("ul", { class: "rows" },
+    direct.map((one) => row(`${one.name} in Murmur`, quiet(`This goes straight to ${one.person}, which you now also reach through Thisbe. You can keep both. The direct one only works in the same network, and Murmur shows it as offline elsewhere.`),
+      button("Remove", () => remove(one)))),
+    open_ollama && row("Ollama is open to your network", quiet(`It answers at ${open_ollama} without a password, so others in your network may be able to use it. Thisbe doesn’t need that.`),
+      button("How to close it", () => show("Close Ollama to the network",
+        h("p", {}, "First make sure that nothing else uses it this way, such as Murmur on another computer. Those connections stop working."),
+        CLOSE_OLLAMA.map(([system, text]) => [h("h3", {}, system), h("p", {}, text)]), quiet("Thisbe changes nothing here. This hint goes away once it is closed."), button("Close", () => dialog.close()))))));
+}
+
 function modelSettings() {
   const { paused, lend, borrow } = state.models;
   const where = (project) => (project === PRIVATE ? "other projects" : project === ANY ? "all projects" : project);
@@ -1366,6 +1401,7 @@ function modelSettings() {
     rows(each(lend, (rule) => `${rule.person}, for ${where(rule.project)}`), "Nobody else can use them.")),
   h("section", {}, h("h2", {}, "Models of others"),
     rows(each(borrow, (rule) => `${rule.person}’s, for ${rule.project}`), "You don’t use any.")),
+  oldConnections(),
   state.people.length > 0 ? h("p", {}, "To allow or change something, open a person: ", state.people.map(({ name }, index) => [index > 0 && ", ", personLink(name)]), ".")
     : quiet("Connect with someone first.")];
 }
