@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -20,7 +21,7 @@ use thisbe::sessions::{self, Agent};
 use thisbe::settings::Settings;
 use thisbe::status::{Activity, Outcome, Report, prepare};
 use thisbe::store::{Store, now};
-use thisbe::{connect, daemon, inbox, mcp, passkeys, repo, service, version, web};
+use thisbe::{connect, daemon, inbox, mcp, passkeys, repo, service, tasks, version, web};
 use zeroize::Zeroizing;
 
 /// Share what your coding agents are working on with people you trust.
@@ -117,6 +118,17 @@ enum Commands {
         summary: Option<String>,
         /// Files being changed
         files: Vec<PathBuf>,
+    },
+    /// Wait until there is a task that an open agent may work on
+    ///
+    /// Agents run this in the background. It shows nothing of the task, which they get from Thisbe's tools.
+    Wait {
+        /// The project's folder
+        #[arg(long, default_value = ".")]
+        folder: PathBuf,
+        /// Stop waiting after this many minutes
+        #[arg(long)]
+        minutes: Option<u64>,
     },
     /// Look for passwords and keys in text from standard input
     Scan,
@@ -517,6 +529,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             say!("Changed.");
         }
         Commands::Connect { agent, install } => connect(agent, install)?,
+        Commands::Wait { folder, minutes } => wait(&store, &folder, minutes)?,
         Commands::Hook { agent } => {
             // A problem here must never get in the agent's way.
             let mut input = String::new();
@@ -540,6 +553,32 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Looks at files on this computer only, so it costs next to nothing.
+fn wait(store: &Store, folder: &Path, minutes: Option<u64>) -> Result<()> {
+    ensure!(
+        std::env::var_os(thisbe::runner::TASK_VARIABLE).is_none(),
+        "not available while working on a task from someone else"
+    );
+    let folder = std::path::absolute(folder)?;
+    let end = minutes.map(|minutes| now().saturating_add(minutes.saturating_mul(60)));
+    loop {
+        // Looked at each time, so that turning tasks off ends it.
+        ensure!(
+            store.settings()?.tasks.take,
+            "tasks from others are not taken here; turn that on in Settings, \"Agents and tasks\""
+        );
+        if !tasks::new_for_session(store, &folder)?.is_empty() {
+            say!("A Thisbe task is waiting for this project. Get it with the next_task tool.");
+            return Ok(());
+        }
+        if end.is_some_and(|end| now() >= end) {
+            say!("No task yet. Run this again to keep waiting.");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
 }
 
 /// Shows what is about to change, asks for the password, and saves.

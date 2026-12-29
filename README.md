@@ -190,7 +190,7 @@ person under Settings, and can stop it there. The other person decides separatel
 - There are limits of 50 notes a day and, unless you change it, 20 tasks a day. For
   tasks, 0 means no limit.
 
-"Start their tasks without asking me" is a separate choice, with its own daily limit.
+"Allow their tasks without asking me" is a separate choice, with its own daily limit.
 
 ### Notes
 
@@ -242,6 +242,10 @@ choose how your agent works on it:
 - **While you watch.** Open any agent that Thisbe was added to and tell it "Work on
   the next Thisbe task". It works in your own copy of the project and asks you what
   it always asks. This works with every agent that supports MCP.
+  Or tell it once "Wait for Thisbe tasks". It then runs `thisbe wait` in the background, which
+  uses no tokens, and takes each task you approve or allowed in advance. If your agent may do
+  everything without asking, so may those tasks. An agent that can't run commands in the
+  background may stop waiting early.
 - **In the background, reading and changing files.** Thisbe starts your agent in a
   separate copy of the project, without commands or internet. This is only offered
   for agents whose limits were [tried and hold](#agents).
@@ -255,7 +259,11 @@ Working in the background is off until you choose an agent for it under Settings
 You can choose one that was found, or enter the command of any other. The changes
 end up in a branch of their own on your machine, such as `thisbe/1a2b3c4d`.
 
-The sender learns whether it finished. They see your agent's report once you approve
+An agent with hooks that isn't waiting hears that there is a task the next time you use it,
+but not what it says.
+
+The sender learns why a task waits: for your approval, for an agent you have open, or for
+tomorrow because of your limit. They also learn whether it finished. They see your agent's report once you approve
 it, or at once if you share freely with them. A report from an agent that worked in
 the background with everything allowed always waits for you.
 

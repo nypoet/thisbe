@@ -412,21 +412,26 @@ fn all_tasks(store: &Store, settings: &Settings) -> Result<Value> {
             "id": one.task.id, "seal": one.seal(), "to": name(one.task.to), "agent": one.agent,
             "project": one.task.project, "title": one.task.title, "body": one.task.body,
             "at": one.task.written_at.min(now()), "sent": one.send, "alone": one.approval.is_none(),
-            "progress": one.progress, "report": one.report, "withdrawn": one.withdrawn,
+            "progress": one.progress, "report": one.report, "withdrawn": one.withdrawn, "waits_for": one.waits_for,
         })
     });
     let not_taken = Progress::Ended {
         reason: Reason::NotTaken,
     };
-    let received = tasks::all_received(store)?.into_iter();
+    let received = tasks::all_received(store)?;
+    let waits: Vec<_> = received
+        .iter()
+        .map(|one| tasks::waits_for(settings, &received, one))
+        .collect();
+    let received = received.into_iter().zip(waits);
     let received = received
-        .filter(|one| one.progress != not_taken)
-        .filter_map(|one| {
+        .filter(|(one, _)| one.progress != not_taken)
+        .filter_map(|(one, waits_for)| {
             let person = settings.people.with_machine(&one.from)?;
             Some(json!({
                 "id": one.task.id, "seal": one.seal(), "from": person.name, "agent": one.agent,
                 "project": one.task.project, "title": one.task.title, "body": one.task.body,
-                "at": one.received_at, "approved": tasks::is_approved(store, person, &one),
+                "at": one.received_at, "approved": tasks::is_approved(store, person, &one), "waits_for": waits_for,
                 "progress": one.progress, "in_advance": one.in_advance, "in_session": one.in_session, "stopping": one.stop,
                 "report": one.report, "report_shared": one.report_shared(),
                 "report_blocked": one.report.is_some().then(|| runner::report_blocked(settings, &one)),

@@ -211,8 +211,9 @@ function shareProject() {
 const freeFor = (project) => state.tasks.rules.filter((rule) => rule.share && rule.person && rule.project === project).map((rule) => rule.person);
 const tick = (name, label, checked, value) => h("label", { class: "check" }, h("input", { type: "checkbox", name, checked, value }), label);
 const FREE = "Your agents’ notes, tasks and reports go to them at once, without you reading them first. Passwords, keys and your private words are still held back, but other private things could slip through.";
-const starts = () => (state.tasks.on && state.tasks.background?.limited ? STARTS : "Your agent then gets their tasks as soon as you tell it to work on Thisbe tasks, before you have read them. It still asks you what it always asks you.") + (state.tasks.on ? "" : " This only matters once you take tasks, in Settings, “Agents and tasks”.");
-const STARTS = "Their agents’ tasks then start in the background and use your agent’s account. They can only read and change files in a separate copy of the project. If someone broke into their computer, they could start such tasks too.";
+const starts = () => (state.tasks.on && state.tasks.background?.limited ? STARTS : WHEN_ASKED) + (state.tasks.on ? "" : " This only matters once you take tasks, in Settings, “Agents and tasks”.");
+const WHEN_ASKED = "With the settings you have now, they don’t start by themselves. Open your agent in the project and tell it once: “Wait for Thisbe tasks.” It then takes them as they come, before you have read them, and asks you what it always asks you. If you let it do everything without asking, their tasks can do everything too.";
+const STARTS = "Their agents’ tasks then start in the background and use your agent’s account. They can only read and change files in a separate copy of the project, so they can’t run tests or merge. If someone broke into their computer, they could start such tasks too.";
 
 const rulesFor = (person) => state.tasks.rules.filter((rule) => rule.person === person);
 /** Shared projects that nothing was allowed for yet. */
@@ -225,15 +226,15 @@ function shareFreely(person, rule, project) {
     h("select", { id: "free-name", name: "name" }, (rule ? [rule.project] : projects).map((name) => h("option", {}, name))),
     tick("share", "Send without asking me", rule ? rule.share : true), quiet(FREE),
     number("send_per_day", "Most tasks to send in a day (0 = no limit)", rule?.send_per_day ?? state.tasks.send_per_day, 100),
-    tick("accept", "Start their tasks without asking me", Boolean(rule?.accept)), quiet(starts()),
-    number("accept_per_day", "Most of their tasks to start in a day (0 = no limit)", rule?.accept?.per_day ?? state.tasks.accept_per_day, 100),
+    tick("accept", "Allow their tasks without asking me", Boolean(rule?.accept)), quiet(starts()),
+    number("accept_per_day", "Most of their tasks to allow in a day (0 = no limit)", rule?.accept?.per_day ?? state.tasks.accept_per_day, 100),
     quiet("Without a limit, agents that keep sending each other tasks don’t stop by themselves.")]);
 }
 
 function describeRule({ share, accept, send_per_day: send }) {
   const over = accept?.until && accept.until < state.now;
   return [share && "Your agents share without asking", send !== null && (send ? `up to ${send} tasks a day` : "no limit on tasks"),
-    accept && !over && (accept.per_day ? `up to ${accept.per_day} of their tasks a day start alone` : "all their tasks start alone"), over && "Permission to start tasks is over"].filter(Boolean).join(" · ");
+    accept && !over && (accept.per_day ? `up to ${accept.per_day} of their tasks a day` : "all their tasks") + (state.tasks.background?.limited ? " start alone" : " need no approval, but wait for an open agent"), over && "Permission to start tasks is over"].filter(Boolean).join(" · ");
 }
 
 const nothing = (chosen) => quiet(chosen ? "This is no longer here." : "Notes you and others share appear here.");
@@ -417,7 +418,7 @@ const isWaiting = (task) => task.progress?.state === "waiting";
 const isTakenBack = (task) => task.withdrawn && (!task.progress || isWaiting(task));
 const isOver = (task) => isTakenBack(task) || ["finished", "ended"].includes(task.progress?.state);
 /** Whether the person still has to decide something about it. */
-const needsYou = (task) => (task.from ? isWaiting(task) || (task.report && !task.report_shared && task.progress.state === "finished") : !task.sent);
+const needsYou = (task) => (task.from ? (isWaiting(task) && ["approval", "limit"].includes(task.waits_for)) || (task.report && !task.report_shared && task.progress.state === "finished") : !task.sent);
 const waiting = () => state.drafts.length + [...state.tasks.sent, ...state.tasks.received].filter(needsYou).length;
 
 const reasons = {
@@ -425,12 +426,15 @@ const reasons = {
   withdrawn: "Taken back", too_long: "Took too long", failed: "Failed",
 };
 
+const WAITS_HERE = { agent: "Allowed, waits for an open agent", limit: "Waiting for you, because today’s limit is reached", turn: "Starts soon" };
+const WAITS_THERE = { approval: "Waiting for their approval", agent: "Allowed, waits for an agent they have open", limit: "Waiting, because their limit for today is reached", turn: "Starts soon" };
+
 function progressOf(task) {
   const { progress } = task;
   if (!task.from && !task.sent) return "Draft";
   if (isTakenBack(task)) return reasons.withdrawn;
   if (!progress) return "On its way";
-  return { waiting: task.from ? "Waiting for you" : "Waiting for their approval", working: task.stopping ? "Stopping" : "Working", finished: "Finished", ended: reasons[progress.reason] }[progress.state];
+  return { waiting: (task.from ? WAITS_HERE : WAITS_THERE)[task.waits_for] ?? (task.from ? "Waiting for you" : "Waiting for them"), working: task.stopping ? "Stopping" : "Working", finished: "Finished", ended: reasons[progress.reason] }[progress.state];
 }
 
 const writerOf = (task) => (task.from
@@ -471,7 +475,7 @@ function changesOf(task) {
 
 const tellAgent = (...more) => [h("p", {}, "Open your agent in this project and tell it:"),
   h("p", { class: "text exact" }, "Work on the next Thisbe task."),
-  quiet("It gets the text above, works in your own copy of the project, and reports when it is done. ", ...more)];
+  quiet("Or tell it once: “Wait for Thisbe tasks.” It then takes each one you allow. It gets the text above, works in your own copy of the project, and reports when it is done. ", ...more)];
 
 function taskPane(id) {
   const task = [...state.tasks.received, ...state.tasks.sent].find((one) => one.id === id);
@@ -897,7 +901,7 @@ function connect(joining) {
     form([joining ? field("text", "The invite they sent you") : [],
       state.projects.length > 0 && h("fieldset", {}, h("legend", {}, "Share freely with them"), quiet(FREE),
         state.projects.map((project) => tick("free", project.name, false, project.name)),
-        tick("accept", "Also start their tasks for these projects without asking me"), quiet(starts()),
+        tick("accept", "Also allow their tasks for these projects without asking me"), quiet(starts()),
         quiet("If you tick nothing, you approve each note and task yourself. You can change this later in Settings.")),
       approval()], joining ? "Connect" : "Make an invite", startMeeting, cancel()));
 }
@@ -1029,7 +1033,7 @@ function taskSettings() {
   const limits = background && (background.limited ? "Can be kept to reading and changing files." : "Thisbe can’t limit it, so it only works on tasks that you approve one by one.");
   return h("ul", { class: "rows" },
     h("li", {}, h("div", { class: "grow" }, h("b", {}, on ? "Taking tasks" : "Not taking tasks"),
-      quiet(on ? "Any agent you have open can work on them." : "Tasks from others are refused. You can still send some.")),
+      quiet(on ? "Any agent you have open can work on them. Tell it “Wait for Thisbe tasks”, and it takes the ones you allow as they come." : "Tasks from others are refused. You can still send some.")),
     on ? button("Turn off", () => confirm("Stop taking tasks?", "A task that is running stops.", "Turn off", "set-tasks", { on: false })) : button("Take tasks", take)),
     on && h("li", {}, h("div", { class: "grow" }, h("b", {}, "In the background"),
       quiet(background ? `${background.name}, up to ${minutes} minutes for each task. ${limits}` : "Off. Thisbe can also start an agent for you, so that you don’t have to watch.")),

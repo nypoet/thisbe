@@ -15,9 +15,9 @@ use thisbe::network::Network;
 use thisbe::notes::{self, Message, NewDraft};
 use thisbe::settings::{Person, Settings};
 use thisbe::store::{Store, now};
-use thisbe::tasks::{self, Accept, Level, NewTask, Progress, Reason, Received, Rule, Sent};
+use thisbe::tasks::{self, Accept, Level, NewTask, Progress, Reason, Received, Rule, Sent, WaitsFor};
 use thisbe::workers::Worker;
-use thisbe::{daemon, mcp, runner};
+use thisbe::{daemon, mcp, runner, sessions};
 
 const PASSWORD: &str = "correct horse battery";
 
@@ -675,7 +675,25 @@ async fn an_open_session_of_any_agent_can_work_on_an_approved_task() {
         (alex.sent(&id).progress == Some(Progress::Working)).then_some(())
     })
     .await;
+    let hook = |event: &str| {
+        let input = json!({"hook_event_name": event, "session_id": "s", "cwd": sam.project}).to_string();
+        let told = sessions::hook(&sam.store, sessions::Agent::ClaudeCode, &input).unwrap();
+        told.map(|told| serde_json::from_str::<Value>(&told).unwrap()["hookSpecificOutput"].take())
+    };
+    // An agent hears once that there is one, and not what it says.
+    let told = hook("UserPromptSubmit").unwrap();
+    assert_eq!(told["hookEventName"], "UserPromptSubmit");
+    let told = told["additionalContext"].as_str().unwrap();
+    assert!(
+        told.starts_with("1 Thisbe task from") && !told.contains("readme") && !told.contains("Please add")
+    );
+    assert_eq!(hook("UserPromptSubmit"), None);
+    let new = || tasks::new_for_session(&sam.store, &sam.project).unwrap();
+    assert_eq!(new(), std::slice::from_ref(&id));
     let found = text(&tool("next_task", json!({})));
+    assert!(new().is_empty() && found.contains("\"another_session_may_be_working_on_it\":false"));
+    let again = text(&tool("next_task", json!({})));
+    assert!(again.contains("\"another_session_may_be_working_on_it\":true"));
     assert!(found.contains("Please add a line.") && found.contains(&id[..8]));
     let report = |id: &str| json!({"id": id, "report": "Added the line."});
     assert_eq!(tool("finish_task", report(&other[..8]))["isError"], true);
@@ -701,22 +719,62 @@ async fn an_open_session_of_any_agent_can_work_on_an_approved_task() {
     let id = alex.send("Not yet", "text");
     sam.gets(&id, "the fourth task", |_| true).await;
     assert!(tasks::take_next(&sam.store, &sam.project).unwrap().is_none());
+    let waits = async |id: &str, what: WaitsFor| {
+        until("the reason", || {
+            (alex.sent(id).waits_for == Some(what)).then_some(())
+        })
+        .await;
+    };
+    waits(&id, WaitsFor::Approval).await;
     sam.change(|s| {
         let mut rule = free(&alex, true);
         rule.accept.as_mut().unwrap().per_day = 1;
         s.tasks.allow(rule);
     });
+    waits(&id, WaitsFor::Agent).await;
+    assert_eq!(new(), std::slice::from_ref(&id));
     let (taken, _) = tasks::take_next(&sam.store, &sam.project).unwrap().unwrap();
     assert_eq!(taken.task.id, id);
+    until("no reason", || alex.sent(&id).waits_for.is_none().then_some(())).await;
     tasks::finish(&sam.store, &sam.project, &id, "Done.").unwrap();
     let id = alex.send("Too many", "text");
     sam.gets(&id, "the fifth task", |_| true).await;
+    waits(&id, WaitsFor::Limit).await;
+    assert!(new().is_empty());
     assert!(tasks::take_next(&sam.store, &sam.project).unwrap().is_none());
 
     // 0 means no limit.
     sam.change(|s| s.tasks.rules[0].accept.as_mut().unwrap().per_day = 0);
     let (taken, _) = tasks::take_next(&sam.store, &sam.project).unwrap().unwrap();
     assert_eq!(taken.task.id, id);
+
+    // The command that agents wait with ends when there is one, and when tasks are turned off.
+    let wait = || {
+        let mut wait = std::process::Command::new(env!("CARGO_BIN_EXE_thisbe"));
+        wait.arg("wait")
+            .current_dir(&sam.project)
+            .env("THISBE_HOME", sam.file("home"));
+        wait.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        wait.spawn().unwrap()
+    };
+    let mut waiting = wait();
+    tokio::time::sleep(PAUSE).await;
+    assert!(waiting.try_wait().unwrap().is_none());
+    let id = alex.send("Secret title", "text");
+    sam.gets(&id, "the sixth task", |_| true).await;
+    let done = tokio::task::spawn_blocking(|| waiting.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    let said = String::from_utf8(done.stdout).unwrap();
+    assert!(
+        done.status.success() && said.contains("next_task") && !said.contains("Secret"),
+        "{said}"
+    );
+    sam.change(|s| s.tasks.take = false);
+    let off = wait();
+    let off = tokio::task::spawn_blocking(|| off.wait_with_output().unwrap());
+    assert!(!off.await.unwrap().status.success());
     running.iter().for_each(tokio::task::JoinHandle::abort);
 }
 

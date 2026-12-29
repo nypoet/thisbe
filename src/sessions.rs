@@ -14,8 +14,10 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::approval::to_hex;
+use crate::runner::TASK_VARIABLE;
 use crate::status::{Activity, MAX_SUMMARY, Report, clean_line, session_label};
 use crate::store::{Store, now};
+use crate::tasks;
 
 const FOLDER: &str = "sessions";
 const HEALTH: &str = "hooks.json";
@@ -35,6 +37,9 @@ struct Session {
     summary: Option<String>,
     files: Vec<ChangedFile>,
     updated_at: u64,
+    /// The tasks that this session was already told about.
+    #[serde(default)]
+    told: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +117,8 @@ pub struct HookHealth {
 
 enum Event {
     Started,
+    /// The person said something, or a model is about to be called.
+    Asked,
     Working,
     Changed(PathBuf),
     Waiting,
@@ -174,7 +181,7 @@ fn handle(store: &Store, agent: Agent, input: &str) -> Result<Option<String>> {
             );
             let event = match e.hook_event_name.as_str() {
                 "SessionStart" => Event::Started,
-                "UserPromptSubmit" => Event::Working,
+                "UserPromptSubmit" => Event::Asked,
                 "PostToolUse" => changed.filter(|_| edits).map_or(Event::Working, Event::Changed),
                 "PermissionRequest" | "Notification" | "Stop" => Event::Waiting,
                 "SessionEnd" => Event::Ended,
@@ -204,7 +211,7 @@ fn handle(store: &Store, agent: Agent, input: &str) -> Result<Option<String>> {
             });
             let event = match e.hook_event_name.as_str() {
                 "SessionStart" => Event::Started,
-                "PreInvocation" => Event::Working,
+                "PreInvocation" => Event::Asked,
                 "PostToolUse" => changed.map_or(Event::Working, Event::Changed),
                 // A helper finishing doesn't mean the main agent has.
                 "Stop" if !subagent => Event::Waiting,
@@ -239,10 +246,15 @@ fn handle(store: &Store, agent: Agent, input: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     let started = matches!(event, Event::Started);
+    // One that Thisbe started in the background has its task already.
+    let tell = (started || matches!(event, Event::Asked)) && std::env::var_os(TASK_VARIABLE).is_none();
+    // Nothing about tasks may keep an agent from its work.
+    let tasks = tell.then(|| tasks::new_for_session(store, &folder).unwrap_or_default());
+    let mut new = 0;
     update(store, &label, agent.name(), &folder, |session| {
         session.folder = folder.clone();
         match event {
-            Event::Working => session.activity = Activity::Working,
+            Event::Working | Event::Asked => session.activity = Activity::Working,
             Event::Changed(path) => {
                 session.activity = Activity::Working;
                 session.files.retain(|f| f.path != path);
@@ -250,21 +262,53 @@ fn handle(store: &Store, agent: Agent, input: &str) -> Result<Option<String>> {
             }
             _ => session.activity = Activity::Waiting,
         }
+        if let Some(tasks) = tasks {
+            new = tasks.iter().filter(|id| !session.told.contains(id)).count();
+            session.told = tasks;
+        }
     })?;
-    Ok(started.then(|| instructions(agent, &label)))
+    let about_status = started.then(|| instructions(&label));
+    let texts: Vec<_> = about_status
+        .into_iter()
+        .chain((new > 0).then(|| about_tasks(new)))
+        .collect();
+    let name = if started {
+        "SessionStart"
+    } else {
+        "UserPromptSubmit"
+    };
+    Ok((!texts.is_empty()).then(|| told(agent, name, &texts.join("\n\n"))))
 }
 
-fn instructions(agent: Agent, label: &str) -> String {
-    let text = format!(
+/// Says nothing of what the tasks say, because someone else wrote them.
+fn about_tasks(count: usize) -> String {
+    let (tasks, are) = if count == 1 {
+        ("task", "is")
+    } else {
+        ("tasks", "are")
+    };
+    format!(
+        "{count} Thisbe {tasks} from someone else, which the user allowed for this project, {are} waiting for an \
+         open session. Mention it to the user in one short line. Work on it with next_task only if they ask \
+         for that, or already asked you to wait for tasks."
+    )
+}
+
+fn instructions(label: &str) -> String {
+    format!(
         "The user shares a short status of this project with people they chose, using Thisbe. When you \
          start a task or it changes, call Thisbe's set_summary tool with session \"{label}\" and one \
          plain line of at most {MAX_SUMMARY} characters about the task, written for those people to \
          read. Leave out anything private: names of other projects or people, quotes from the user, \
          code and secrets. Thisbe's list_notes tool shows notes people shared about their projects."
-    );
+    )
+}
+
+/// In the words of the agent's hooks.
+fn told(agent: Agent, event: &str, text: &str) -> String {
     match agent {
         Agent::ClaudeCode => {
-            json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
+            json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
         }
         Agent::Antigravity => json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}),
     }
@@ -320,6 +364,7 @@ fn update(
         summary: None,
         files: Vec::new(),
         updated_at: 0,
+        told: Vec::new(),
     });
     session.updated_at = now();
     change(&mut session);

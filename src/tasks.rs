@@ -167,6 +167,23 @@ pub enum Progress {
     },
 }
 
+/// Why a task hasn't started yet, for its sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitsFor {
+    /// The person has to approve it.
+    Approval,
+    /// It is allowed, but an agent that is open there has to take it.
+    Agent,
+    /// It would be allowed, but not that many a day.
+    Limit,
+    /// The background agent there takes it next.
+    Turn,
+    /// From a newer version.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Fixed texts only, because an error message could say something about the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -206,6 +223,8 @@ pub enum Message {
         id: String,
         progress: Progress,
         report: Option<Signed>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waits_for: Option<WaitsFor>,
     },
 }
 
@@ -256,6 +275,9 @@ pub struct Sent {
     /// Taken back. Until the other machine knows, it may still start there.
     #[serde(default)]
     pub withdrawn: bool,
+    /// Only while it waits, and only from newer versions.
+    #[serde(default)]
+    pub waits_for: Option<WaitsFor>,
 }
 
 /// A task for this machine.
@@ -275,6 +297,9 @@ pub struct Received {
     /// Whether it is for a session that the person has open. [`Start`] decides, and this is only shown.
     #[serde(default)]
     pub in_session: bool,
+    /// Whether an open session got it already.
+    #[serde(default)]
+    pub handed_out: bool,
     #[serde(default)]
     pub started_at: u64,
     #[serde(default)]
@@ -371,6 +396,7 @@ pub fn draft(store: &Store, folder: &Path, new: NewTask, alone: bool) -> Result<
         progress: None,
         report: None,
         withdrawn: false,
+        waits_for: None,
     };
     new.send = alone && may_go_alone(&settings, &sent, &new);
     store.write(&file(SENT, &new.task.id), &new)?;
@@ -504,7 +530,11 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<(EndpointId, M
             ));
         }
     }
-    for one in received {
+    let waits: Vec<_> = received
+        .iter()
+        .map(|one| waits_for(settings, &received, one))
+        .collect();
+    for (one, waits_for) in received.into_iter().zip(waits) {
         // Checked again, because only an approved report may leave.
         let report = one.report_approval.filter(|signed| {
             keys.iter().any(|key| {
@@ -521,6 +551,7 @@ pub fn outgoing(store: &Store, settings: &Settings) -> Result<Vec<(EndpointId, M
                 id: one.task.id,
                 progress: one.progress,
                 report,
+                waits_for,
             },
         ));
     }
@@ -564,7 +595,15 @@ pub fn receive(store: &Store, person: &Person, message: Message) -> Result<()> {
             approval,
             withdrawn: false,
         } => receive_task(store, person, task, agent, approval),
-        Message::Progress { id, progress, report } => receive_progress(store, person, &id, progress, report),
+        Message::Progress {
+            id,
+            progress,
+            report,
+            waits_for,
+        } => {
+            let waits_for = waits_for.filter(|_| progress == Progress::Waiting);
+            receive_progress(store, person, &id, progress, waits_for, report)
+        }
     }
 }
 
@@ -616,6 +655,7 @@ fn receive_task(
         start: None,
         in_advance: false,
         in_session: false,
+        handed_out: false,
         started_at: 0,
         stop: false,
         report: None,
@@ -651,6 +691,7 @@ fn receive_progress(
     person: &Person,
     id: &str,
     progress: Progress,
+    waits_for: Option<WaitsFor>,
     report: Option<Signed>,
 ) -> Result<()> {
     full_id(id)?;
@@ -675,6 +716,7 @@ fn receive_progress(
         .transpose()?;
     let new = Sent {
         progress: Some(progress),
+        waits_for,
         report: report.or_else(|| old.report.clone()),
         ..old.clone()
     };
@@ -884,19 +926,60 @@ fn may_start(settings: &Settings, all: &[Received], one: &Received) -> bool {
     accept.until.is_none_or(|until| now() < until) && below(accept.per_day, today.count())
 }
 
-/// Hands the next task to an open session. Returns how many more there are.
+/// Why this task hasn't started, if it waits.
+pub fn waits_for(settings: &Settings, all: &[Received], one: &Received) -> Option<WaitsFor> {
+    if one.progress != Progress::Waiting {
+        return None;
+    }
+    if one.start.is_some() {
+        return Some(WaitsFor::Turn);
+    }
+    let rule = settings.tasks.rule(&one.from, &one.task.project);
+    let accept = rule.and_then(|rule| rule.accept.as_ref());
+    let allowed = accept.is_some_and(|accept| accept.until.is_none_or(|until| now() < until));
+    Some(if !allowed {
+        WaitsFor::Approval
+    } else if !may_start(settings, all, one) {
+        WaitsFor::Limit
+    } else if settings.tasks.starts_alone() {
+        WaitsFor::Turn
+    } else {
+        WaitsFor::Agent
+    })
+}
+
+/// The tasks for an open session in this project that none has got yet.
+pub fn new_for_session(store: &Store, folder: &Path) -> Result<Vec<String>> {
+    if !store.path(RECEIVED).exists() {
+        return Ok(Vec::new());
+    }
+    let ready = for_session(store, folder)?.into_iter();
+    Ok(ready
+        .filter(|one| !one.handed_out)
+        .map(|one| one.task.id)
+        .collect())
+}
+
+/// Hands the next task to an open session, first one that no other has got. Returns how many more there are.
 pub fn take_next(store: &Store, folder: &Path) -> Result<Option<(Received, usize)>> {
     let waiting = for_session(store, folder)?;
-    let Some(one) = waiting.first() else {
+    let new = waiting.iter().find(|one| !one.handed_out);
+    let Some(one) = new.or(waiting.first()) else {
         return Ok(None);
     };
-    if one.progress == Progress::Waiting {
+    if !one.handed_out {
         change_received(store, &one.task.id, |now_kept| {
-            ensure!(now_kept.progress == Progress::Waiting, "it was just taken");
-            now_kept.progress = Progress::Working;
-            now_kept.in_advance = true;
-            now_kept.in_session = true;
-            now_kept.started_at = now();
+            ensure!(
+                now_kept.progress == one.progress && !now_kept.handed_out,
+                "another session just took it"
+            );
+            now_kept.handed_out = true;
+            if now_kept.progress == Progress::Waiting {
+                now_kept.progress = Progress::Working;
+                now_kept.in_advance = true;
+                now_kept.in_session = true;
+                now_kept.started_at = now();
+            }
             Ok(())
         })?;
     }
